@@ -22,6 +22,16 @@ SELECT
         ),
         -- Re-wrap COALESCE in json() because COALESCE drops the JSON subtype from json_group_object().
         'settings', json(COALESCE((SELECT json_group_object(s.key, s.value) FROM settings AS s), '{}')),
+        'model', CASE
+            WHEN m.id IS NOT NULL THEN json_object(
+                'id', m.id,
+                'provider', m.provider,
+                'model_name', m.model_name,
+                'base_url', m.base_url,
+                'api_key_env', m.api_key_env,
+                'config', json(m.config)
+            )
+        END,
         'tools', json(COALESCE((
             SELECT json_group_array(
                 json_object(
@@ -55,5 +65,7 @@ SELECT
         ), '[]'))
     )
 FROM agents AS a
+LEFT JOIN models AS m
+  ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
 WHERE a.id = :agent_id
 RETURNING id;

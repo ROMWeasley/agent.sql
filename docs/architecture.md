@@ -36,7 +36,7 @@ $$
 
 Since $\delta$ is pure, a run is fully determined by its initial world and the sequence of completions (not to be confused with LLM text completions) $c_1, \dots, c_n$. Recording those gives replay, forking, crash recovery and LLM-free tests (under the conditions in §2.6).
 
-Physically, $w$ is the current row of the recursive CTE, split across columns rather than one blob: scalars `tick`, `seq`, `status`, `phase`, `active_task` and JSON columns `tasks`, `pending`, `completions`, `usage` (text JSON first for simplicity and debuggability; JSONB on SQLite ≥ 3.45 is a drop-in optimization later if profiling calls for it, and multi-agent runs can split lightweight scheduling state from heavy per-task contexts and prune finished child histories on join). Transitions only rewrite the columns they change, and the EFFECT tick calls `sys(pending)` and merges the results into `completions`.
+Physically, $w$ is the current row of the recursive CTE, split across columns rather than one blob: scalars `tick`, `seq`, `status`, `phase`, `active_task` and JSON columns `tasks`, `pending`, `completions`, `usage` (text JSON first for simplicity and debuggability; JSONB on SQLite ≥ 3.45 is a drop-in optimization later if profiling calls for it). Transitions only rewrite the columns they change, and the EFFECT tick calls `sys(pending)` and merges the results into `completions`.
 
 ### 2.2 Two kinds of ticks
 
@@ -76,7 +76,7 @@ A call stack can only express one thread of execution, but parallel sub-agents n
 }
 ```
 
-A task is runnable when it is `ready`, or when it is `waiting` and everything in `waiting_on` has arrived (either finished child tasks or keys in `completions`). A composite agent (sequential, parallel, ...) spawns child tasks and waits on their ids. Nesting, recursion and fan-out all fall out of this without mutual recursion between CTEs. `messages` holds previous turns, tool calls and results in the OpenAI chat format.
+A task is runnable when it is `ready`, or when it is `waiting` and everything in `waiting_on` has arrived (either finished child tasks or keys in `completions`). A composite agent (sequential, parallel, ...) spawns child tasks and waits on their ids. Nesting, recursion and fan-out all fall out of this without mutual recursion between CTEs. `messages` holds previous turns, tool calls (preserving provider metadata like `extra_content`) and results in the OpenAI chat format.
 
 **Data flow is scoped, not global.** Children never write shared state; each child writes only its own `result`. When a child finishes, its parent stores that result under the child's `output_key` in its own `scope` (for parallel children: on join, in child order). A child receives a snapshot when it is spawned: its `input` is the parent's `scope` patched with its explicit arguments, so a sequential child sees the results of earlier siblings. Because every composite task has its own scope, recursive or repeated sub-agents never overwrite each other's keys. The root task's scope is the run's state and becomes the run result. A run's entry input is a JSON object (default `{}`), so prompts are optional: `{"prompt": "..."}` seeds an initial user turn for chat-style agents, while autonomous or structured agents can run without one.
 
@@ -255,7 +255,7 @@ The `sql-*` backends are separate statements (`embed.sql`) that the `embed` hand
 
 The LLM dominates wall time: model calls take seconds, while a REDUCE tick takes milliseconds. Roughly, if a tick touches the world $k$ times, a tick costs $O(k\,|w|)$ and a run costs $O(T\,k\,|w|)$. With $|w| \approx 100$ KB, $k \approx 50$ and $T \approx 1000$ ticks, that is only a few seconds of CPU, and if profiling ever flags JSON parsing on large worlds, switching CTE columns to JSONB (SQLite ≥ 3.45) is a drop-in change. Long tool outputs are truncated in SQL before entering `messages` (limit in `settings`).
 
-The main trap is large fan-out: with $n$ tasks, roughly $n$ ticks copy a world that grows with $n$, which is $O(n^2)$ total. Fine for 50 sub-agents, bad for 5000. Large fan-out is a non-goal (§1); an escape hatch is sketched in [ideas.md](ideas.md).
+The main trap is large fan-out: with $n$ tasks, roughly $n$ ticks copy a world that grows with $n$, which is $O(n^2)$ total. Fine for 50 sub-agents (especially once heavy per-task `contexts` are split from `tasks` and finished child histories are pruned on join), bad for 5000. Large fan-out is a non-goal (§1); an escape hatch is sketched in [ideas.md](ideas.md).
 
 Guards that keep the process from falling over:
 

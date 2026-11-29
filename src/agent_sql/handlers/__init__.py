@@ -1,5 +1,27 @@
 """Stateless I/O and tool handlers for agent.sql."""
 
+from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
+from agent_sql.handlers.llm import (
+    GEMINI_FLASH_MODEL,
+    GEMINI_HYDROGEN_MODEL,
+    GEMINI_OPENAI_BASE_URL,
+    OpenAIChatHandler,
+    register_google_model,
+    register_model,
+)
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec, make_py_call_handler, tool
 
-__all__ = ["ToolRegistry", "ToolSpec", "make_py_call_handler", "tool"]
+__all__ = [
+    "GEMINI_FLASH_MODEL",
+    "GEMINI_HYDROGEN_MODEL",
+    "GEMINI_OPENAI_BASE_URL",
+    "HumanAskHandler",
+    "IoEmitHandler",
+    "OpenAIChatHandler",
+    "ToolRegistry",
+    "ToolSpec",
+    "make_py_call_handler",
+    "register_google_model",
+    "register_model",
+    "tool",
+]

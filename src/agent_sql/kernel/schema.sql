@@ -6,6 +6,28 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+-- `api_key_env` stores only an uppercase env var name (e.g. 'GEMINI_API_KEY'), never a key.
+CREATE TABLE IF NOT EXISTS models (
+    id          TEXT PRIMARY KEY
+                CHECK (id != '' AND id NOT GLOB '*[^a-zA-Z0-9_-]*'),
+    provider    TEXT NOT NULL DEFAULT 'google'
+                CHECK (provider != '' AND provider NOT GLOB '*[^a-zA-Z0-9_-]*'),
+    model_name  TEXT NOT NULL CHECK (model_name != ''),
+    base_url    TEXT NOT NULL
+                CHECK (base_url GLOB 'http://*' OR base_url GLOB 'https://*'),
+    api_key_env TEXT
+                CHECK (
+                    api_key_env IS NULL
+                    OR (
+                        api_key_env != ''
+                        AND api_key_env GLOB '[A-Z_]*'
+                        AND api_key_env NOT GLOB '*[^A-Z0-9_]*'
+                    )
+                ),
+    config      TEXT NOT NULL DEFAULT '{}'
+                CHECK (json_valid(config) AND json_type(config) = 'object')
+);
+
 -- Identifiers (`id`, `output_key`) are interpolated directly into SQLite JSON paths
 -- (`'$.' || id`), so restrict them to path-safe characters at insert time.
 CREATE TABLE IF NOT EXISTS agents (
@@ -97,6 +119,7 @@ CREATE TABLE IF NOT EXISTS trace (
 
 INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '50');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('trace_level', 'full');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('effect_timeout_s', '60');
 
 -- Checked by host/db.py on open to fail fast on incompatible schema versions.
 PRAGMA user_version = 1;

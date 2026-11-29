@@ -7,8 +7,10 @@ from collections.abc import Callable, Mapping
 from contextlib import closing
 from typing import Any
 
+from agent_sql.host.batch import AsyncBatchExecutor, BatchItem, normalize_handler_output
+
 # Takes an effect's `args` dict and returns an envelope {"ok": bool, ...}.
-type EffectHandler = Callable[[dict[str, Any]], dict[str, Any]]
+type EffectHandler = Callable[[dict[str, Any]], Any]
 
 
 def _canonical_json(value: Any) -> str:
@@ -20,23 +22,14 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _with_timing(result: dict[str, Any], elapsed_ms: int) -> dict[str, Any]:
-    """Shallow-copy a completion dict and ensure meta.ms is set without mutating handler output."""
-    completion = dict(result)
-    existing_meta = completion.get("meta")
-    meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
-    meta.setdefault("ms", elapsed_ms)
-    completion["meta"] = meta
-    return completion
-
-
 class SysDispatcher:
     """Dispatches pending effect batches to op handlers and journals every completion.
 
     Lookup checks the durable `effects` table before calling a handler:
     - Same id + matching (op, args): return cached completion (replay / crash recovery).
     - Same id + mismatched (op, args): return an error without overwriting the journal.
-    - New id: run handler, attach meta.ms, persist immediately to `effects`, and commit.
+    - New id: run handler (concurrently when an AsyncBatchExecutor is bound), attach
+      meta.ms, persist immediately to `effects`, and commit.
     """
 
     def __init__(
@@ -45,29 +38,51 @@ class SysDispatcher:
         *,
         writer: sqlite3.Connection,
         run_id: int,
+        executor: AsyncBatchExecutor | None = None,
     ) -> None:
-        """Bind op handlers to the serialized WAL writer connection and active run_id."""
+        """Bind op handlers, serialized WAL writer, active run_id, and optional batch executor."""
         self._handlers = handlers
         self._writer = writer
         self._run_id = run_id
+        self._executor = executor
 
     def __call__(self, effects: list[dict[str, Any]]) -> dict[str, Any]:
         """Dispatch one pending batch from SQLite into an {effect_id: completion} map."""
         if not isinstance(effects, list):
             raise TypeError(f"effects batch must be a list, got {type(effects).__name__}")
 
-        completions: dict[str, Any] = {}
+        if self._executor is None:
+            completions: dict[str, Any] = {}
+            for eff in effects:
+                if not isinstance(eff, dict):
+                    continue
+                eff_id = eff.get("id")
+                if not isinstance(eff_id, str) or not eff_id:
+                    continue
+                completions[eff_id] = self._dispatch_one(eff_id, eff)
+            return completions
+
+        completions = {}
+        misses: list[BatchItem] = []
         for eff in effects:
             if not isinstance(eff, dict):
                 continue
             eff_id = eff.get("id")
             if not isinstance(eff_id, str) or not eff_id:
                 continue
-            completions[eff_id] = self._dispatch_one(eff_id, eff)
+
+            prepared = self._prepare_effect(eff_id, eff)
+            if isinstance(prepared, dict):
+                completions[eff_id] = prepared
+            else:
+                misses.append(prepared)
+
+        if misses:
+            completions.update(self._executor.execute_batch(misses, self._handlers, self._persist))
         return completions
 
-    def _dispatch_one(self, eff_id: str, eff: dict[str, Any]) -> dict[str, Any]:
-        """Validate one effect, serve or reject from the effects journal, or run and persist it."""
+    def _prepare_effect(self, eff_id: str, eff: dict[str, Any]) -> dict[str, Any] | BatchItem:
+        """Validate one effect and check the journal; return a cached dict or a miss BatchItem."""
         op = eff.get("op")
         if not isinstance(op, str) or not op:
             return {"ok": False, "error": f"Effect {eff_id} is missing a valid op"}
@@ -101,6 +116,20 @@ class SysDispatcher:
                 "error": f"Effect idempotency mismatch for {eff_id}: expected {stored_op}",
             }
 
+        raw_timeout = eff.get("timeout_s")
+        timeout_s = (
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            else None
+        )
+        return (eff_id, op, canonical_args, args, timeout_s)
+
+    def _dispatch_one(self, eff_id: str, eff: dict[str, Any]) -> dict[str, Any]:
+        """Validate one effect, serve or reject from the effects journal, or run and persist it."""
+        prepared = self._prepare_effect(eff_id, eff)
+        if isinstance(prepared, dict):
+            return prepared
+        _, op, canonical_args, args, _ = prepared
         completion = self._run_handler(op, args)
         return self._persist(eff_id, op, canonical_args, completion)
 
@@ -114,13 +143,7 @@ class SysDispatcher:
         try:
             raw = handler(args)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            if not isinstance(raw, dict) or not isinstance(raw.get("ok"), bool):
-                return {
-                    "ok": False,
-                    "error": f"Handler for {op} must return a dict with boolean 'ok'",
-                    "meta": {"ms": elapsed_ms},
-                }
-            return _with_timing(raw, elapsed_ms)
+            return normalize_handler_output(raw, op, elapsed_ms)
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             return {"ok": False, "error": str(exc), "meta": {"ms": elapsed_ms}}

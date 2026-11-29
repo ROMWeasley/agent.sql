@@ -1,5 +1,7 @@
 -- Single-query agent loop (v0 ReAct + tools): every tick is one row in `world`.
 --
+-- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
+-- and writes `runs`, `effects`, and `trace` on a separate writer connection.
 -- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`) and batched
 -- impure EFFECT ticks (`effect`, the sole place `sys()` is invoked). Each recursive
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
@@ -117,28 +119,26 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         json_insert(
             w.pending,
             '$[#]',
-            json_object(
-                'id', 'r' || :run_id || '_e' || (w.seq + 1),
-                'op', 'llm.chat',
-                'args', CASE
-                    WHEN json_array_length(bound_tools.value) > 0 THEN json_object(
-                        'model_id', a.model_id,
-                        -- Wrap `tasks -> ...` in json() so SQLite embeds the array rather than
-                        -- double-encoding it as a JSON string.
-                        'messages', json(w.tasks -> ('$.' || w.active_task || '.messages')),
-                        'tools', json(bound_tools.value)
-                    )
-                    ELSE json_object(
-                        'model_id', a.model_id,
-                        'messages', json(w.tasks -> ('$.' || w.active_task || '.messages'))
-                    )
-                END
-            )
+            CASE
+                WHEN m.id IS NOT NULL AND json_type(m.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
+                    'id', 'r' || :run_id || '_e' || (w.seq + 1),
+                    'op', 'llm.chat',
+                    'timeout_s', json(m.config -> '$.timeout_s'),
+                    'args', json(llm_args.value)
+                )
+                ELSE json_object(
+                    'id', 'r' || :run_id || '_e' || (w.seq + 1),
+                    'op', 'llm.chat',
+                    'args', json(llm_args.value)
+                )
+            END
         ),
         w.completions,
         w.usage
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    LEFT JOIN models AS m
+      ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
     JOIN json_each(json_array(COALESCE((
         SELECT json_group_array(
             json_object(
@@ -168,6 +168,46 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         ) AS bt
         WHERE bt.rn = 1
     ), '[]'))) AS bound_tools
+    JOIN json_each(json_array(
+        CASE
+            WHEN m.id IS NOT NULL AND json_array_length(bound_tools.value) > 0 THEN json_object(
+                'model_id', m.id,
+                'model', json_object(
+                    'id', m.id,
+                    'provider', m.provider,
+                    'model', m.model_name,
+                    'base_url', m.base_url,
+                    'api_key_env', m.api_key_env,
+                    'config', json(m.config)
+                ),
+                -- Wrap `tasks -> ...` in json() so SQLite embeds the array rather than
+                -- double-encoding it as a JSON string.
+                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages')),
+                'tools', json(bound_tools.value)
+            )
+            WHEN m.id IS NOT NULL THEN json_object(
+                'model_id', m.id,
+                'model', json_object(
+                    'id', m.id,
+                    'provider', m.provider,
+                    'model', m.model_name,
+                    'base_url', m.base_url,
+                    'api_key_env', m.api_key_env,
+                    'config', json(m.config)
+                ),
+                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages'))
+            )
+            WHEN json_array_length(bound_tools.value) > 0 THEN json_object(
+                'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
+                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages')),
+                'tools', json(bound_tools.value)
+            )
+            ELSE json_object(
+                'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
+                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages'))
+            )
+        END
+    )) AS llm_args
     WHERE w.status = 'running'
       AND w.phase = 'llm_step'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
@@ -251,25 +291,48 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
              AND json_array_length(w.completions -> ('$.' || eff.value || '.value.tool_calls')) > 0
             THEN (
                 SELECT json_group_array(
-                    json_object(
-                        'id', CASE
-                            WHEN json_type(tc.value, '$.id') = 'text' AND (tc.value ->> '$.id') != ''
-                                THEN tc.value ->> '$.id'
-                            ELSE 'call_' || w.tick || '_' || tc.key
-                        END,
-                        'type', 'function',
-                        'function', json_object(
-                            'name', COALESCE(tc.value ->> '$.function.name', ''),
-                            -- Strip JSON subtype with `'' ||` so `arguments` stays a JSON string.
-                            'arguments', CASE
-                                WHEN json_type(tc.value, '$.function.arguments') = 'text'
-                                    THEN tc.value ->> '$.function.arguments'
-                                WHEN json_type(tc.value, '$.function.arguments') IS NOT NULL
-                                    THEN '' || (tc.value -> '$.function.arguments')
-                                ELSE '{}'
-                            END
+                    CASE
+                        -- Preserve `extra_content` (e.g. Gemini `thought_signature`) across turns.
+                        WHEN json_type(tc.value, '$.extra_content') = 'object' THEN json_object(
+                            'id', CASE
+                                WHEN json_type(tc.value, '$.id') = 'text' AND (tc.value ->> '$.id') != ''
+                                    THEN tc.value ->> '$.id'
+                                ELSE 'call_' || w.tick || '_' || tc.key
+                            END,
+                            'type', 'function',
+                            'extra_content', json(tc.value -> '$.extra_content'),
+                            'function', json_object(
+                                'name', COALESCE(tc.value ->> '$.function.name', ''),
+                                -- Strip JSON subtype with `'' ||` so `arguments` stays a JSON string.
+                                'arguments', CASE
+                                    WHEN json_type(tc.value, '$.function.arguments') = 'text'
+                                        THEN tc.value ->> '$.function.arguments'
+                                    WHEN json_type(tc.value, '$.function.arguments') IS NOT NULL
+                                        THEN '' || (tc.value -> '$.function.arguments')
+                                    ELSE '{}'
+                                END
+                            )
                         )
-                    )
+                        ELSE json_object(
+                            'id', CASE
+                                WHEN json_type(tc.value, '$.id') = 'text' AND (tc.value ->> '$.id') != ''
+                                    THEN tc.value ->> '$.id'
+                                ELSE 'call_' || w.tick || '_' || tc.key
+                            END,
+                            'type', 'function',
+                            'function', json_object(
+                                'name', COALESCE(tc.value ->> '$.function.name', ''),
+                                -- Strip JSON subtype with `'' ||` so `arguments` stays a JSON string.
+                                'arguments', CASE
+                                    WHEN json_type(tc.value, '$.function.arguments') = 'text'
+                                        THEN tc.value ->> '$.function.arguments'
+                                    WHEN json_type(tc.value, '$.function.arguments') IS NOT NULL
+                                        THEN '' || (tc.value -> '$.function.arguments')
+                                    ELSE '{}'
+                                END
+                            )
+                        )
+                    END
                     ORDER BY tc.key ASC
                 )
                 FROM json_each(w.completions -> ('$.' || eff.value || '.value.tool_calls')) AS tc
@@ -284,8 +347,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
 
     UNION ALL
 
+    -- Tool cycle: `chat waiting` queues tool calls into `tool_queue`, `tool_dispatch` checks
+    -- each call against `agent_tools` + JSON object args before `effect` runs the `pending`
+    -- batch concurrently, and `tool_collect` appends tool messages back in call order before
+    -- flipping the task to `ready` (`mode` cleared) for the next LLM turn. Tools stay effects on
+    -- the active task (not child tasks), and `inflight_calls` maps untrusted `call_id`s to our
+    -- `dep_id`s (or `dep_id = NULL` for SQL-rejected errors) without putting `call_id` in JSON paths.
+    --
     -- REDUCE (llm_step, tool_dispatch): micro-step tool_queue[0] into pending or local error.
-    -- Untrusted model fields (`id`, `name`, `arguments`) are never interpolated into JSON paths.
     SELECT
         w.tick + 1,
         CASE WHEN eff_id.value IS NOT NULL THEN w.seq + 1 ELSE w.seq END,

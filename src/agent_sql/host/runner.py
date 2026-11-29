@@ -1,14 +1,19 @@
 """Domain-neutral SQLite kernel runner, WAL run lifecycle, and sys() UDF bridge."""
 
 import json
+import signal
 import sqlite3
 import tempfile
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
+from agent_sql.handlers.llm import OpenAIChatHandler
+from agent_sql.host.batch import AsyncBatchExecutor
 from agent_sql.host.db import KERNEL_DIR, checkpoint_wal, connect_db, open_db
 from agent_sql.host.sys import EffectHandler, SysDispatcher
 
@@ -131,19 +136,38 @@ def run_kernel(
     return _stream()
 
 
+def _build_handlers(
+    overrides: Mapping[str, EffectHandler] | None,
+    *,
+    timeout_s: float,
+    cancel_event: threading.Event,
+) -> dict[str, EffectHandler]:
+    """Combine default live handlers (`llm.chat`, `io.emit`, `human.ask`) with caller overrides."""
+    merged: dict[str, EffectHandler] = {
+        "llm.chat": OpenAIChatHandler(timeout_s=timeout_s, cancel_event=cancel_event),
+        "io.emit": IoEmitHandler(),
+        "human.ask": HumanAskHandler(cancel_event=cancel_event),
+    }
+    if overrides is not None:
+        merged.update(overrides)
+    return merged
+
+
 def run_agent(
     db_path: Path | str,
     *,
     agent_id: str,
     input_data: dict[str, Any] | None = None,
-    handlers: Mapping[str, EffectHandler],
+    handlers: Mapping[str, EffectHandler] | None = None,
     session_id: str | None = None,
     on_tick: Callable[[Tick], None] | None = None,
+    install_sigint: bool = True,
 ) -> RunResult:
     """Execute one persisted agent run: start.sql -> kernel.sql -> finish.sql.
 
-    Uses two WAL connections: a serialized `writer` for runs/effects/trace and a
-    separate `kernel_conn` whose read snapshot stays isolated for the whole CTE.
+    Uses a 3-thread architecture matching Spike 0: main thread handles SIGINT, a dedicated
+    SQLite worker thread owns both WAL connections (`writer` + `kernel_conn`), and an
+    `AsyncBatchExecutor` runs effect batches concurrently on a background asyncio loop.
     """
     if str(db_path) == ":memory:":
         raise ValueError("run_agent requires a file-backed database (WAL cannot share :memory:)")
@@ -153,120 +177,185 @@ def run_agent(
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
     input_json = json.dumps(payload)
 
-    writer = open_db(db_path)
-    kernel_conn: sqlite3.Connection | None = None
-    try:
-        # 1. Start the run row and freeze agent + settings definitions via start.sql.
-        with closing(
-            writer.execute(
-                load_sql("start.sql"),
-                {"agent_id": agent_id, "input": input_json, "session_id": session_id},
-            )
-        ) as cur:
-            start_row = cur.fetchone()
-        if start_row is None:
-            writer.rollback()
-            raise ValueError(f"Unknown agent: {agent_id}")
-        run_id = int(start_row["id"])
-        writer.commit()
+    executor = AsyncBatchExecutor()
+    kernel_conn_box: list[sqlite3.Connection | None] = [None]
+    outcome_box: list[RunResult | None] = [None]
+    error_box: list[BaseException | None] = [None]
 
-        trace_row = writer.execute(
-            "SELECT value FROM settings WHERE key = 'trace_level'"
-        ).fetchone()
-        trace_level = str(trace_row["value"]) if trace_row is not None else "full"
-
-        # 2. Open kernel_conn after committing start.sql so its snapshot sees the new run row,
-        # then stream kernel.sql ticks while committing trace rows live on writer.
-        kernel_conn = connect_db(db_path)
-        dispatcher = SysDispatcher(handlers, writer=writer, run_id=run_id)
-
-        last_tick: Tick | None = None
-        tick_count = 0
+    def _worker() -> None:
+        writer = open_db(db_path)
+        kernel_conn: sqlite3.Connection | None = None
         try:
+            # 1. Start the run row and freeze agent/model/tool/settings definitions via start.sql.
             with closing(
-                run_kernel(
-                    kernel_conn,
-                    agent_id=agent_id,
-                    input_data=payload,
-                    sys_fn=dispatcher,
-                    run_id=run_id,
+                writer.execute(
+                    load_sql("start.sql"),
+                    {"agent_id": agent_id, "input": input_json, "session_id": session_id},
                 )
-            ) as stream:
-                for tick in stream:
-                    tick_count += 1
-                    last_tick = tick
-                    if trace_level != "off":
-                        writer.execute(
-                            """
-                            INSERT INTO trace (
-                                run_id, tick, seq, status, phase, active_task,
-                                tasks, pending, completions, usage
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                run_id,
-                                tick.tick,
-                                tick.seq,
-                                tick.status,
-                                tick.phase,
-                                tick.active_task,
-                                json.dumps(tick.tasks),
-                                json.dumps(tick.pending),
-                                json.dumps(tick.completions),
-                                json.dumps(tick.usage),
-                            ),
-                        )
-                        writer.commit()
-                    if on_tick is not None:
-                        on_tick(tick)
-        except Exception as exc:
+            ) as cur:
+                start_row = cur.fetchone()
+            if start_row is None:
+                writer.rollback()
+                raise ValueError(f"Unknown agent: {agent_id}")
+            run_id = int(start_row["id"])
+            writer.commit()
+
+            trace_row = writer.execute(
+                "SELECT value FROM settings WHERE key = 'trace_level'"
+            ).fetchone()
+            trace_level = str(trace_row["value"]) if trace_row is not None else "full"
+
+            timeout_row = writer.execute(
+                "SELECT value FROM settings WHERE key = 'effect_timeout_s'"
+            ).fetchone()
+            try:
+                timeout_s = float(timeout_row["value"]) if timeout_row is not None else 60.0
+            except (TypeError, ValueError):
+                timeout_s = 60.0
+            executor.default_timeout_s = timeout_s
+
+            # 2. Open kernel_conn after committing start.sql so its snapshot sees the new run row.
+            # kernel_conn only streams read-only SELECT rows; writer handles all writes.
+            kernel_conn = connect_db(db_path)
+            kernel_conn_box[0] = kernel_conn
+            if executor.cancel_event.is_set():
+                kernel_conn.interrupt()
+
+            active_handlers = _build_handlers(
+                handlers,
+                timeout_s=timeout_s,
+                cancel_event=executor.cancel_event,
+            )
+            dispatcher = SysDispatcher(
+                active_handlers,
+                writer=writer,
+                run_id=run_id,
+                executor=executor,
+            )
+
+            last_tick: Tick | None = None
+            tick_count = 0
+            try:
+                with closing(
+                    run_kernel(
+                        kernel_conn,
+                        agent_id=agent_id,
+                        input_data=payload,
+                        sys_fn=dispatcher,
+                        run_id=run_id,
+                    )
+                ) as stream:
+                    for tick in stream:
+                        tick_count += 1
+                        last_tick = tick
+                        if trace_level != "off":
+                            writer.execute(
+                                """
+                                INSERT INTO trace (
+                                    run_id, tick, seq, status, phase, active_task,
+                                    tasks, pending, completions, usage
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    run_id,
+                                    tick.tick,
+                                    tick.seq,
+                                    tick.status,
+                                    tick.phase,
+                                    tick.active_task,
+                                    json.dumps(tick.tasks),
+                                    json.dumps(tick.pending),
+                                    json.dumps(tick.completions),
+                                    json.dumps(tick.usage),
+                                ),
+                            )
+                            writer.commit()
+                        if on_tick is not None:
+                            on_tick(tick)
+            except Exception as exc:
+                kernel_conn_box[0] = None
+                kernel_conn.close()
+                kernel_conn = None
+                writer.rollback()
+                is_cancelled = executor.cancel_event.is_set()
+                writer.execute(
+                    load_sql("finish.sql"),
+                    {
+                        "run_id": run_id,
+                        "status": "cancelled" if is_cancelled else "failed",
+                        "result": json.dumps(
+                            {"error": "cancelled" if is_cancelled else str(exc)}
+                        ),
+                        "usage": json.dumps(
+                            last_tick.usage if last_tick is not None else {"tokens": 0}
+                        ),
+                    },
+                )
+                writer.commit()
+                raise
+
+            # 3. Close kernel_conn before finish/checkpoint so no reader blocks WAL truncation.
+            kernel_conn_box[0] = None
             kernel_conn.close()
             kernel_conn = None
-            writer.rollback()
+            if last_tick is None:
+                raise RuntimeError(f"Kernel produced no ticks for run {run_id}")
+
+            t1_result = last_tick.tasks.get("t1", {}).get("result")
             writer.execute(
                 load_sql("finish.sql"),
                 {
                     "run_id": run_id,
-                    "status": "failed",
-                    "result": json.dumps({"error": str(exc)}),
-                    "usage": json.dumps(
-                        last_tick.usage if last_tick is not None else {"tokens": 0}
-                    ),
+                    "status": last_tick.status,
+                    "result": json.dumps(t1_result) if t1_result is not None else None,
+                    "usage": json.dumps(last_tick.usage),
                 },
             )
             writer.commit()
-            raise
 
-        # 3. Close kernel_conn before finish/checkpoint so no reader blocks WAL truncation.
-        kernel_conn.close()
-        kernel_conn = None
-        if last_tick is None:
-            raise RuntimeError(f"Kernel produced no ticks for run {run_id}")
+            outcome_box[0] = RunResult(
+                run_id=run_id,
+                status=last_tick.status,
+                result=t1_result,
+                usage=last_tick.usage,
+                ticks=tick_count,
+            )
+        except BaseException as exc:
+            error_box[0] = exc
+        finally:
+            kernel_conn_box[0] = None
+            if kernel_conn is not None:
+                kernel_conn.close()
+            checkpoint_wal(writer)
+            writer.close()
 
-        t1_result = last_tick.tasks.get("t1", {}).get("result")
-        writer.execute(
-            load_sql("finish.sql"),
-            {
-                "run_id": run_id,
-                "status": last_tick.status,
-                "result": json.dumps(t1_result) if t1_result is not None else None,
-                "usage": json.dumps(last_tick.usage),
-            },
-        )
-        writer.commit()
+    def _on_sigint(_signum: int, _frame: object) -> None:
+        executor.cancel()
+        conn = kernel_conn_box[0]
+        if conn is not None:
+            conn.interrupt()
 
-        return RunResult(
-            run_id=run_id,
-            status=last_tick.status,
-            result=t1_result,
-            usage=last_tick.usage,
-            ticks=tick_count,
-        )
+    manage_sigint = install_sigint and threading.current_thread() is threading.main_thread()
+    prev_handler = signal.signal(signal.SIGINT, _on_sigint) if manage_sigint else None
+    worker_thread = threading.Thread(target=_worker, name="agent_sql_worker", daemon=True)
+    cancelled = False
+    try:
+        worker_thread.start()
+        while worker_thread.is_alive():
+            worker_thread.join(timeout=0.02)
     finally:
-        if kernel_conn is not None:
-            kernel_conn.close()
-        checkpoint_wal(writer)
-        writer.close()
+        cancelled = executor.cancel_event.is_set()
+        if manage_sigint and prev_handler is not None:
+            signal.signal(signal.SIGINT, prev_handler)
+        executor.close()
+
+    if cancelled:
+        raise KeyboardInterrupt("Agent run cancelled")
+    if error_box[0] is not None:
+        raise error_box[0]
+    if outcome_box[0] is None:
+        raise RuntimeError("Worker finished without producing a RunResult")
+    return outcome_box[0]
 
 
 def format_tick(t: Tick) -> str:
