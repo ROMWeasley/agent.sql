@@ -118,7 +118,7 @@ CREATE TABLE IF NOT EXISTS trace (
 );
 
 INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '50');
-INSERT OR IGNORE INTO settings (key, value) VALUES ('trace_level', 'full');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('trace_level', 'steps');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('effect_timeout_s', '60');
 
 -- Checked by host/db.py on open to fail fast on incompatible schema versions.

@@ -251,7 +251,7 @@ def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path)
         defs = json.loads(run_row["definitions"])
         assert defs["agent"]["id"] == "assistant"
         assert defs["agent"]["instruction"] == "Be concise."
-        assert defs["settings"]["trace_level"] == "full"
+        assert defs["settings"]["trace_level"] == "steps"
 
         effects_rows = conn.execute(
             "SELECT * FROM effects WHERE run_id = ?", (outcome.run_id,)

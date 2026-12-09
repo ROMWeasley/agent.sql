@@ -1,0 +1,430 @@
+"""Tests for Step 5: SQL validation/trace views, trace_level='steps', and CLI."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Generator
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_sql.handlers import (
+    GEMINI_HYDROGEN_MODEL,
+    make_py_call_handler,
+    register_google_model,
+    tool,
+)
+from agent_sql.host.cli import main as cli_main
+from agent_sql.host.db import connect_db, open_db
+from agent_sql.host.runner import run_agent
+
+
+@contextmanager
+def _local_openai_server(handler_fn: Any) -> Generator[str, None, None]:
+    """Run an in-process HTTP server for end-to-end CLI tests."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            status, body = handler_fn(payload)
+            encoded = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/v1beta/openai"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_definition_errors_view_catches_invalid_configs() -> None:
+    """definition_errors reports missing/unknown models, empty sql tools, and bad settings."""
+    with closing(open_db()) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('ok_agent', 'llm', 'gemini')"
+        )
+        assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
+
+        # Add various broken definitions (check agent_missing_model before default_model is set).
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('seq_agent', 'sequential', NULL)"
+        )
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('no_model', 'llm', NULL)")
+        assert (
+            "agent_missing_model",
+            "no_model",
+        ) in {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute("SELECT kind, entity_id FROM definition_errors").fetchall()
+        }
+
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('bad_model', 'llm', 'missing')"
+        )
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('sql_srv', 'sql')")
+        conn.execute("INSERT INTO tools (server_id, name, body) VALUES ('sql_srv', 'q', '   ')")
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('empty_py', 'python')")
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('ok_agent', 'empty_py', NULL)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('trace_level', 'verbose')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', '0')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('effect_timeout_s', '-5')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('default_model', 'ghost')"
+        )
+
+        rows = conn.execute(
+            "SELECT kind, entity_id FROM definition_errors ORDER BY kind, entity_id"
+        ).fetchall()
+        found = {(r["kind"], r["entity_id"]) for r in rows}
+
+        assert ("agent_unsupported_kind", "seq_agent") in found
+        assert ("agent_unknown_model", "bad_model") in found
+        assert ("sql_tool_missing_body", "sql_srv.q") in found
+        assert ("empty_tool_server_binding", "ok_agent->empty_py") in found
+        assert ("invalid_setting", "trace_level") in found
+        assert ("invalid_setting", "max_ticks") in found
+        assert ("invalid_setting", "effect_timeout_s") in found
+        assert ("invalid_setting", "default_model") in found
+
+
+def test_run_agent_preflight_blocks_invalid_definitions_before_creating_run(
+    tmp_path: Path,
+) -> None:
+    """run_agent rejects runs with definition_errors when using the live llm.chat handler."""
+    db_path = tmp_path / "invalid.db"
+    with closing(open_db(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('assistant', 'llm', 'unregistered')"
+        )
+        conn.commit()
+
+    with pytest.raises(ValueError, match="Invalid definitions"):
+        run_agent(db_path, agent_id="assistant", input_data={"prompt": "hi"}, install_sigint=False)
+
+    with closing(connect_db(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+
+
+def test_trace_level_steps_and_observability_views(tmp_path: Path) -> None:
+    """Default trace_level='steps' checkpoints effect/halt ticks and powers SQL summary views."""
+
+    @tool
+    def inc(n: int) -> int:
+        return n + 1
+
+    registry = make_py_call_handler([inc])
+    db_path = tmp_path / "steps.db"
+    with closing(open_db(db_path)) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('assistant', 'llm', 'gemini')"
+        )
+        registry.sync_to_db(conn, agent_id="assistant")
+        conn.commit()
+
+    turn = 0
+
+    def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return {
+                "ok": True,
+                "value": {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "inc", "arguments": '{"n":1}'},
+                        },
+                        {
+                            "id": "c2",
+                            "type": "function",
+                            "function": {"name": "inc", "arguments": '{"n":2}'},
+                        },
+                    ],
+                    "usage": {"total_tokens": 10},
+                },
+            }
+        return {"ok": True, "value": {"content": "done: 2 and 3", "usage": {"total_tokens": 6}}}
+
+    outcome = run_agent(
+        db_path,
+        agent_id="assistant",
+        input_data={"prompt": "inc"},
+        handlers={"llm.chat": fake_llm, "py.call": registry},
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+
+    with closing(connect_db(db_path)) as conn:
+        # Checkpoints stored only on tick=0, phase='effect', and phase='halt'.
+        rows = conn.execute(
+            "SELECT tick, phase, tasks IS NOT NULL AS has_tasks FROM trace"
+            " WHERE run_id = ? ORDER BY tick",
+            (outcome.run_id,),
+        ).fetchall()
+        for r in rows:
+            expected = r["tick"] == 0 or r["phase"] in ("effect", "halt")
+            assert bool(r["has_tasks"]) is expected
+
+        summary = conn.execute(
+            "SELECT * FROM run_summary WHERE run_id = ?", (outcome.run_id,)
+        ).fetchone()
+        assert summary["agent_id"] == "assistant"
+        assert summary["model_name"] == GEMINI_HYDROGEN_MODEL
+        assert summary["status"] == "done"
+        assert summary["llm_calls"] == 2
+        assert summary["tool_calls"] == 2
+        assert summary["effect_count"] == 4
+        assert summary["tokens"] == 16
+
+        effects_timeline = conn.execute(
+            "SELECT effect_summary, batch_ms, has_checkpoint FROM trace_timeline"
+            " WHERE run_id = ? AND phase = 'effect' ORDER BY tick",
+            (outcome.run_id,),
+        ).fetchall()
+        assert len(effects_timeline) == 3
+        assert "llm.chat -> ok" in effects_timeline[0]["effect_summary"]
+        assert "py.call(inc) -> ok, " in effects_timeline[1]["effect_summary"]
+        assert effects_timeline[1]["batch_ms"] is not None
+        assert effects_timeline[1]["has_checkpoint"] == 1
+
+
+def test_cli_sql_check_run_trace_and_runs_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI executes SQL, validates definitions, runs live tool agents, and renders traces."""
+    monkeypatch.setenv("GEMINI_API_KEY", "cli-test-secret")
+    tools_file = tmp_path / "my_tools.py"
+    tools_file.write_text(
+        "from agent_sql.handlers import tool\n\n"
+        "@tool\n"
+        "def mul(a: int, b: int) -> int:\n"
+        '    """Multiply two numbers."""\n'
+        "    return a * b\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "cli.db"
+
+    def api_responder(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if payload["messages"][-1]["role"] == "user":
+            return (
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_mul",
+                                        "type": "function",
+                                        "function": {"name": "mul", "arguments": '{"a":6,"b":7}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"total_tokens": 11},
+                },
+            )
+        return (
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": f"Answer={payload['messages'][-1]['content']}",
+                        }
+                    }
+                ],
+                "usage": {"total_tokens": 5},
+            },
+        )
+
+    with _local_openai_server(api_responder) as base_url:
+        setup_sql = tmp_path / "setup.sql"
+        setup_sql.write_text(
+            "INSERT INTO models (id, provider, model_name, base_url, api_key_env)\n"
+            f"VALUES ('gemini', 'google', '{GEMINI_HYDROGEN_MODEL}', "
+            f"'{base_url}', 'GEMINI_API_KEY');\n"
+            "INSERT INTO agents (id, kind, model_id, instruction)\n"
+            "VALUES ('calc', 'llm', 'gemini', 'Use mul.');\n",
+            encoding="utf-8",
+        )
+        assert cli_main(["--db", str(db_path), "sql", "--file", str(setup_sql)]) == 0
+        assert cli_main(["--db", str(db_path), "check"]) == 0
+        assert "ok (1 agents, 1 models, 0 tools)" in capsys.readouterr().out
+
+        rc = cli_main(
+            [
+                "run",
+                "--db",
+                str(db_path),
+                "calc",
+                "multiply 6 and 7",
+                "--tools",
+                str(tools_file),
+                "--bind-tools",
+                "--stream",
+                "--no-color",
+            ]
+        )
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == "Answer=42"
+        assert "effect  llm.chat" in captured.err
+        assert "effect  py.call(mul)" in captured.err
+        assert "done  tokens=16" in captured.err
+
+    # Structured JSON input passes straight into t1.input, and `trace` / `runs` inspect it.
+    assert (
+        cli_main(["--db", str(db_path), "sql", "SELECT id, kind FROM agents ORDER BY id"]) == 0
+    )
+    sql_out = capsys.readouterr().out
+    assert "calc" in sql_out
+
+    assert cli_main(["--db", str(db_path), "trace", "--no-color"]) == 0
+    trace_out = capsys.readouterr().out
+    assert "run #1" in trace_out
+    assert "py.call(mul) -> ok" in trace_out
+    assert "result: Answer=42" in trace_out
+
+    assert cli_main(["--db", str(db_path), "trace", "1", "--json"]) == 0
+    trace_json = json.loads(capsys.readouterr().out)
+    assert trace_json["summary"]["run_id"] == 1
+    assert trace_json["summary"]["status"] == "done"
+
+    assert cli_main(["--db", str(db_path), "runs", "--no-color"]) == 0
+    runs_out = capsys.readouterr().out
+    assert "calc" in runs_out
+    assert GEMINI_HYDROGEN_MODEL in runs_out
+
+    # Invalid definitions fail `check` cleanly with exit code 1.
+    assert (
+        cli_main(
+            ["--db", str(db_path), "sql", "INSERT INTO agents (id, kind) VALUES ('broken', 'llm')"]
+        )
+        == 0
+    )
+    assert cli_main(["--db", str(db_path), "check", "--no-color"]) == 1
+    assert "broken" in capsys.readouterr().err
+
+
+def test_public_package_exports() -> None:
+    """Top-level `agent_sql` package exports the documented Python API."""
+    import agent_sql
+
+    for sym in (
+        "RunResult",
+        "Tick",
+        "ToolRegistry",
+        "connect_db",
+        "open_db",
+        "register_google_model",
+        "register_model",
+        "reset_db",
+        "run_agent",
+        "run_kernel",
+        "tool",
+    ):
+        assert hasattr(agent_sql, sym)
+
+
+def test_scoped_preflight_allows_unrelated_broken_rows_and_blocks_unsupported_kind(
+    tmp_path: Path,
+) -> None:
+    """Preflight rejects unsupported target agent kinds while ignoring unrelated broken rows."""
+    db_path = tmp_path / "scoped.db"
+    with closing(open_db(db_path)) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('assistant', 'llm', 'gemini')"
+        )
+        # Unrelated broken definitions in the same DB:
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('other_broken', 'llm')")
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('seq_agent', 'sequential')")
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('sql_srv', 'sql')")
+        conn.execute("INSERT INTO tools (server_id, name, body) VALUES ('sql_srv', 'bad', '')")
+        conn.commit()
+
+    # Running valid 'assistant' succeeds despite unrelated errors in the DB.
+    outcome = run_agent(
+        db_path,
+        agent_id="assistant",
+        input_data={"prompt": "hi"},
+        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+
+    # Running unsupported 'seq_agent' fails preflight even with custom llm.chat handler.
+    with pytest.raises(ValueError, match="not implemented in v0"):
+        run_agent(
+            db_path,
+            agent_id="seq_agent",
+            input_data={"prompt": "hi"},
+            handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+            install_sigint=False,
+        )
+
+    # Full-DB `agent-sql check` still catches the unrelated broken rows.
+    assert cli_main(["--db", str(db_path), "check", "--no-color"]) == 1
+
+
+def test_cli_entrypoints_help() -> None:
+    """Installed `agent-sql` script and `python -m agent_sql` both launch cleanly."""
+    script_path = Path(sys.executable).with_name("agent-sql")
+    assert script_path.is_file()
+    proc_script = subprocess.run(  # noqa: S603
+        [str(script_path), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_script.returncode == 0
+    assert "agent-sql" in proc_script.stdout
+
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    proc_mod = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "agent_sql", "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mod.returncode == 0
+    assert "agent-sql" in proc_mod.stdout

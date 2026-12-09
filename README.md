@@ -94,21 +94,30 @@ With just this loop and `sys()`, almost everything else (parallel sub-agents, ro
 
 For the full design (task map, composite agents, WAL concurrency, replay, and SQLite details), see [`docs/architecture.md`](docs/architecture.md).
 
-## Usage (planned)
+## Usage (`v0`)
 
-Once v0 lands, defining and running an agent will look roughly like:
-
-```sql
-INSERT INTO agents (id, kind, model_id, instruction)
-VALUES ('assistant', 'llm', 'fast', 'Answer clearly and use tools when needed.');
-```
+Define a model and an agent with SQL, attach Python `@tool` functions, and run the query:
 
 ```bash
-agent-sql run assistant "Check the latest status and summarize it."
+export GEMINI_API_KEY="your-key"
+
+uv run agent-sql sql "
+INSERT INTO models (id, provider, model_name, base_url, api_key_env)
+VALUES ('gemini', 'google', 'gemini-4-hydrogen',
+        'https://generativelanguage.googleapis.com/v1beta/openai', 'GEMINI_API_KEY');
+
+INSERT INTO agents (id, kind, model_id, instruction)
+VALUES ('assistant', 'llm', 'gemini', 'Answer clearly and use tools when needed.');
+"
+
+uv run agent-sql check
+uv run agent-sql run assistant "Check 19 + 23" --tools tools.py --bind-tools --stream
+uv run agent-sql trace
 ```
 
 ## Current stage
 
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
-- [ ] **v0** *(in progress)*: walking skeleton with a single `llm` agent loop, `sys()`, Python tools, and CLI
+- [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
+- [ ] **v1** *(next)*: composite agents (`sequential`, `parallel`, `loop`, `router`, `map`), scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets

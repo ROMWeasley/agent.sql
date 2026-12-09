@@ -7,7 +7,7 @@ import signal
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,7 +36,7 @@ from agent_sql.host.sys import SysDispatcher
 @contextmanager
 def _local_openai_server(
     handler_fn: Any,
-) -> Iterator[tuple[str, list[tuple[dict[str, str], dict[str, Any]]]]]:
+) -> Generator[tuple[str, list[tuple[dict[str, str], dict[str, Any]]]], None, None]:
     """Run an in-process ThreadingHTTPServer capturing OpenAI-compatible POST requests."""
     requests_log: list[tuple[dict[str, str], dict[str, Any]]] = []
     lock = threading.Lock()

@@ -43,6 +43,8 @@ def init_db(conn: sqlite3.Connection) -> None:
 
     schema_sql = (KERNEL_DIR / "schema.sql").read_text(encoding="utf-8")
     conn.executescript(schema_sql)
+    views_sql = (KERNEL_DIR / "views.sql").read_text(encoding="utf-8")
+    conn.executescript(views_sql)
 
 
 def open_db(path: str | Path = ":memory:") -> sqlite3.Connection:

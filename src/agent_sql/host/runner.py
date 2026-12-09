@@ -186,6 +186,56 @@ def run_agent(
         writer = open_db(db_path)
         kernel_conn: sqlite3.Connection | None = None
         try:
+            # 0. Fail fast on invalid definitions for this agent/settings before opening a run.
+            # Unrelated broken rows in the DB must not block running a valid agent; skip model
+            # checks when the caller overrides `llm.chat` directly.
+            err_rows = writer.execute(
+                """
+                SELECT de.kind, de.entity_id, de.message
+                FROM definition_errors AS de
+                WHERE (
+                    de.kind = 'invalid_setting'
+                    AND (
+                        de.entity_id != 'default_model'
+                        OR EXISTS (
+                            SELECT 1
+                            FROM agents AS a
+                            WHERE a.id = :agent_id
+                              AND a.kind = 'llm'
+                              AND a.model_id IS NULL
+                        )
+                    )
+                )
+                OR de.entity_id = :agent_id
+                OR (
+                    de.kind = 'empty_tool_server_binding'
+                    AND SUBSTR(de.entity_id, 1, LENGTH(:agent_id) + 2) = (:agent_id || '->')
+                )
+                OR (
+                    de.kind = 'sql_tool_missing_body'
+                    AND EXISTS (
+                        SELECT 1
+                        FROM agent_tools AS at
+                        JOIN tools AS t
+                          ON t.server_id = at.server_id
+                         AND (at.tool_name IS NULL OR at.tool_name = t.name)
+                        WHERE at.agent_id = :agent_id
+                          AND (t.server_id || '.' || t.name) = de.entity_id
+                    )
+                )
+                """,
+                {"agent_id": agent_id},
+            ).fetchall()
+            if handlers is not None and "llm.chat" in handlers:
+                err_rows = [
+                    r
+                    for r in err_rows
+                    if r["kind"] not in ("agent_missing_model", "agent_unknown_model")
+                ]
+            if err_rows:
+                summary = "; ".join(f"{r['entity_id']}: {r['message']}" for r in err_rows)
+                raise ValueError(f"Invalid definitions: {summary}")
+
             # 1. Start the run row and freeze agent/model/tool/settings definitions via start.sql.
             with closing(
                 writer.execute(
@@ -203,7 +253,7 @@ def run_agent(
             trace_row = writer.execute(
                 "SELECT value FROM settings WHERE key = 'trace_level'"
             ).fetchone()
-            trace_level = str(trace_row["value"]) if trace_row is not None else "full"
+            trace_level = str(trace_row["value"]) if trace_row is not None else "steps"
 
             timeout_row = writer.execute(
                 "SELECT value FROM settings WHERE key = 'effect_timeout_s'"
@@ -249,6 +299,11 @@ def run_agent(
                         tick_count += 1
                         last_tick = tick
                         if trace_level != "off":
+                            save_snapshot = trace_level == "full" or (
+                                tick.tick == 0
+                                or tick.phase in ("effect", "halt")
+                                or tick.tick % 50 == 0
+                            )
                             writer.execute(
                                 """
                                 INSERT INTO trace (
@@ -263,9 +318,9 @@ def run_agent(
                                     tick.status,
                                     tick.phase,
                                     tick.active_task,
-                                    json.dumps(tick.tasks),
-                                    json.dumps(tick.pending),
-                                    json.dumps(tick.completions),
+                                    json.dumps(tick.tasks) if save_snapshot else None,
+                                    json.dumps(tick.pending) if save_snapshot else None,
+                                    json.dumps(tick.completions) if save_snapshot else None,
                                     json.dumps(tick.usage),
                                 ),
                             )
