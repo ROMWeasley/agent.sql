@@ -1,0 +1,49 @@
+{
+  "name": "agent.sql",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "vscode",
+  "forwardPorts": [],
+  "otherPortsAttributes": {
+    "onAutoForward": "ignore"
+  },
+  "postCreateCommand": "uv sync --frozen",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/home/vscode/.venv/bin/python",
+        "task.allowAutomaticTasks": "off",
+        "npm.autoDetect": "off",
+        "telemetry.telemetryLevel": "off"
+      }
+    }
+  },
+  "containerEnv": {
+    "UV_PROJECT_ENVIRONMENT": "/home/vscode/.venv",
+    "UV_LINK_MODE": "copy",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "DO_NOT_TRACK": "1",
+    "DISABLE_TELEMETRY": "1"
+  },
+  "remoteEnv": {
+    "SSH_AUTH_SOCK": "",
+    "GIT_TERMINAL_PROMPT": "0"
+  },
+  "mounts": [
+    "source=agent-sql-uv-cache,target=/home/vscode/.cache/uv,type=volume",
+    "source=agent-sql-venv,target=/home/vscode/.venv,type=volume"
+  ],
+  "runArgs": [
+    "--security-opt=no-new-privileges:true",
+    "--cap-drop=ALL",
+    "--memory=4g",
+    "--memory-swap=4g",
+    "--pids-limit=512",
+    "--ulimit=core=0"
+  ]
+}
