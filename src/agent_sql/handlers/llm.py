@@ -274,7 +274,11 @@ class OpenAIChatHandler:
         )
 
         url = _completions_url(base_url)
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "agent.sql/0.0.1",
+        }
         if api_key is not None:
             headers["Authorization"] = f"Bearer {api_key}"
         body = json.dumps(payload).encode("utf-8")

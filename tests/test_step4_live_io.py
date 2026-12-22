@@ -221,6 +221,7 @@ def test_live_http_gemini_react_tool_loop_with_default_handler(
     ) -> tuple[int, dict[str, str], dict[str, Any]]:
         assert path == "/v1beta/openai/chat/completions"
         assert headers["authorization"] == "Bearer test-secret-not-in-db"
+        assert headers["user-agent"] == "agent.sql/0.0.1"
         assert payload["model"] == GEMINI_HYDROGEN_MODEL
         assert payload["reasoning_effort"] == "high"
 
