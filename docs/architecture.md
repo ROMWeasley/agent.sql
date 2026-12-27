@@ -67,7 +67,7 @@ A call stack can only express one thread of execution, but parallel sub-agents n
   "tasks": {
     "t1": {"seq": 1, "agent": "pipeline",   "status": "waiting", "waiting_on": ["t2"], "pc": 1,
            "scope": {"topic": "...", "research": null}},
-    "t2": {"seq": 2, "agent": "researcher", "status": "waiting", "waiting_on": ["r9_e7"],
+    "t2": {"seq": 2, "agent": "researcher", "status": "waiting", "waiting_on": ["e7"],
            "parent": "t1", "input": {"topic": "..."}, "result": null, "messages": [], "iter": 2}
   },
   "pending":     [],
@@ -76,9 +76,9 @@ A call stack can only express one thread of execution, but parallel sub-agents n
 }
 ```
 
-A task is runnable when it is `ready`, or when it is `waiting` and everything in `waiting_on` has arrived (either finished child tasks or keys in `completions`). A composite agent (sequential, parallel, ...) spawns child tasks and waits on their ids. Nesting, recursion and fan-out all fall out of this without mutual recursion between CTEs. `messages` holds previous turns, tool calls (preserving provider metadata like `extra_content`) and results in the OpenAI chat format.
+A task is runnable when it is `ready`, or when it is `waiting` and everything in `waiting_on` has arrived (either finished child tasks or keys in `completions`). Task IDs (`t<n>`) and effect IDs (`e<n>`) use disjoint prefixes so entries in `waiting_on` never collide. A composite agent (sequential, parallel, ...) spawns child tasks and waits on their ids. Nesting, recursion and fan-out all fall out of this without mutual recursion between CTEs. `messages` holds previous turns, tool calls (preserving provider metadata like `extra_content`) and results in the OpenAI chat format.
 
-**Data flow is scoped, not global.** Children never write shared state; each child writes only its own `result`. When a child finishes, its parent stores that result under the child's `output_key` in its own `scope` (for parallel children: on join, in child order). A child receives a snapshot when it is spawned: its `input` is the parent's `scope` patched with its explicit arguments, so a sequential child sees the results of earlier siblings. Because every composite task has its own scope, recursive or repeated sub-agents never overwrite each other's keys. The root task's scope is the run's state and becomes the run result. A run's entry input is a JSON object (default `{}`), so prompts are optional: `{"prompt": "..."}` seeds an initial user turn for chat-style agents, while autonomous or structured agents can run without one.
+**Data flow is scoped, not global.** Children never write shared state; each child writes only its own `result`. When a child finishes, its parent stores that result under the child's `output_key` in its own `scope` (for parallel children: on join, in child order). A child receives a snapshot when it is spawned: its `input` is the parent's `scope` patched with its explicit arguments, so a sequential child sees the results of earlier siblings. Because every composite task has its own scope, recursive or repeated sub-agents never overwrite each other's keys. The root task's scope is the run's state and becomes the run result; each composite task writes its final `scope` into `result` on completion so the host and `finish.sql` stay agent-agnostic. A run's entry input is a JSON object (default `{}`), so prompts are optional: `{"prompt": "..."}` seeds an initial user turn for chat-style agents, while autonomous or structured agents can run without one.
 
 ### 2.4 Why there is only one impure call
 
@@ -86,14 +86,14 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 
 **Results can be reused.** Once an effect completes, its result stays in `completions` until consumed, so later ticks can read it as often as needed without re-calling `sys()`. When rebuilding JSON objects from `json_each(...)`, wrap nested objects, arrays and booleans via `CASE e.type` + `json(...)` rather than passing raw `e.value`, otherwise SQLite double-encodes objects as strings and turns booleans into `0`/`1`. When merging overlapping JSON maps (`scope` patching, `completions`), filter base keys with `WHERE json_type(patch, '$.' || b.key) IS NULL` before `UNION ALL`, otherwise duplicate keys cause `json_extract` to return the stale first entry. Keep variadic `json_object`/`json_set` calls small (≤ 63 pairs) for builds compiled with `MAX_FUNCTION_ARG=127`.
 
-**Getting a fresh value** (time, random, a second LLM sample). Every effect carries an id (`r<run>_e<seq>`), and `sys()` is idempotent per id: same id returns the cached result, new id makes a new call. `sys()` also remembers `(op, args)` per id and returns an error completion if the same id reappears with different arguments (catching kernel non-determinism). Any key interpolated into SQLite JSON paths (`effect_id`, `task_id`, `agents.id`, `output_key`) must match `[a-zA-Z0-9_-]+`; untrusted strings from models or tools (like `tool_call.id`) are never used as JSON path keys.
+**Getting a fresh value** (time, random, a second LLM sample). Every effect carries a run-local id (`e<seq>`, scoped by `(run_id, effect_id)` in `effects` so `:run_id` stays out of `kernel.sql` and forks can copy prefix rows directly; v0 used `r<run>_e<seq>`), and `sys()` is idempotent per `(run_id, effect_id)`: same id returns the cached result, new id makes a new call. `sys()` also remembers `(op, args)` per id and returns an error completion if the same id reappears with different arguments (catching kernel non-determinism). Any key interpolated into SQLite JSON paths (`effect_id`, `task_id`, `agents.id`, `output_key`) must match `[a-zA-Z0-9_-]+`; untrusted strings from models or tools (like `tool_call.id`) are never used as JSON path keys.
 
 **Pure helpers.** Deterministic functions without I/O (such as `{key}` template rendering, which is awkward and prone to nested-placeholder bugs in SQL) may be registered as `deterministic=True` UDFs. Calling them twice is harmless. Each one is listed here (planned: `render()`), and the goal is to keep that list short.
 
 ### 2.5 Failures
 
-- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls are retried with a new effect id up to `max_retries`, then the task fails.
-- **A failed task fails its parent** (fail-fast). Siblings and their descendants are cancelled (propagated via parent/ancestor status so grandchildren don't keep running). In-flight effects still finish and their completions are dropped.
+- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls are retried with a new effect id up to `max_retries`, then the task fails. Per-model pacing (`max_concurrency`, optional `min_interval_s`) and `Retry-After` backoff keep parallel sub-agents within single-key rate limits.
+- **A failed task fails its parent** (fail-fast). Siblings and their descendants are cancelled (via ancestor status checks in `sched`, so grandchildren stop immediately). In-flight effects still finish and their completions are dropped.
 - **Run-level stops** end the run with a status instead of an error: `stuck` (deadlock, see §2.2) and `limit` (`max_ticks` or a budget, see §8).
 - **`sys()` never raises.** Anything unexpected becomes an error completion, because an exception escaping a UDF aborts the whole statement.
 
@@ -111,12 +111,12 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 `sys()` takes a JSON array of effects and returns completions keyed by id.
 
 ```json
-[{"id": "r9_e7", "op": "llm.chat", "args": {}},
- {"id": "r9_e8", "op": "py.call",  "args": {"server": "python", "name": "calculator", "arguments": {}}}]
+[{"id": "e7", "op": "llm.chat", "args": {}},
+ {"id": "e8", "op": "py.call",  "args": {"server": "python", "name": "calculator", "arguments": {}}}]
 ```
 ```json
-{"r9_e7": {"ok": true,  "value": {}, "meta": {"ms": 812}},
- "r9_e8": {"ok": false, "error": "timeout"}}
+{"e7": {"ok": true,  "value": {}, "meta": {"ms": 812}},
+ "e8": {"ok": false, "error": "timeout"}}
 ```
 
 Rules:
@@ -145,20 +145,21 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 | `agents` | `id`, `kind`, `model_id`, `instruction`, `output_key`, `description`, `input_schema`, `config` (JSON) |
 | `agent_children` | `(parent, position, child, condition)` for composite agents |
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
+| `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, duplicate `output_key`s among parallel children, ...), and runs refuse to start while it is non-empty.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, duplicate `output_key`s among parallel children, tool/sub-agent name collisions, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty.
 
 **Runtime:**
 
 | Table | Purpose |
 |---|---|
 | `runs` | one row per run: agent, status, optional `session_id`, input, result, usage, definitions snapshot |
-| `effects` | one row per executed effect (`effect_id`, `op`, `args`, `completion`): durable journal written by `sys()` as each effect completes; powers idempotency, crash recovery and replay |
+| `effects` | one row per executed effect (`PRIMARY KEY (run_id, effect_id)`, `op`, `args`, `completion`): durable journal written by `sys()` as each effect completes; powers idempotency, crash recovery and replay |
 | `trace` | one row per tick (`run_id`, `tick`, periodic world checkpoints per `trace_level`), written by the host cursor for observability and resume/fork |
 
 Observability is a set of views over `trace` (timeline, spans, token usage, cost). Whether it is on, and how much it records, is a row in `settings`.
 
-**Connections.** Because the kernel holds a read transaction for the whole run, the DB uses WAL mode and all writes (`effects` and `trace`) go through a single serialized writer connection while the kernel cursor is open. That gives the kernel snapshot isolation against definition edits mid-run. The trade-off is that the WAL cannot checkpoint past an active reader, so it grows during a run and shrinks back to zero via `PRAGMA wal_checkpoint(TRUNCATE)` once the cursor closes (if long human waits make it large, the journal can move to a separate DB file). WAL requires a local filesystem; on WSL, keep databases on the Linux side rather than `/mnt/c`.
+**Connections.** Because the kernel holds a read transaction for the whole run, the DB uses WAL mode and all writes (`effects` and `trace`) go through a single serialized writer connection while the kernel cursor is open. That gives the kernel snapshot isolation against definition edits mid-run. The trade-off is that the WAL cannot checkpoint past an active reader, so it grows during a run and shrinks back to zero via `PRAGMA wal_checkpoint(TRUNCATE)` once the cursor closes (if long human waits make it large, the journal can move to a separate DB file). WAL requires a local filesystem; on WSL, keep databases on the Linux side rather than `/mnt/c`. Schema compatibility is tracked with `PRAGMA user_version`; pre-1.0 breaking changes bump `user_version` and fail fast on mismatch.
 
 ---
 
@@ -179,7 +180,7 @@ Agents are built from a small set of building blocks, borrowed from Google ADK:
 | `router` | pick one child based on a condition over the scope |
 | `map` | run one child per element of an array and collect the results |
 
-Any agent can also be used as a tool by an `llm` agent (using its `description` and optional `input_schema`). The tool arguments become the child's input, and its result goes back to the model as the tool result. When the model calls three sub-agents in one turn, three tasks run in parallel. So 0, 1 or *n* sub-agents can come either from the model (dynamic) or from `parallel` / `map` (static). Internally, the 8 kinds lower to 4 kernel engines so `kernel.sql` stays compact: `llm`, `call` (also handles `human` via `human.ask`), `step` (`sequential`/`router`/`loop` via `pc`, `iter`, `condition`, `max_iterations` and all vs first-match), and `fanout` (`parallel`/`map` sharing one-by-one spawning and join).
+Any agent can also be used as a tool by an `llm` agent (using its `description` and optional `input_schema`). The tool arguments become the child's input, and its result goes back to the model as the tool result. When the model calls three sub-agents in one turn, three tasks run in parallel. So 0, 1 or *n* sub-agents can come either from the model (dynamic) or from `parallel` / `map` (static). Internally, the 8 kinds lower to 4 kernel engines so `kernel.sql` stays compact: `llm`, `call` (also handles `human` via `human.ask` and deliberate outputs via the built-in `io.emit` op), `step` (`sequential`/`router`/`loop` via `pc`, `iter`, `condition`, `max_iterations` and all vs first-match), and `fanout` (`parallel`/`map` sharing one-by-one spawning and join).
 
 Free-form graphs (arbitrary nodes and edges, LangGraph style) are not in scope for now. They could later become another kind, `graph`, with its own edges table.
 

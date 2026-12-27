@@ -103,7 +103,7 @@ export GEMINI_API_KEY="your-key"
 
 uv run agent-sql sql "
 INSERT INTO models (id, provider, model_name, base_url, api_key_env)
-VALUES ('gemini', 'google', 'gemini-4-hydrogen',
+VALUES ('gemini', 'google', 'gemini-4-helium',
         'https://generativelanguage.googleapis.com/v1beta/openai', 'GEMINI_API_KEY');
 
 INSERT INTO agents (id, kind, model_id, instruction)
