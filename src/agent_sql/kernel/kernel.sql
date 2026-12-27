@@ -1,11 +1,11 @@
--- Single-query agent loop (v0 ReAct + tools): every tick is one row in `world`.
+-- Single-query agent loop (v1: llm ReAct + call/human/io.emit): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
 -- Hot scheduling state (`tasks`, JSON text) is split from cold payloads (`contexts`, JSONB
 -- inside the CTE and converted to JSON text in the outer SELECT) so `sched` and `effect`
 -- ticks pass `contexts` through untouched.
--- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`) and batched
+-- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`, `call_step`) and batched
 -- impure EFFECT ticks (`effect`, the sole place `sys()` is invoked). Each recursive
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
@@ -28,27 +28,34 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'result', NULL
             )
         ),
-        jsonb_object(
-            't1', jsonb_object(
-                'input', jsonb(:input),
-                'messages', CASE
-                    WHEN a.instruction != ''
-                     AND json_type(:input, '$.prompt') = 'text'
-                     AND (:input ->> '$.prompt') != '' THEN jsonb_array(
-                        jsonb_object('role', 'system', 'content', a.instruction),
-                        jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
-                    )
-                    WHEN a.instruction != '' THEN jsonb_array(
-                        jsonb_object('role', 'system', 'content', a.instruction)
-                    )
-                    WHEN json_type(:input, '$.prompt') = 'text'
-                     AND (:input ->> '$.prompt') != '' THEN jsonb_array(
-                        jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
-                    )
-                    ELSE jsonb('[]')
-                END
+        CASE
+            WHEN a.kind = 'llm' THEN jsonb_object(
+                't1', jsonb_object(
+                    'input', jsonb(:input),
+                    'messages', CASE
+                        WHEN a.instruction != ''
+                         AND json_type(:input, '$.prompt') = 'text'
+                         AND (:input ->> '$.prompt') != '' THEN jsonb_array(
+                            jsonb_object('role', 'system', 'content', a.instruction),
+                            jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
+                        )
+                        WHEN a.instruction != '' THEN jsonb_array(
+                            jsonb_object('role', 'system', 'content', a.instruction)
+                        )
+                        WHEN json_type(:input, '$.prompt') = 'text'
+                         AND (:input ->> '$.prompt') != '' THEN jsonb_array(
+                            jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
+                        )
+                        ELSE jsonb('[]')
+                    END
+                )
             )
-        ),
+            ELSE jsonb_object(
+                't1', jsonb_object(
+                    'input', jsonb(:input)
+                )
+            )
+        END,
         '[]',
         '{}',
         '{"tokens":0}'
@@ -100,6 +107,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN json_object('status', 'limit', 'phase', 'halt', 'active', NULL)
             WHEN pick.value IS NOT NULL AND a.kind = 'llm'
                 THEN json_object('status', 'running', 'phase', 'llm_step', 'active', pick.value)
+            WHEN pick.value IS NOT NULL AND a.kind IN ('call', 'human')
+                THEN json_object('status', 'running', 'phase', 'call_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL
                 THEN json_object('status', 'failed', 'phase', 'halt', 'active', NULL)
             WHEN json_array_length(w.pending) > 0
@@ -543,6 +552,306 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     WHERE w.status = 'running'
       AND w.phase = 'llm_step'
       AND (w.tasks ->> ('$.' || w.active_task || '.mode')) = 'tool_collect'
+
+    UNION ALL
+
+    -- REDUCE (call_step, ready): validate config/tool and enqueue py.call, io.emit, or human.ask.
+    -- Config errors fail the task cleanly with zero sys() calls.
+    SELECT
+        w.tick + 1,
+        CASE WHEN call_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
+        'running',
+        'sched',
+        NULL,
+        CASE
+            WHEN call_err.value IS NOT NULL THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object('error', call_err.value)
+                )
+            ELSE
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'waiting',
+                    '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
+                )
+        END,
+        w.contexts,
+        CASE
+            WHEN call_err.value IS NULL
+                THEN json_insert(w.pending, '$[#]', json(eff_spec.value))
+            ELSE w.pending
+        END,
+        w.completions,
+        w.usage
+    FROM world AS w
+    JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind = 'call'
+             AND json_type(a.config) = 'object'
+             AND json_type(a.config, '$.op') IS NULL
+             AND json_type(a.config, '$.tool') = 'text'
+             AND (a.config ->> '$.tool') != ''
+             AND (
+                 json_type(a.config, '$.server') IS NULL
+                 OR (
+                     json_type(a.config, '$.server') = 'text'
+                     AND (a.config ->> '$.server') != ''
+                 )
+             )
+            THEN (
+                SELECT json_object(
+                    'server_id', ts.id,
+                    'server_kind', ts.kind,
+                    'name', t.name,
+                    'ambiguous', CASE
+                        WHEN json_type(a.config, '$.server') IS NULL AND (
+                            (
+                                (
+                                    SELECT COUNT(DISTINCT at_m.server_id)
+                                    FROM agent_tools AS at_m
+                                    JOIN tools AS t_m
+                                      ON t_m.server_id = at_m.server_id
+                                     AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+                                    WHERE at_m.agent_id = a.id
+                                      AND t_m.name = t.name
+                                ) > 1
+                            )
+                            OR (
+                                NOT EXISTS (
+                                    SELECT 1
+                                    FROM agent_tools AS at_m
+                                    JOIN tools AS t_m
+                                      ON t_m.server_id = at_m.server_id
+                                     AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+                                    WHERE at_m.agent_id = a.id
+                                      AND t_m.name = t.name
+                                )
+                                AND (
+                                    SELECT COUNT(*)
+                                    FROM tools AS t2
+                                    WHERE t2.name = t.name
+                                ) > 1
+                            )
+                        ) THEN 1
+                        ELSE 0
+                    END
+                )
+                FROM tools AS t
+                JOIN tool_servers AS ts ON ts.id = t.server_id
+                LEFT JOIN agent_tools AS at_exact
+                  ON at_exact.agent_id = a.id
+                 AND at_exact.server_id = t.server_id
+                 AND at_exact.tool_name = t.name
+                LEFT JOIN agent_tools AS at_wild
+                  ON at_wild.agent_id = a.id
+                 AND at_wild.server_id = t.server_id
+                 AND at_wild.tool_name IS NULL
+                WHERE t.name = (a.config ->> '$.tool')
+                  AND (
+                      json_type(a.config, '$.server') IS NULL
+                      OR ts.id = (a.config ->> '$.server')
+                  )
+                ORDER BY
+                    CASE
+                        WHEN at_exact.server_id IS NOT NULL THEN 0
+                        WHEN at_wild.server_id IS NOT NULL THEN 1
+                        ELSE 2
+                    END,
+                    ts.id ASC
+                LIMIT 1
+            )
+        END
+    )) AS resolved
+    JOIN json_each(json_array(
+        CASE
+            WHEN json_type(a.config) != 'object'
+                THEN 'agent config must be a JSON object'
+            WHEN json_type(a.config, '$.timeout_s') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.timeout_s') NOT IN ('integer', 'real')
+                 OR CAST(a.config ->> '$.timeout_s' AS REAL) <= 0.0
+             )
+                THEN a.kind || ' config.timeout_s must be a positive number'
+            WHEN a.kind = 'human'
+             AND json_type(a.config, '$.prompt') IS NOT NULL
+             AND json_type(a.config, '$.prompt') != 'text'
+                THEN 'human config.prompt must be a string'
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.op') IS NOT NULL
+             AND json_type(a.config, '$.tool') IS NOT NULL
+                THEN 'call agent cannot specify both config.op and config.tool'
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.op') IS NULL
+             AND json_type(a.config, '$.tool') IS NULL
+                THEN 'call agent requires config.tool or config.op = "io.emit"'
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.arguments') IS NOT NULL
+             AND json_type(a.config, '$.arguments') != 'object'
+                THEN 'call config.arguments must be a JSON object'
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.op') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.op') != 'text'
+                 OR (a.config ->> '$.op') != 'io.emit'
+             )
+                THEN 'Unsupported call op: ' || COALESCE(a.config ->> '$.op', '')
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.tool') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.tool') != 'text'
+                 OR (a.config ->> '$.tool') = ''
+             )
+                THEN 'call config.tool must be a non-empty string'
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.tool') IS NOT NULL
+             AND json_type(a.config, '$.server') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.server') != 'text'
+                 OR (a.config ->> '$.server') = ''
+             )
+                THEN 'call config.server must be a non-empty string'
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.tool') IS NOT NULL
+             AND resolved.value IS NULL
+                THEN 'Unknown tool: ' || (a.config ->> '$.tool')
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.tool') IS NOT NULL
+             AND (resolved.value ->> '$.ambiguous') = 1
+                THEN 'Ambiguous tool (specify config.server): ' || (a.config ->> '$.tool')
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.tool') IS NOT NULL
+             AND (resolved.value ->> '$.server_kind') != 'python'
+                THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
+            ELSE NULL
+        END
+    )) AS call_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN call_err.value IS NOT NULL THEN NULL
+            WHEN json_type(a.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
+                'id', 'e' || (w.seq + 1),
+                'op', CASE
+                    WHEN a.kind = 'human' THEN 'human.ask'
+                    WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
+                    ELSE 'py.call'
+                END,
+                'timeout_s', json(a.config -> '$.timeout_s'),
+                'args', CASE
+                    WHEN a.kind = 'human' THEN json_object(
+                        'prompt', CASE
+                            WHEN a.instruction != '' THEN a.instruction
+                            WHEN json_type(a.config, '$.prompt') = 'text' THEN a.config ->> '$.prompt'
+                            WHEN json_type(w.contexts, '$.' || w.active_task || '.input.prompt') = 'text'
+                                THEN w.contexts ->> ('$.' || w.active_task || '.input.prompt')
+                            ELSE ''
+                        END
+                    )
+                    WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
+                        WHEN json_type(a.config, '$.arguments') = 'object'
+                            THEN json(a.config -> '$.arguments')
+                        WHEN a.instruction != ''
+                            THEN json_object('text', a.instruction)
+                        ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                    END
+                    ELSE json_object(
+                        'server', resolved.value ->> '$.server_id',
+                        'name', resolved.value ->> '$.name',
+                        'arguments', CASE
+                            WHEN json_type(a.config, '$.arguments') = 'object'
+                                THEN json(a.config -> '$.arguments')
+                            ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                        END
+                    )
+                END
+            )
+            ELSE json_object(
+                'id', 'e' || (w.seq + 1),
+                'op', CASE
+                    WHEN a.kind = 'human' THEN 'human.ask'
+                    WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
+                    ELSE 'py.call'
+                END,
+                'args', CASE
+                    WHEN a.kind = 'human' THEN json_object(
+                        'prompt', CASE
+                            WHEN a.instruction != '' THEN a.instruction
+                            WHEN json_type(a.config, '$.prompt') = 'text' THEN a.config ->> '$.prompt'
+                            WHEN json_type(w.contexts, '$.' || w.active_task || '.input.prompt') = 'text'
+                                THEN w.contexts ->> ('$.' || w.active_task || '.input.prompt')
+                            ELSE ''
+                        END
+                    )
+                    WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
+                        WHEN json_type(a.config, '$.arguments') = 'object'
+                            THEN json(a.config -> '$.arguments')
+                        WHEN a.instruction != ''
+                            THEN json_object('text', a.instruction)
+                        ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                    END
+                    ELSE json_object(
+                        'server', resolved.value ->> '$.server_id',
+                        'name', resolved.value ->> '$.name',
+                        'arguments', CASE
+                            WHEN json_type(a.config, '$.arguments') = 'object'
+                                THEN json(a.config -> '$.arguments')
+                            ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                        END
+                    )
+                END
+            )
+        END
+    )) AS eff_spec
+    WHERE w.status = 'running'
+      AND w.phase = 'call_step'
+      AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
+
+    UNION ALL
+
+    -- REDUCE (call_step, waiting): consume call/human/io.emit completion with strict JSON types.
+    SELECT
+        w.tick + 1,
+        w.seq,
+        'running',
+        'sched',
+        NULL,
+        CASE
+            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object(
+                        'error', COALESCE(w.completions ->> ('$.' || eff.value || '.error'), 'unknown error')
+                    )
+                )
+            ELSE
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'done',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result',
+                    CASE json_type(w.completions, '$.' || eff.value || '.value')
+                        WHEN 'object' THEN json(w.completions -> ('$.' || eff.value || '.value'))
+                        WHEN 'array'  THEN json(w.completions -> ('$.' || eff.value || '.value'))
+                        WHEN 'true'   THEN json('true')
+                        WHEN 'false'  THEN json('false')
+                        ELSE w.completions ->> ('$.' || eff.value || '.value')
+                    END
+                )
+        END,
+        w.contexts,
+        w.pending,
+        json_remove(w.completions, '$.' || eff.value),
+        w.usage
+    FROM world AS w
+    JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS eff
+    WHERE w.status = 'running'
+      AND w.phase = 'call_step'
+      AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'
 
     UNION ALL
 

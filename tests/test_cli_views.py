@@ -401,7 +401,7 @@ def test_scoped_preflight_allows_unrelated_broken_rows_and_blocks_unsupported_ki
     assert outcome.status == "done"
 
     # Running unsupported 'seq_agent' fails preflight even with custom llm.chat handler.
-    with pytest.raises(ValueError, match="not implemented in v0"):
+    with pytest.raises(ValueError, match="not implemented yet"):
         run_agent(
             db_path,
             agent_id="seq_agent",

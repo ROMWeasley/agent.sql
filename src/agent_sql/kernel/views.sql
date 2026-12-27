@@ -1,12 +1,316 @@
 -- Validation and observability views (applied idempotently on every open_db() call).
+-- Drop and recreate views so existing v2 databases pick up updated view definitions.
 
-CREATE VIEW IF NOT EXISTS definition_errors AS
+DROP VIEW IF EXISTS agent_definition_errors;
+DROP VIEW IF EXISTS definition_errors;
+DROP VIEW IF EXISTS trace_timeline;
+DROP VIEW IF EXISTS run_summary;
+
+CREATE VIEW definition_errors AS
 SELECT
     'agent_unsupported_kind' AS kind,
     a.id AS entity_id,
-    'agent kind is not implemented in v0: ' || a.kind AS message
+    'agent kind is not implemented yet: ' || a.kind AS message
 FROM agents AS a
-WHERE a.kind != 'llm'
+WHERE a.kind NOT IN ('llm', 'call', 'human')
+
+UNION ALL
+
+SELECT
+    'human_invalid_config' AS kind,
+    a.id AS entity_id,
+    'human config.prompt must be a string' AS message
+FROM agents AS a
+WHERE a.kind = 'human'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.prompt') IS NOT NULL
+  AND json_type(a.config, '$.prompt') != 'text'
+
+UNION ALL
+
+SELECT
+    'human_invalid_config' AS kind,
+    a.id AS entity_id,
+    'human config.timeout_s must be a positive number' AS message
+FROM agents AS a
+WHERE a.kind = 'human'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.timeout_s') IS NOT NULL
+  AND (
+      json_type(a.config, '$.timeout_s') NOT IN ('integer', 'real')
+      OR CAST(a.config ->> '$.timeout_s' AS REAL) <= 0.0
+  )
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'call config.timeout_s must be a positive number' AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.timeout_s') IS NOT NULL
+  AND (
+      json_type(a.config, '$.timeout_s') NOT IN ('integer', 'real')
+      OR CAST(a.config ->> '$.timeout_s' AS REAL) <= 0.0
+  )
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'call agent cannot specify both config.op and config.tool' AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.op') IS NOT NULL
+  AND json_type(a.config, '$.tool') IS NOT NULL
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'call agent requires config.tool or config.op = "io.emit"' AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.op') IS NULL
+  AND json_type(a.config, '$.tool') IS NULL
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'call config.arguments must be a JSON object' AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.arguments') IS NOT NULL
+  AND json_type(a.config, '$.arguments') != 'object'
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'unsupported call op: ' || COALESCE(a.config ->> '$.op', '') AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.op') IS NOT NULL
+  AND (
+      json_type(a.config, '$.op') != 'text'
+      OR (a.config ->> '$.op') != 'io.emit'
+  )
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'call config.tool must be a non-empty string' AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.tool') IS NOT NULL
+  AND (
+      json_type(a.config, '$.tool') != 'text'
+      OR (a.config ->> '$.tool') = ''
+  )
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
+    a.id AS entity_id,
+    'call config.server must be a non-empty string' AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.tool') IS NOT NULL
+  AND json_type(a.config, '$.server') IS NOT NULL
+  AND (
+      json_type(a.config, '$.server') != 'text'
+      OR (a.config ->> '$.server') = ''
+  )
+
+UNION ALL
+
+SELECT
+    'call_unknown_tool' AS kind,
+    a.id AS entity_id,
+    'call agent references unknown tool: ' || (a.config ->> '$.tool') AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.op') IS NULL
+  AND json_type(a.config, '$.tool') = 'text'
+  AND (a.config ->> '$.tool') != ''
+  AND (
+      json_type(a.config, '$.server') IS NULL
+      OR (json_type(a.config, '$.server') = 'text' AND (a.config ->> '$.server') != '')
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM tools AS t
+      WHERE t.name = (a.config ->> '$.tool')
+        AND (
+            json_type(a.config, '$.server') IS NULL
+            OR t.server_id = (a.config ->> '$.server')
+        )
+  )
+
+UNION ALL
+
+SELECT
+    'call_ambiguous_tool' AS kind,
+    a.id AS entity_id,
+    'call agent references ambiguous tool (specify config.server): ' || (a.config ->> '$.tool') AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.op') IS NULL
+  AND json_type(a.config, '$.tool') = 'text'
+  AND (a.config ->> '$.tool') != ''
+  AND json_type(a.config, '$.server') IS NULL
+  AND (
+      (
+          SELECT COUNT(DISTINCT at_m.server_id)
+          FROM agent_tools AS at_m
+          JOIN tools AS t_m
+            ON t_m.server_id = at_m.server_id
+           AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+          WHERE at_m.agent_id = a.id
+            AND t_m.name = (a.config ->> '$.tool')
+      ) > 1
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM agent_tools AS at_m
+              JOIN tools AS t_m
+                ON t_m.server_id = at_m.server_id
+               AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+              WHERE at_m.agent_id = a.id
+                AND t_m.name = (a.config ->> '$.tool')
+          )
+          AND (
+              SELECT COUNT(*)
+              FROM tools AS t2
+              WHERE t2.name = (a.config ->> '$.tool')
+          ) > 1
+      )
+  )
+
+UNION ALL
+
+SELECT
+    'call_unsupported_tool_server' AS kind,
+    a.id AS entity_id,
+    'call agent references unsupported tool server kind: ' || (
+        SELECT ts.kind
+        FROM tools AS t
+        JOIN tool_servers AS ts ON ts.id = t.server_id
+        LEFT JOIN agent_tools AS at_exact
+          ON at_exact.agent_id = a.id
+         AND at_exact.server_id = t.server_id
+         AND at_exact.tool_name = t.name
+        LEFT JOIN agent_tools AS at_wild
+          ON at_wild.agent_id = a.id
+         AND at_wild.server_id = t.server_id
+         AND at_wild.tool_name IS NULL
+        WHERE t.name = (a.config ->> '$.tool')
+          AND (
+              json_type(a.config, '$.server') IS NULL
+              OR ts.id = (a.config ->> '$.server')
+          )
+        ORDER BY
+            CASE
+                WHEN at_exact.server_id IS NOT NULL THEN 0
+                WHEN at_wild.server_id IS NOT NULL THEN 1
+                ELSE 2
+            END,
+            ts.id ASC
+        LIMIT 1
+    ) AS message
+FROM agents AS a
+WHERE a.kind = 'call'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.op') IS NULL
+  AND json_type(a.config, '$.tool') = 'text'
+  AND (a.config ->> '$.tool') != ''
+  AND (
+      json_type(a.config, '$.server') IS NULL
+      OR (json_type(a.config, '$.server') = 'text' AND (a.config ->> '$.server') != '')
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM tools AS t
+      WHERE t.name = (a.config ->> '$.tool')
+        AND (
+            json_type(a.config, '$.server') IS NULL
+            OR t.server_id = (a.config ->> '$.server')
+        )
+  )
+  AND (
+      json_type(a.config, '$.server') IS NOT NULL
+      OR NOT (
+          (
+              SELECT COUNT(DISTINCT at_m.server_id)
+              FROM agent_tools AS at_m
+              JOIN tools AS t_m
+                ON t_m.server_id = at_m.server_id
+               AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+              WHERE at_m.agent_id = a.id
+                AND t_m.name = (a.config ->> '$.tool')
+          ) > 1
+          OR (
+              NOT EXISTS (
+                  SELECT 1
+                  FROM agent_tools AS at_m
+                  JOIN tools AS t_m
+                    ON t_m.server_id = at_m.server_id
+                   AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+                  WHERE at_m.agent_id = a.id
+                    AND t_m.name = (a.config ->> '$.tool')
+              )
+              AND (
+                  SELECT COUNT(*)
+                  FROM tools AS t2
+                  WHERE t2.name = (a.config ->> '$.tool')
+              ) > 1
+          )
+      )
+  )
+  AND (
+      SELECT ts.kind
+      FROM tools AS t
+      JOIN tool_servers AS ts ON ts.id = t.server_id
+      LEFT JOIN agent_tools AS at_exact
+        ON at_exact.agent_id = a.id
+       AND at_exact.server_id = t.server_id
+       AND at_exact.tool_name = t.name
+      LEFT JOIN agent_tools AS at_wild
+        ON at_wild.agent_id = a.id
+       AND at_wild.server_id = t.server_id
+       AND at_wild.tool_name IS NULL
+      WHERE t.name = (a.config ->> '$.tool')
+        AND (
+            json_type(a.config, '$.server') IS NULL
+            OR ts.id = (a.config ->> '$.server')
+        )
+      ORDER BY
+          CASE
+              WHEN at_exact.server_id IS NOT NULL THEN 0
+              WHEN at_wild.server_id IS NOT NULL THEN 1
+              ELSE 2
+          END,
+          ts.id ASC
+      LIMIT 1
+  ) != 'python'
 
 UNION ALL
 
@@ -127,7 +431,7 @@ WHERE s.key = 'default_model'
       SELECT 1 FROM models AS m WHERE m.id = s.value
   );
 
-CREATE VIEW IF NOT EXISTS agent_definition_errors AS
+CREATE VIEW agent_definition_errors AS
 WITH RECURSIVE reachable(root_agent_id, agent_id) AS (
     SELECT a.id, a.id
     FROM agents AS a
@@ -193,7 +497,7 @@ JOIN definition_errors AS de
       )
   );
 
-CREATE VIEW IF NOT EXISTS trace_timeline AS
+CREATE VIEW trace_timeline AS
 SELECT
     tr.run_id,
     tr.tick,
@@ -239,7 +543,7 @@ SELECT
     tr.created_at
 FROM trace AS tr;
 
-CREATE VIEW IF NOT EXISTS run_summary AS
+CREATE VIEW run_summary AS
 SELECT
     r.id AS run_id,
     r.agent_id,

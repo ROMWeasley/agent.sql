@@ -66,6 +66,7 @@ SELECT
     )
 FROM agents AS a
 LEFT JOIN models AS m
-  ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+  ON a.kind = 'llm'
+ AND m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
 WHERE a.id = :agent_id
 RETURNING id;
