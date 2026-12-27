@@ -185,6 +185,11 @@ Agents are built from a small set of building blocks, borrowed from Google ADK:
 
 Any agent can also be used as a tool by an `llm` agent (using its `description` and optional `input_schema`). The tool arguments become the child's input, and its result goes back to the model as the tool result. When the model calls three sub-agents in one turn, three tasks run in parallel. So 0, 1 or *n* sub-agents can come either from the model (dynamic) or from `parallel` / `map` (static). Internally, the 8 kinds lower to 4 kernel engines so `kernel.sql` stays compact: `llm`, `call` (also handles `human` via `human.ask` and deliberate outputs via the built-in `io.emit` op), `step` (`sequential`/`router`/`loop` via `pc`, `iter`, `condition`, `max_iterations` and all vs first-match), and `fanout` (`parallel`/`map` sharing one-by-one spawning and join).
 
+**`call` and `human` configuration (`agents.config`).** Both lower to `phase = 'call_step'` and accept an optional positive numeric `timeout_s`:
+
+- `call` requires **either** `tool` (plus optional `server` and JSON-object `arguments`; omitting `arguments` forwards the task's `input`, while `"arguments": {}` passes `{}`) **or** `op: "io.emit"` (no `tools` row needed; args resolve from `config.arguments`, else `{"text": instruction}` when non-empty, else `input`). Without `config.server`, tool resolution prefers exact `agent_tools`, then wildcard `agent_tools`, then unique catalog match, and fails on ambiguity.
+- `human` emits `human.ask` with `prompt` resolved in order: non-empty `instruction`, text `config.prompt`, text `input.prompt`, or `""`.
+
 Free-form graphs (arbitrary nodes and edges, LangGraph style) are not in scope for now. They could later become another kind, `graph`, with its own edges table.
 
 ### 5.2 Passing data between steps
