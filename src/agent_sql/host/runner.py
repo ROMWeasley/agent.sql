@@ -30,6 +30,7 @@ class Tick:
     phase: str
     active_task: str | None
     tasks: dict[str, Any]
+    contexts: dict[str, Any]
     pending: list[dict[str, Any]]
     completions: dict[str, Any]
     usage: dict[str, Any]
@@ -108,6 +109,7 @@ def run_kernel(
                     phase,
                     active_task,
                     tasks,
+                    contexts,
                     pending,
                     completions,
                     usage,
@@ -119,6 +121,7 @@ def run_kernel(
                     phase=phase,
                     active_task=active_task,
                     tasks=json.loads(tasks),
+                    contexts=json.loads(contexts),
                     pending=json.loads(pending),
                     completions=json.loads(completions),
                     usage=json.loads(usage),
@@ -273,8 +276,8 @@ def run_agent(
                                 """
                                 INSERT INTO trace (
                                     run_id, tick, seq, status, phase, active_task,
-                                    tasks, pending, completions, usage
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    tasks, contexts, pending, completions, usage
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     run_id,
@@ -284,6 +287,7 @@ def run_agent(
                                     tick.phase,
                                     tick.active_task,
                                     json.dumps(tick.tasks) if save_snapshot else None,
+                                    json.dumps(tick.contexts) if save_snapshot else None,
                                     json.dumps(tick.pending) if save_snapshot else None,
                                     json.dumps(tick.completions) if save_snapshot else None,
                                     json.dumps(tick.usage),

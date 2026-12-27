@@ -36,7 +36,7 @@ $$
 
 Since $\delta$ is pure, a run is fully determined by its initial world and the sequence of completions (not to be confused with LLM text completions) $c_1, \dots, c_n$. Recording those gives replay, forking, crash recovery and LLM-free tests (under the conditions in §2.6).
 
-Physically, $w$ is the current row of the recursive CTE, split across columns rather than one blob: scalars `tick`, `seq`, `status`, `phase`, `active_task` and JSON columns `tasks`, `pending`, `completions`, `usage` (text JSON first for simplicity and debuggability; JSONB on SQLite ≥ 3.45 is a drop-in optimization later if profiling calls for it). Transitions only rewrite the columns they change, and the EFFECT tick calls `sys(pending)` and merges the results into `completions`.
+Physically, $w$ is the current row of the recursive CTE, split across columns rather than one blob: scalars `tick`, `seq`, `status`, `phase`, `active_task` and structured columns `tasks` (hot scheduling metadata as JSON text), `contexts` (cold per-task payloads such as `input` and `messages` as `JSONB` inside the CTE, converted via `json(...)` in the outer `SELECT`), `pending`, `completions`, `usage`. Transitions only rewrite the columns they change (so `sched` and `effect` pass `contexts` through untouched), and the EFFECT tick calls `sys(pending)` and merges the results into `completions`.
 
 ### 2.2 Two kinds of ticks
 
@@ -65,10 +65,13 @@ A call stack can only express one thread of execution, but parallel sub-agents n
 {
   "tick": 41, "seq": 8, "status": "running", "phase": "sched", "active_task": null,
   "tasks": {
-    "t1": {"seq": 1, "agent": "pipeline",   "status": "waiting", "waiting_on": ["t2"], "pc": 1,
-           "scope": {"topic": "...", "research": null}},
+    "t1": {"seq": 1, "agent": "pipeline",   "status": "waiting", "waiting_on": ["t2"], "pc": 1},
     "t2": {"seq": 2, "agent": "researcher", "status": "waiting", "waiting_on": ["e7"],
-           "parent": "t1", "input": {"topic": "..."}, "result": null, "messages": [], "iter": 2}
+           "parent": "t1", "result": null, "iter": 2}
+  },
+  "contexts": {
+    "t1": {"scope": {"topic": "...", "research": null}},
+    "t2": {"input": {"topic": "..."}, "messages": []}
   },
   "pending":     [],
   "completions": {},
@@ -256,7 +259,7 @@ The `sql-*` backends are separate statements (`embed.sql`) that the `embed` hand
 
 The LLM dominates wall time: model calls take seconds, while a REDUCE tick takes milliseconds. Roughly, if a tick touches the world $k$ times, a tick costs $O(k\,|w|)$ and a run costs $O(T\,k\,|w|)$. With $|w| \approx 100$ KB, $k \approx 50$ and $T \approx 1000$ ticks, that is only a few seconds of CPU, and if profiling ever flags JSON parsing on large worlds, switching CTE columns to JSONB (SQLite ≥ 3.45) is a drop-in change. Long tool outputs are truncated in SQL before entering `messages` (limit in `settings`).
 
-The main trap is large fan-out: with $n$ tasks, roughly $n$ ticks copy a world that grows with $n$, which is $O(n^2)$ total. Fine for 50 sub-agents (especially once heavy per-task `contexts` are split from `tasks` and finished child histories are pruned on join), bad for 5000. Large fan-out is a non-goal (§1); an escape hatch is sketched in [ideas.md](ideas.md).
+The main trap is large fan-out: with $n$ tasks, roughly $n$ ticks copy a world that grows with $n$, which is $O(n^2)$ total. Fine for 50 sub-agents (heavy per-task `contexts` are split from hot `tasks` as `JSONB`; finished child histories will also be pruned on join for composites), bad for 5000. Large fan-out is a non-goal (§1); an escape hatch is sketched in [ideas.md](ideas.md).
 
 Guards that keep the process from falling over:
 

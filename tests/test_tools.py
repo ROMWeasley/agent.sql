@@ -294,7 +294,12 @@ def test_react_loop_handles_typed_tool_returns_and_openai_messages() -> None:
     assert last.status == "done"
     assert last.completions == {}
     assert last.usage == {"tokens": 30}
-    messages = last.tasks["t1"]["messages"]
+    assert all(
+        "tool_queue" not in t.tasks["t1"] and "inflight_calls" not in t.tasks["t1"] for t in ticks
+    )
+    assert "tool_queue" not in last.contexts["t1"]
+    assert "inflight_calls" not in last.contexts["t1"]
+    messages = last.contexts["t1"]["messages"]
     assert [m["role"] for m in messages] == [
         "system",
         "user",
@@ -372,7 +377,12 @@ def test_parallel_tool_calls_batch_into_single_effect_and_preserve_order() -> No
         {"a": 4, "b": 5},
         {"a": 6, "b": 7},
     ]
-    tool_msgs = [m for m in ticks[-1].tasks["t1"]["messages"] if m["role"] == "tool"]
+    assert all(
+        "tool_queue" not in t.tasks["t1"] and "inflight_calls" not in t.tasks["t1"] for t in ticks
+    )
+    assert "tool_queue" not in ticks[-1].contexts["t1"]
+    assert "inflight_calls" not in ticks[-1].contexts["t1"]
+    tool_msgs = [m for m in ticks[-1].contexts["t1"]["messages"] if m["role"] == "tool"]
     assert [(m["tool_call_id"], m["content"]) for m in tool_msgs] == [
         ("c_first", "6"),
         ("c_second", "20"),
@@ -448,8 +458,13 @@ def test_untrusted_tool_calls_and_handler_errors_feed_back_for_recovery() -> Non
     assert py_calls == ["divide"]
     last = ticks[-1]
     assert last.status == "done"
+    assert all(
+        "tool_queue" not in t.tasks["t1"] and "inflight_calls" not in t.tasks["t1"] for t in ticks
+    )
+    assert "tool_queue" not in last.contexts["t1"]
+    assert "inflight_calls" not in last.contexts["t1"]
     assert last.tasks["t1"]["result"] == "recovered"
-    tool_msgs = [m for m in last.tasks["t1"]["messages"] if m["role"] == "tool"]
+    tool_msgs = [m for m in last.contexts["t1"]["messages"] if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in tool_msgs] == [
         "call.1$['x']",
         "call.2$['y']",

@@ -188,13 +188,22 @@ def test_trace_level_steps_and_observability_views(tmp_path: Path) -> None:
     with closing(connect_db(db_path)) as conn:
         # Checkpoints stored only on tick=0, phase='effect', and phase='halt'.
         rows = conn.execute(
-            "SELECT tick, phase, tasks IS NOT NULL AS has_tasks FROM trace"
+            "SELECT tick, phase, tasks, contexts FROM trace"
             " WHERE run_id = ? ORDER BY tick",
             (outcome.run_id,),
         ).fetchall()
         for r in rows:
             expected = r["tick"] == 0 or r["phase"] in ("effect", "halt")
-            assert bool(r["has_tasks"]) is expected
+            assert (r["tasks"] is not None) is expected
+            assert (r["contexts"] is not None) is expected
+        final_row = rows[-1]
+        assert final_row["phase"] == "halt"
+        final_tasks_t1 = json.loads(final_row["tasks"])["t1"]
+        final_ctx_t1 = json.loads(final_row["contexts"])["t1"]
+        assert "messages" not in final_tasks_t1
+        assert "input" not in final_tasks_t1
+        assert "messages" in final_ctx_t1
+        assert "input" in final_ctx_t1
 
         summary = conn.execute(
             "SELECT * FROM run_summary WHERE run_id = ?", (outcome.run_id,)

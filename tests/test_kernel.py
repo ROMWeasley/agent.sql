@@ -1,5 +1,6 @@
 """Tests for idempotent DB setup and the single-query kernel heartbeat."""
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.db import SCHEMA_VERSION, init_db, open_db, reset_db
 from agent_sql.host.runner import load_kernel_sql, run_kernel
 
@@ -142,7 +144,9 @@ def test_happy_path_heartbeat() -> None:
     t1 = last.tasks["t1"]
     assert t1["status"] == "done"
     assert t1["result"] == "pong"
-    assert t1["messages"] == [
+    assert "messages" not in t1
+    assert "input" not in t1
+    assert last.contexts["t1"]["messages"] == [
         {"role": "system", "content": "Be concise."},
         {"role": "user", "content": "ping"},
         {"role": "assistant", "content": "pong"},
@@ -165,7 +169,8 @@ def test_empty_input_omits_user_turn(input_data: dict[str, Any] | None) -> None:
         )
 
     assert seen_messages == [[{"role": "system", "content": "Be concise."}]]
-    assert ticks[-1].tasks["t1"]["input"] == {}
+    assert "input" not in ticks[-1].tasks["t1"]
+    assert ticks[-1].contexts["t1"]["input"] == {}
 
 
 def test_structured_input_without_prompt() -> None:
@@ -188,7 +193,8 @@ def test_structured_input_without_prompt() -> None:
         )
 
     assert seen_messages == [[{"role": "system", "content": "Be concise."}]]
-    assert ticks[-1].tasks["t1"]["input"] == {"topic": "sqlite"}
+    assert "input" not in ticks[-1].tasks["t1"]
+    assert ticks[-1].contexts["t1"]["input"] == {"topic": "sqlite"}
 
 
 def test_empty_instruction_and_empty_input_gives_empty_messages() -> None:
@@ -405,3 +411,120 @@ def test_unknown_agent_raises_value_error() -> None:
                 sys_fn=lambda _e: {},
             )
         )
+
+
+def test_tasks_omit_cold_payloads_and_contexts_preserve_json_types() -> None:
+    """Hot tasks never carry cold keys, and contexts.input strictly round-trips JSON types."""
+    cold_keys = {"input", "messages", "tool_queue", "inflight_calls"}
+    rich_input: dict[str, Any] = {
+        "prompt": "check",
+        "flag_t": True,
+        "flag_f": False,
+        "nil": None,
+        "count": 7,
+        "nested": {"items": [1, None, True, False, {"k": "v"}]},
+    }
+
+    def _strict_equal(a: Any, b: Any) -> bool:
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+        return a == b
+
+    with closing(open_db()) as conn:
+        _add_agent(conn)
+        ticks = list(
+            run_kernel(
+                conn,
+                agent_id="assistant",
+                input_data=rich_input,
+                sys_fn=lambda e: {e[0]["id"]: {"ok": True, "value": {"content": "ok"}}},
+            )
+        )
+
+    assert all(not (cold_keys & set(t.tasks["t1"])) for t in ticks)
+    assert all(_strict_equal(t.contexts["t1"]["input"], rich_input) for t in ticks)
+
+
+def test_contexts_stay_jsonb_blob_on_every_tick_across_tool_loop() -> None:
+    """Every world CTE row keeps `contexts` as JSONB (`blob`), including tool dispatch/collect."""
+
+    @tool
+    def echo(text: str) -> str:
+        return text
+
+    registry = make_py_call_handler([echo])
+    turn = 0
+
+    def fake_sys(pending_json: str) -> str:
+        nonlocal turn
+        effects = json.loads(pending_json)
+        if effects[0]["op"] == "py.call":
+            return json.dumps({eff["id"]: registry(eff["args"]) for eff in effects})
+        turn += 1
+        if turn == 1:
+            return json.dumps(
+                {
+                    effects[0]["id"]: {
+                        "ok": True,
+                        "value": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {"name": "echo", "arguments": '{"text":"hi"}'},
+                                },
+                                {
+                                    "id": "c2",
+                                    "type": "function",
+                                    "function": {"name": "echo", "arguments": '{"text":"bye"}'},
+                                },
+                            ],
+                        },
+                    }
+                }
+            )
+        return json.dumps({effects[0]["id"]: {"ok": True, "value": {"content": "done"}}})
+
+    base_sql = load_kernel_sql()
+    outer_marker = (
+        "SELECT tick, seq, status, phase, active_task, tasks,"
+        " json(contexts) AS contexts, pending, completions, usage\nFROM world;"
+    )
+    assert outer_marker in base_sql
+    probe_sql = base_sql.replace(
+        outer_marker,
+        "SELECT tick, phase, status, typeof(contexts) AS ctx_type, tasks, json(contexts) AS ctx\n"
+        "FROM world;",
+    )
+    cold_keys = {"input", "messages", "tool_queue", "inflight_calls"}
+
+    with closing(open_db()) as conn:
+        _add_agent(conn)
+        registry.sync_to_db(conn, agent_id="assistant")
+        conn.create_function("sys", 1, fake_sys)
+        rows = conn.execute(
+            probe_sql,
+            {"agent_id": "assistant", "input": json.dumps({"prompt": "go"})},
+        ).fetchall()
+
+    assert len(rows) > 8
+    assert all(r["ctx_type"] == "blob" for r in rows)
+    assert all(not (cold_keys & set(json.loads(r["tasks"])["t1"])) for r in rows)
+    assert {r["phase"] for r in rows} == {"sched", "llm_step", "effect", "halt"}
+    assert rows[-1]["status"] == "done"
+    final_ctx_t1 = json.loads(rows[-1]["ctx"])["t1"]
+    assert "tool_queue" not in final_ctx_t1
+    assert "inflight_calls" not in final_ctx_t1
+    assert [m["role"] for m in final_ctx_t1["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+    ]

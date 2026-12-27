@@ -2,13 +2,16 @@
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
+-- Hot scheduling state (`tasks`, JSON text) is split from cold payloads (`contexts`, JSONB
+-- inside the CTE and converted to JSON text in the outer SELECT) so `sched` and `effect`
+-- ticks pass `contexts` through untouched.
 -- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`) and batched
 -- impure EFFECT ticks (`effect`, the sole place `sys()` is invoked). Each recursive
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
 --
 -- Bound parameters: :agent_id (text), :input (JSON object text).
-WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, completions, usage) AS (
+WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pending, completions, usage) AS (
     -- Tick 0: recursion anchor. Seed root task t1 from structured :input (prompt is optional).
     SELECT
         0,
@@ -22,24 +25,28 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
                 'agent', a.id,
                 'status', 'ready',
                 'waiting_on', json('[]'),
-                'input', json(:input),
+                'result', NULL
+            )
+        ),
+        jsonb_object(
+            't1', jsonb_object(
+                'input', jsonb(:input),
                 'messages', CASE
                     WHEN a.instruction != ''
                      AND json_type(:input, '$.prompt') = 'text'
-                     AND (:input ->> '$.prompt') != '' THEN json_array(
-                        json_object('role', 'system', 'content', a.instruction),
-                        json_object('role', 'user', 'content', :input ->> '$.prompt')
+                     AND (:input ->> '$.prompt') != '' THEN jsonb_array(
+                        jsonb_object('role', 'system', 'content', a.instruction),
+                        jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
                     )
-                    WHEN a.instruction != '' THEN json_array(
-                        json_object('role', 'system', 'content', a.instruction)
+                    WHEN a.instruction != '' THEN jsonb_array(
+                        jsonb_object('role', 'system', 'content', a.instruction)
                     )
                     WHEN json_type(:input, '$.prompt') = 'text'
-                     AND (:input ->> '$.prompt') != '' THEN json_array(
-                        json_object('role', 'user', 'content', :input ->> '$.prompt')
+                     AND (:input ->> '$.prompt') != '' THEN jsonb_array(
+                        jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
                     )
-                    ELSE json('[]')
-                END,
-                'result', NULL
+                    ELSE jsonb('[]')
+                END
             )
         ),
         '[]',
@@ -59,6 +66,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         decision.value ->> '$.phase',
         decision.value ->> '$.active',
         w.tasks,
+        w.contexts,
         w.pending,
         w.completions,
         w.usage
@@ -116,6 +124,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
             '$.' || w.active_task || '.status', 'waiting',
             '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
         ),
+        w.contexts,
         json_insert(
             w.pending,
             '$[#]',
@@ -180,9 +189,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
                     'api_key_env', m.api_key_env,
                     'config', json(m.config)
                 ),
-                -- Wrap `tasks -> ...` in json() so SQLite embeds the array rather than
+                -- Wrap `contexts -> ...` in json() so SQLite embeds the array rather than
                 -- double-encoding it as a JSON string.
-                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages')),
+                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages')),
                 'tools', json(bound_tools.value)
             )
             WHEN m.id IS NOT NULL THEN json_object(
@@ -195,16 +204,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
                     'api_key_env', m.api_key_env,
                     'config', json(m.config)
                 ),
-                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages'))
+                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages'))
             )
             WHEN json_array_length(bound_tools.value) > 0 THEN json_object(
                 'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
-                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages')),
+                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages')),
                 'tools', json(bound_tools.value)
             )
             ELSE json_object(
                 'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
-                'messages', json(w.tasks -> ('$.' || w.active_task || '.messages'))
+                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages'))
             )
         END
     )) AS llm_args
@@ -239,33 +248,41 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
                     w.tasks,
                     '$.' || w.active_task || '.status', 'ready',
                     '$.' || w.active_task || '.mode', 'tool_dispatch',
-                    '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.tool_queue', json(norm_calls.value),
-                    '$.' || w.active_task || '.inflight_calls', json('[]'),
-                    '$.' || w.active_task || '.messages', json_insert(
-                        w.tasks -> ('$.' || w.active_task || '.messages'),
-                        '$[#]',
-                        json_object(
-                            'role', 'assistant',
-                            'content', w.completions ->> ('$.' || eff.value || '.value.content'),
-                            'tool_calls', json(norm_calls.value)
-                        )
-                    )
+                    '$.' || w.active_task || '.waiting_on', json('[]')
                 )
             ELSE
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'done',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.messages', json_insert(
-                        w.tasks -> ('$.' || w.active_task || '.messages'),
-                        '$[#]',
-                        json_object(
+                    '$.' || w.active_task || '.result', w.completions ->> ('$.' || eff.value || '.value.content')
+                )
+        END,
+        CASE
+            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
+                w.contexts
+            WHEN json_array_length(norm_calls.value) > 0 THEN
+                jsonb_set(
+                    jsonb_insert(
+                        w.contexts,
+                        '$.' || w.active_task || '.messages[#]',
+                        jsonb_object(
                             'role', 'assistant',
-                            'content', w.completions ->> ('$.' || eff.value || '.value.content')
+                            'content', w.completions ->> ('$.' || eff.value || '.value.content'),
+                            'tool_calls', jsonb(norm_calls.value)
                         )
                     ),
-                    '$.' || w.active_task || '.result', w.completions ->> ('$.' || eff.value || '.value.content')
+                    '$.' || w.active_task || '.tool_queue', jsonb(norm_calls.value),
+                    '$.' || w.active_task || '.inflight_calls', jsonb('[]')
+                )
+            ELSE
+                jsonb_insert(
+                    w.contexts,
+                    '$.' || w.active_task || '.messages[#]',
+                    jsonb_object(
+                        'role', 'assistant',
+                        'content', w.completions ->> ('$.' || eff.value || '.value.content')
+                    )
                 )
         END,
         w.pending,
@@ -361,36 +378,36 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         'running',
         CASE WHEN more.value = 1 THEN 'llm_step' ELSE 'sched' END,
         CASE WHEN more.value = 1 THEN w.active_task ELSE NULL END,
-        json_remove(
-            json_set(
-                w.tasks,
-                '$.' || w.active_task || '.status', CASE WHEN more.value = 1 THEN 'ready' ELSE 'waiting' END,
-                '$.' || w.active_task || '.mode', CASE WHEN more.value = 1 THEN 'tool_dispatch' ELSE 'tool_collect' END,
-                '$.' || w.active_task || '.waiting_on', json(
-                    CASE
-                        WHEN eff_id.value IS NOT NULL THEN json_insert(
-                            w.tasks -> ('$.' || w.active_task || '.waiting_on'),
-                            '$[#]',
-                            eff_id.value
-                        )
-                        ELSE w.tasks -> ('$.' || w.active_task || '.waiting_on')
-                    END
-                ),
-                '$.' || w.active_task || '.inflight_calls', json_insert(
-                    w.tasks -> ('$.' || w.active_task || '.inflight_calls'),
-                    '$[#]',
-                    json_object(
-                        'call_id', tc.value ->> '$.id',
-                        'dep_id', eff_id.value,
-                        'error', CASE
-                            WHEN eff_id.value IS NOT NULL THEN NULL
-                            WHEN resolved.value IS NULL
-                                THEN 'Tool is not bound to this agent: ' || COALESCE(tc.value ->> '$.function.name', '')
-                            WHEN (resolved.value ->> '$.server_kind') != 'python'
-                                THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
-                            ELSE 'Tool arguments must be a JSON object'
-                        END
+        json_set(
+            w.tasks,
+            '$.' || w.active_task || '.status', CASE WHEN more.value = 1 THEN 'ready' ELSE 'waiting' END,
+            '$.' || w.active_task || '.mode', CASE WHEN more.value = 1 THEN 'tool_dispatch' ELSE 'tool_collect' END,
+            '$.' || w.active_task || '.waiting_on', json(
+                CASE
+                    WHEN eff_id.value IS NOT NULL THEN json_insert(
+                        w.tasks -> ('$.' || w.active_task || '.waiting_on'),
+                        '$[#]',
+                        eff_id.value
                     )
+                    ELSE w.tasks -> ('$.' || w.active_task || '.waiting_on')
+                END
+            )
+        ),
+        jsonb_remove(
+            jsonb_insert(
+                w.contexts,
+                '$.' || w.active_task || '.inflight_calls[#]',
+                jsonb_object(
+                    'call_id', tc.value ->> '$.id',
+                    'dep_id', eff_id.value,
+                    'error', CASE
+                        WHEN eff_id.value IS NOT NULL THEN NULL
+                        WHEN resolved.value IS NULL
+                            THEN 'Tool is not bound to this agent: ' || COALESCE(tc.value ->> '$.function.name', '')
+                        WHEN (resolved.value ->> '$.server_kind') != 'python'
+                            THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
+                        ELSE 'Tool arguments must be a JSON object'
+                    END
                 )
             ),
             CASE
@@ -423,7 +440,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         w.completions,
         w.usage
     FROM world AS w
-    JOIN json_each(json_array(w.tasks -> ('$.' || w.active_task || '.tool_queue[0]'))) AS tc
+    JOIN json_each(json_array(w.contexts -> ('$.' || w.active_task || '.tool_queue[0]'))) AS tc
     JOIN json_each(json_array((
         SELECT json_object(
             'server_id', ts.id,
@@ -440,7 +457,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         ORDER BY CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END, ts.id ASC
         LIMIT 1
     ))) AS resolved
-    JOIN json_each(json_array(json_array_length(w.tasks -> ('$.' || w.active_task || '.tool_queue')) > 1)) AS more
+    JOIN json_each(json_array(json_array_length(w.contexts, '$.' || w.active_task || '.tool_queue') > 1)) AS more
     JOIN json_each(json_array(
         CASE
             WHEN resolved.value IS NOT NULL
@@ -470,34 +487,28 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         CASE WHEN more.value = 1 THEN 'llm_step' ELSE 'sched' END,
         CASE WHEN more.value = 1 THEN w.active_task ELSE NULL END,
         CASE
-            WHEN more.value = 1 THEN
-                json_remove(
-                    json_set(
-                        w.tasks,
-                        '$.' || w.active_task || '.messages', json_insert(
-                            w.tasks -> ('$.' || w.active_task || '.messages'),
-                            '$[#]',
-                            json(tool_msg.value)
-                        )
-                    ),
-                    '$.' || w.active_task || '.inflight_calls[0]'
-                )
+            WHEN more.value = 1 THEN w.tasks
             ELSE
                 json_remove(
                     json_set(
                         w.tasks,
                         '$.' || w.active_task || '.status', 'ready',
-                        '$.' || w.active_task || '.waiting_on', json('[]'),
-                        '$.' || w.active_task || '.messages', json_insert(
-                            w.tasks -> ('$.' || w.active_task || '.messages'),
-                            '$[#]',
-                            json(tool_msg.value)
-                        )
+                        '$.' || w.active_task || '.waiting_on', json('[]')
                     ),
-                    '$.' || w.active_task || '.mode',
-                    '$.' || w.active_task || '.inflight_calls'
+                    '$.' || w.active_task || '.mode'
                 )
         END,
+        jsonb_remove(
+            jsonb_insert(
+                w.contexts,
+                '$.' || w.active_task || '.messages[#]',
+                jsonb(tool_msg.value)
+            ),
+            CASE
+                WHEN more.value = 1 THEN '$.' || w.active_task || '.inflight_calls[0]'
+                ELSE '$.' || w.active_task || '.inflight_calls'
+            END
+        ),
         w.pending,
         CASE
             WHEN (item.value ->> '$.dep_id') IS NOT NULL
@@ -506,8 +517,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         END,
         w.usage
     FROM world AS w
-    JOIN json_each(json_array(w.tasks -> ('$.' || w.active_task || '.inflight_calls[0]'))) AS item
-    JOIN json_each(json_array(json_array_length(w.tasks -> ('$.' || w.active_task || '.inflight_calls')) > 1)) AS more
+    JOIN json_each(json_array(w.contexts -> ('$.' || w.active_task || '.inflight_calls[0]'))) AS item
+    JOIN json_each(json_array(json_array_length(w.contexts, '$.' || w.active_task || '.inflight_calls') > 1)) AS more
     JOIN json_each(json_array(
         json_object(
             'role', 'tool',
@@ -546,6 +557,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         'sched',
         NULL,
         w.tasks,
+        w.contexts,
         '[]',
         COALESCE((
             SELECT json_group_object(
@@ -569,5 +581,5 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
     WHERE w.status = 'running' AND w.phase = 'effect'
 )
 -- Keep outer SELECT plain (no ORDER BY or WHERE) so SQLite streams CTE ticks via CO-ROUTINE.
-SELECT tick, seq, status, phase, active_task, tasks, pending, completions, usage
+SELECT tick, seq, status, phase, active_task, tasks, json(contexts) AS contexts, pending, completions, usage
 FROM world;

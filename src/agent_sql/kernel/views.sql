@@ -235,7 +235,7 @@ SELECT
         )
     END AS batch_ms,
     COALESCE(CAST(tr.usage ->> '$.tokens' AS INTEGER), 0) AS tokens,
-    CASE WHEN tr.tasks IS NOT NULL THEN 1 ELSE 0 END AS has_checkpoint,
+    CASE WHEN tr.tasks IS NOT NULL AND tr.contexts IS NOT NULL THEN 1 ELSE 0 END AS has_checkpoint,
     tr.created_at
 FROM trace AS tr;
 

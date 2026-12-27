@@ -315,11 +315,21 @@ def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path)
         assert len(effects_rows) == 1
 
         trace_rows = conn.execute(
-            "SELECT tick, phase, status FROM trace WHERE run_id = ? ORDER BY tick",
+            "SELECT tick, phase, status, tasks, contexts FROM trace WHERE run_id = ? ORDER BY tick",
             (outcome.run_id,),
         ).fetchall()
         assert len(trace_rows) == 8
         assert [r["phase"] for r in trace_rows] == [t.phase for t in streamed]
+        checkpoint_rows = [r for r in trace_rows if r["tasks"] is not None]
+        assert len(checkpoint_rows) == 3
+        for r in checkpoint_rows:
+            assert r["contexts"] is not None
+            ctx_t1 = json.loads(r["contexts"])["t1"]
+            assert ctx_t1["input"] == {"prompt": "hello", "meta": 1}
+            assert isinstance(ctx_t1["messages"], list)
+            tasks_t1 = json.loads(r["tasks"])["t1"]
+            assert "input" not in tasks_t1
+            assert "messages" not in tasks_t1
 
 
 def test_run_agent_snapshot_isolation_and_live_observer_mid_run(tmp_path: Path) -> None:
