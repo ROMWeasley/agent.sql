@@ -1,4 +1,4 @@
-"""Tests for idempotent DB setup and the Step 1 single-query kernel heartbeat."""
+"""Tests for idempotent DB setup and the single-query kernel heartbeat."""
 
 import sqlite3
 from contextlib import closing

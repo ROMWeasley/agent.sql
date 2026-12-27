@@ -1,4 +1,4 @@
-"""Tests for Step 2: SysDispatcher idempotency, run lifecycle, and WAL isolation."""
+"""Tests for SysDispatcher idempotency, run lifecycle, and WAL isolation."""
 
 import json
 import sqlite3

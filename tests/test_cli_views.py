@@ -1,4 +1,4 @@
-"""Tests for Step 5: SQL validation/trace views, trace_level='steps', and CLI."""
+"""Tests for SQL validation/trace views, trace_level='steps', and CLI."""
 
 import json
 import os

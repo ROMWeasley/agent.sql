@@ -1,4 +1,4 @@
-"""Tests for Step 4: models, Gemini/OpenAI llm.chat, I/O handlers, async batching, and SIGINT."""
+"""Tests for models, Gemini/OpenAI llm.chat, I/O handlers, async batching, and SIGINT."""
 
 import io
 import json

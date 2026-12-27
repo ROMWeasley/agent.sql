@@ -1,4 +1,4 @@
-"""Tests for Step 3: @tool schema inference, py.call handler, and SQL ReAct tool loops."""
+"""Tests for @tool schema inference, py.call handler, and SQL ReAct tool loops."""
 
 import json
 import sqlite3
