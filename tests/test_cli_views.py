@@ -65,7 +65,7 @@ def test_definition_errors_view_catches_invalid_configs() -> None:
 
         # Add various broken definitions (check agent_missing_model before default_model is set).
         conn.execute(
-            "INSERT INTO agents (id, kind, model_id) VALUES ('seq_agent', 'sequential', NULL)"
+            "INSERT INTO agents (id, kind, model_id) VALUES ('par_agent', 'parallel', NULL)"
         )
         conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('no_model', 'llm', NULL)")
         assert (
@@ -104,7 +104,7 @@ def test_definition_errors_view_catches_invalid_configs() -> None:
         ).fetchall()
         found = {(r["kind"], r["entity_id"]) for r in rows}
 
-        assert ("agent_unsupported_kind", "seq_agent") in found
+        assert ("agent_unsupported_kind", "par_agent") in found
         assert ("agent_unknown_model", "bad_model") in found
         assert ("sql_tool_missing_body", "sql_srv.q") in found
         assert ("empty_tool_server_binding", "ok_agent->empty_py") in found
@@ -385,7 +385,7 @@ def test_scoped_preflight_allows_unrelated_broken_rows_and_blocks_unsupported_ki
         )
         # Unrelated broken definitions in the same DB:
         conn.execute("INSERT INTO agents (id, kind) VALUES ('other_broken', 'llm')")
-        conn.execute("INSERT INTO agents (id, kind) VALUES ('seq_agent', 'sequential')")
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('par_agent', 'parallel')")
         conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('sql_srv', 'sql')")
         conn.execute("INSERT INTO tools (server_id, name, body) VALUES ('sql_srv', 'bad', '')")
         conn.commit()
@@ -400,11 +400,11 @@ def test_scoped_preflight_allows_unrelated_broken_rows_and_blocks_unsupported_ki
     )
     assert outcome.status == "done"
 
-    # Running unsupported 'seq_agent' fails preflight even with custom llm.chat handler.
+    # Running unsupported 'par_agent' fails preflight even with custom llm.chat handler.
     with pytest.raises(ValueError, match="not implemented yet"):
         run_agent(
             db_path,
-            agent_id="seq_agent",
+            agent_id="par_agent",
             input_data={"prompt": "hi"},
             handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
             install_sigint=False,

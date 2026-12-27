@@ -12,7 +12,30 @@ SELECT
     a.id AS entity_id,
     'agent kind is not implemented yet: ' || a.kind AS message
 FROM agents AS a
-WHERE a.kind NOT IN ('llm', 'call', 'human')
+WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential')
+
+UNION ALL
+
+SELECT
+    'sequential_no_children' AS kind,
+    a.id AS entity_id,
+    'sequential agent requires at least one child in agent_children' AS message
+FROM agents AS a
+WHERE a.kind = 'sequential'
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id
+  )
+
+UNION ALL
+
+SELECT
+    'sequential_child_condition' AS kind,
+    a.id AS entity_id,
+    'sequential child at position ' || ac.position || ' cannot have a condition' AS message
+FROM agents AS a
+JOIN agent_children AS ac ON ac.parent_id = a.id
+WHERE a.kind = 'sequential'
+  AND ac.condition IS NOT NULL
 
 UNION ALL
 
