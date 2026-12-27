@@ -57,17 +57,19 @@ def test_dispatcher_journals_effect_and_adds_meta_ms(tmp_path: Path) -> None:
             return {"ok": True, "value": {"content": "hello"}}
 
         dispatcher = SysDispatcher({"llm.chat": fake_llm}, writer=conn, run_id=run_id)
-        out = dispatcher([{"id": "r1_e2", "op": "llm.chat", "args": {"model_id": "m1"}}])
+        out = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"model_id": "m1"}}])
 
         assert seen_args == [{"model_id": "m1"}]
-        comp = out["r1_e2"]
+        comp = out["e2"]
         assert comp["ok"] is True
         assert comp["value"] == {"content": "hello"}
         assert isinstance(comp["meta"]["ms"], int)
         assert comp["meta"]["ms"] >= 0
 
         row = conn.execute(
-            "SELECT run_id, op, args, completion FROM effects WHERE effect_id = 'r1_e2'"
+            "SELECT run_id, op, args, completion FROM effects"
+            " WHERE run_id = ? AND effect_id = 'e2'",
+            (run_id,),
         ).fetchone()
         assert row is not None
         assert row["run_id"] == run_id
@@ -89,10 +91,10 @@ def test_dispatcher_idempotency_hit_skips_handler_with_reordered_keys(tmp_path: 
 
         dispatcher = SysDispatcher({"llm.chat": fake_llm}, writer=conn, run_id=run_id)
         first = dispatcher(
-            [{"id": "r1_e2", "op": "llm.chat", "args": {"a": 1, "b": {"x": 10, "y": 20}}}]
+            [{"id": "e2", "op": "llm.chat", "args": {"a": 1, "b": {"x": 10, "y": 20}}}]
         )
         second = dispatcher(
-            [{"id": "r1_e2", "op": "llm.chat", "args": {"b": {"y": 20, "x": 10}, "a": 1}}]
+            [{"id": "e2", "op": "llm.chat", "args": {"b": {"y": 20, "x": 10}, "a": 1}}]
         )
 
         assert calls == 1
@@ -114,22 +116,23 @@ def test_dispatcher_idempotency_mismatch_returns_error_without_overwriting(
             return {"ok": True, "value": {"content": "original"}}
 
         dispatcher = SysDispatcher({"llm.chat": fake_llm}, writer=conn, run_id=run_id)
-        original = dispatcher([{"id": "r1_e2", "op": "llm.chat", "args": {"prompt": "one"}}])
+        original = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"prompt": "one"}}])
 
-        diff_args = dispatcher([{"id": "r1_e2", "op": "llm.chat", "args": {"prompt": "two"}}])
-        diff_op = dispatcher([{"id": "r1_e2", "op": "py.call", "args": {"prompt": "one"}}])
+        diff_args = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"prompt": "two"}}])
+        diff_op = dispatcher([{"id": "e2", "op": "py.call", "args": {"prompt": "one"}}])
 
         assert calls == 1
-        assert diff_args["r1_e2"]["ok"] is False
-        assert "mismatch" in diff_args["r1_e2"]["error"]
-        assert diff_op["r1_e2"]["ok"] is False
-        assert "mismatch" in diff_op["r1_e2"]["error"]
+        assert diff_args["e2"]["ok"] is False
+        assert "mismatch" in diff_args["e2"]["error"]
+        assert diff_op["e2"]["ok"] is False
+        assert "mismatch" in diff_op["e2"]["error"]
 
         stored = conn.execute(
-            "SELECT op, completion FROM effects WHERE effect_id = 'r1_e2'"
+            "SELECT op, completion FROM effects WHERE run_id = ? AND effect_id = 'e2'",
+            (run_id,),
         ).fetchone()
         assert stored["op"] == "llm.chat"
-        assert json.loads(stored["completion"]) == original["r1_e2"]
+        assert json.loads(stored["completion"]) == original["e2"]
 
 
 def test_dispatcher_distinguishes_int_from_bool_in_args(tmp_path: Path) -> None:
@@ -142,11 +145,11 @@ def test_dispatcher_distinguishes_int_from_bool_in_args(tmp_path: Path) -> None:
             writer=conn,
             run_id=run_id,
         )
-        dispatcher([{"id": "r1_e2", "op": "llm.chat", "args": {"x": 1}}])
-        mismatched = dispatcher([{"id": "r1_e2", "op": "llm.chat", "args": {"x": True}}])
+        dispatcher([{"id": "e2", "op": "llm.chat", "args": {"x": 1}}])
+        mismatched = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"x": True}}])
 
-        assert mismatched["r1_e2"]["ok"] is False
-        assert "mismatch" in mismatched["r1_e2"]["error"]
+        assert mismatched["e2"]["ok"] is False
+        assert "mismatch" in mismatched["e2"]["error"]
 
 
 def test_dispatcher_unknown_op_and_raising_handler_become_error_completions(
@@ -163,14 +166,14 @@ def test_dispatcher_unknown_op_and_raising_handler_become_error_completions(
         dispatcher = SysDispatcher({"llm.chat": boom}, writer=conn, run_id=run_id)
         out = dispatcher(
             [
-                {"id": "r1_e2", "op": "nope.op", "args": {}},
-                {"id": "r1_e3", "op": "llm.chat", "args": {}},
+                {"id": "e2", "op": "nope.op", "args": {}},
+                {"id": "e3", "op": "llm.chat", "args": {}},
             ]
         )
 
-        assert out["r1_e2"] == {"ok": False, "error": "Unknown effect op: nope.op"}
-        assert out["r1_e3"]["ok"] is False
-        assert out["r1_e3"]["error"] == "network down"
+        assert out["e2"] == {"ok": False, "error": "Unknown effect op: nope.op"}
+        assert out["e3"]["ok"] is False
+        assert out["e3"]["error"] == "network down"
         assert conn.execute("SELECT count(*) FROM effects").fetchone()[0] == 2
 
 
@@ -201,11 +204,64 @@ def test_journal_replay_with_empty_handlers_matches_original_ticks(tmp_path: Pat
                 agent_id="assistant",
                 input_data={"prompt": "ping"},
                 sys_fn=replay_sys,
-                run_id=outcome.run_id,
             )
         )
 
     assert replayed_ticks == recorded_ticks
+
+
+def test_effects_idempotency_is_scoped_per_run(tmp_path: Path) -> None:
+    """Two runs in one DB both record run-local `e2` without colliding in `effects`."""
+    db_path = tmp_path / "multi_run.db"
+    _seed_agent(db_path)
+
+    r1 = run_agent(
+        db_path,
+        agent_id="assistant",
+        input_data={"prompt": "first"},
+        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "one"}}},
+    )
+    r2 = run_agent(
+        db_path,
+        agent_id="assistant",
+        input_data={"prompt": "second"},
+        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "two"}}},
+    )
+
+    assert r1.result == "one"
+    assert r2.result == "two"
+
+    with closing(connect_db(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT run_id, effect_id, completion FROM effects ORDER BY run_id, effect_id"
+        ).fetchall()
+        assert [(r["run_id"], r["effect_id"]) for r in rows] == [
+            (r1.run_id, "e2"),
+            (r2.run_id, "e2"),
+        ]
+        assert json.loads(rows[0]["completion"])["value"]["content"] == "one"
+        assert json.loads(rows[1]["completion"])["value"]["content"] == "two"
+
+        d1 = SysDispatcher({}, writer=conn, run_id=r1.run_id)
+        d2 = SysDispatcher({}, writer=conn, run_id=r2.run_id)
+        seen_args_1 = json.loads(
+            conn.execute(
+                "SELECT args FROM effects WHERE run_id = ? AND effect_id = 'e2'",
+                (r1.run_id,),
+            ).fetchone()[0]
+        )
+        seen_args_2 = json.loads(
+            conn.execute(
+                "SELECT args FROM effects WHERE run_id = ? AND effect_id = 'e2'",
+                (r2.run_id,),
+            ).fetchone()[0]
+        )
+        hit_1 = d1([{"id": "e2", "op": "llm.chat", "args": seen_args_1}])["e2"]
+        hit_2 = d2([{"id": "e2", "op": "llm.chat", "args": seen_args_2}])["e2"]
+        miss_1 = d1([{"id": "e2", "op": "llm.chat", "args": seen_args_2}])["e2"]
+        assert hit_1["value"]["content"] == "one"
+        assert hit_2["value"]["content"] == "two"
+        assert miss_1["ok"] is False
 
 
 def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path) -> None:

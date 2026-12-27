@@ -7,7 +7,7 @@
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
 --
--- Bound parameters: :run_id (int), :agent_id (text), :input (JSON object text).
+-- Bound parameters: :agent_id (text), :input (JSON object text).
 WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, completions, usage) AS (
     -- Tick 0: recursion anchor. Seed root task t1 from structured :input (prompt is optional).
     SELECT
@@ -88,7 +88,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         CASE
             WHEN (w.tasks ->> '$.t1.status') IN ('done', 'failed')
                 THEN json_object('status', w.tasks ->> '$.t1.status', 'phase', 'halt', 'active', NULL)
-            WHEN w.tick >= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 100)
+            WHEN w.tick >= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
                 THEN json_object('status', 'limit', 'phase', 'halt', 'active', NULL)
             WHEN pick.value IS NOT NULL AND a.kind = 'llm'
                 THEN json_object('status', 'running', 'phase', 'llm_step', 'active', pick.value)
@@ -103,7 +103,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
 
     UNION ALL
 
-    -- REDUCE (llm_step, chat ready): assign monotonic r<run>_e<seq> effect id and enqueue llm.chat.
+    -- REDUCE (llm_step, chat ready): assign monotonic run-local e<seq> effect id and enqueue llm.chat.
     -- Includes OpenAI `tools` only when the agent has at least one bound tool.
     SELECT
         w.tick + 1,
@@ -114,20 +114,20 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
         json_set(
             w.tasks,
             '$.' || w.active_task || '.status', 'waiting',
-            '$.' || w.active_task || '.waiting_on', json_array('r' || :run_id || '_e' || (w.seq + 1))
+            '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
         ),
         json_insert(
             w.pending,
             '$[#]',
             CASE
                 WHEN m.id IS NOT NULL AND json_type(m.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
-                    'id', 'r' || :run_id || '_e' || (w.seq + 1),
+                    'id', 'e' || (w.seq + 1),
                     'op', 'llm.chat',
                     'timeout_s', json(m.config -> '$.timeout_s'),
                     'args', json(llm_args.value)
                 )
                 ELSE json_object(
-                    'id', 'r' || :run_id || '_e' || (w.seq + 1),
+                    'id', 'e' || (w.seq + 1),
                     'op', 'llm.chat',
                     'args', json(llm_args.value)
                 )
@@ -452,7 +452,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, pending, comp
                      AND json_type(tc.value ->> '$.function.arguments') = 'object'
                  )
              )
-            THEN 'r' || :run_id || '_e' || (w.seq + 1)
+            THEN 'e' || (w.seq + 1)
         END
     )) AS eff_id
     WHERE w.status = 'running'

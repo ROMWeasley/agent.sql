@@ -3,7 +3,6 @@
 import json
 import signal
 import sqlite3
-import tempfile
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
@@ -63,7 +62,6 @@ def run_kernel(
     agent_id: str,
     input_data: dict[str, Any] | None = None,
     sys_fn: SysFn,
-    run_id: int = 1,
 ) -> Iterator[Tick]:
     """Low-level CTE streamer on one connection; writes no runs or trace rows.
 
@@ -97,7 +95,7 @@ def run_kernel(
         conn.create_function("sys", 1, _sys)
         cursor = conn.execute(
             load_kernel_sql(),
-            {"run_id": run_id, "agent_id": agent_id, "input": input_json},
+            {"agent_id": agent_id, "input": input_json},
         )
         yielded = False
         try:
@@ -190,40 +188,8 @@ def run_agent(
             # Unrelated broken rows in the DB must not block running a valid agent; skip model
             # checks when the caller overrides `llm.chat` directly.
             err_rows = writer.execute(
-                """
-                SELECT de.kind, de.entity_id, de.message
-                FROM definition_errors AS de
-                WHERE (
-                    de.kind = 'invalid_setting'
-                    AND (
-                        de.entity_id != 'default_model'
-                        OR EXISTS (
-                            SELECT 1
-                            FROM agents AS a
-                            WHERE a.id = :agent_id
-                              AND a.kind = 'llm'
-                              AND a.model_id IS NULL
-                        )
-                    )
-                )
-                OR de.entity_id = :agent_id
-                OR (
-                    de.kind = 'empty_tool_server_binding'
-                    AND SUBSTR(de.entity_id, 1, LENGTH(:agent_id) + 2) = (:agent_id || '->')
-                )
-                OR (
-                    de.kind = 'sql_tool_missing_body'
-                    AND EXISTS (
-                        SELECT 1
-                        FROM agent_tools AS at
-                        JOIN tools AS t
-                          ON t.server_id = at.server_id
-                         AND (at.tool_name IS NULL OR at.tool_name = t.name)
-                        WHERE at.agent_id = :agent_id
-                          AND (t.server_id || '.' || t.name) = de.entity_id
-                    )
-                )
-                """,
+                "SELECT kind, entity_id, message FROM agent_definition_errors"
+                " WHERE root_agent_id = :agent_id",
                 {"agent_id": agent_id},
             ).fetchall()
             if handlers is not None and "llm.chat" in handlers:
@@ -292,7 +258,6 @@ def run_agent(
                         agent_id=agent_id,
                         input_data=payload,
                         sys_fn=dispatcher,
-                        run_id=run_id,
                     )
                 ) as stream:
                     for tick in stream:
@@ -411,66 +376,3 @@ def run_agent(
     if outcome_box[0] is None:
         raise RuntimeError("Worker finished without producing a RunResult")
     return outcome_box[0]
-
-
-def format_tick(t: Tick) -> str:
-    """Format a single Tick as a compact one-line summary for terminal output."""
-    pending_ids = [str(eff.get("id", "?")) for eff in t.pending]
-    comp_keys = list(t.completions)
-    return (
-        f"tick={t.tick:<2d} phase={t.phase:<8s} status={t.status:<7s} "
-        f"active={t.active_task or '-':<4s} pending={pending_ids} completions={comp_keys}"
-    )
-
-
-# Standalone offline demo (`PYTHONPATH=src uv run python -m agent_sql.host.runner`).
-def _demo_llm(args: dict[str, Any]) -> dict[str, Any]:
-    """Stub llm.chat handler for the offline runner demo."""
-    user_msg = args["messages"][-1]["content"] if args.get("messages") else "(no prompt)"
-    return {
-        "ok": True,
-        "value": {
-            "content": f"Canned reply to: {user_msg}",
-            "usage": {"total_tokens": 12},
-        },
-    }
-
-
-def main() -> None:
-    """Run a self-contained offline demo against a temporary WAL database."""
-    with tempfile.TemporaryDirectory(prefix="agent_sql_demo_") as tmp_dir:
-        db_path = Path(tmp_dir) / "demo.db"
-        with closing(open_db(db_path)) as conn:
-            conn.execute(
-                "INSERT INTO agents (id, kind, model_id, instruction) VALUES (?, 'llm', ?, ?)",
-                ("assistant", "demo-model", "Be concise."),
-            )
-            conn.commit()
-
-        outcome = run_agent(
-            db_path,
-            agent_id="assistant",
-            input_data={"prompt": "Hello SQL!"},
-            handlers={"llm.chat": _demo_llm},
-            on_tick=lambda t: print(format_tick(t)),
-        )
-        with closing(connect_db(db_path)) as conn:
-            run_row = conn.execute(
-                "SELECT id, status, result, usage FROM runs WHERE id = ?",
-                (outcome.run_id,),
-            ).fetchone()
-            effects_n = conn.execute(
-                "SELECT count(*) FROM effects WHERE run_id = ?",
-                (outcome.run_id,),
-            ).fetchone()[0]
-            trace_n = conn.execute(
-                "SELECT count(*) FROM trace WHERE run_id = ?",
-                (outcome.run_id,),
-            ).fetchone()[0]
-
-        print("run:", dict(run_row))
-        print(f"persisted: effects={effects_n}, trace={trace_n}")
-
-
-if __name__ == "__main__":
-    main()

@@ -176,7 +176,7 @@ def test_kernel_resolves_default_model_keeps_coroutine_and_preserves_thought_sig
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"run_id": 1, "agent_id": "assistant", "input": '{"prompt":"hi"}'},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}'},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -462,11 +462,11 @@ def test_async_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path
             t0 = time.perf_counter()
             out = dispatcher(
                 [
-                    {"id": "r1_e1", "op": "py.call", "args": {"n": 1, "sleep": 0.08}},
-                    {"id": "r1_e2", "op": "py.call", "args": {"n": 2, "sleep": 0.08}},
-                    {"id": "r1_e3", "op": "py.call", "args": {"n": 3, "sleep": 0.08}},
+                    {"id": "e1", "op": "py.call", "args": {"n": 1, "sleep": 0.08}},
+                    {"id": "e2", "op": "py.call", "args": {"n": 2, "sleep": 0.08}},
+                    {"id": "e3", "op": "py.call", "args": {"n": 3, "sleep": 0.08}},
                     {
-                        "id": "r1_e4",
+                        "id": "e4",
                         "op": "py.call",
                         "timeout_s": 0.05,
                         "args": {"n": 4, "sleep": 0.30},
@@ -476,16 +476,16 @@ def test_async_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path
             elapsed = time.perf_counter() - t0
 
             assert elapsed < 0.22
-            assert [out[f"r1_e{i}"]["value"] for i in (1, 2, 3)] == [1, 2, 3]
-            assert out["r1_e4"]["ok"] is False
-            assert out["r1_e4"]["error"] == "timeout"
+            assert [out[f"e{i}"]["value"] for i in (1, 2, 3)] == [1, 2, 3]
+            assert out["e4"]["ok"] is False
+            assert out["e4"]["error"] == "timeout"
 
             # 5 llm.chat calls sharing max_concurrency=2 must cap concurrent executions at 2.
             model_cfg = {"id": "gem", "config": {"max_concurrency": 2}}
             llm_out = dispatcher(
                 [
                     {
-                        "id": f"r1_e{10 + i}",
+                        "id": f"e{10 + i}",
                         "op": "llm.chat",
                         "args": {"model": model_cfg, "n": i},
                     }
@@ -493,7 +493,7 @@ def test_async_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path
                 ]
             )
             assert max_seen == 2
-            assert all(llm_out[f"r1_e{10 + i}"]["ok"] is True for i in range(5))
+            assert all(llm_out[f"e{10 + i}"]["ok"] is True for i in range(5))
 
 
 def test_sigint_aborts_run_agent_cleanly_and_truncates_wal(tmp_path: Path) -> None:

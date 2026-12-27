@@ -52,6 +52,14 @@ def test_init_db_rejects_unsupported_user_version() -> None:
             init_db(conn)
 
 
+def test_init_db_rejects_v1_schema_version() -> None:
+    """init_db fails fast on schema v1 after bumping to v2."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("PRAGMA user_version = 1")
+        with pytest.raises(RuntimeError, match="Unsupported schema version 1"):
+            init_db(conn)
+
+
 def test_reset_db_wipes_existing_data(tmp_path: Path) -> None:
     """reset_db deletes the DB file and WAL sidecars, then recreates default rows."""
     db_path = tmp_path / "agent.db"
@@ -62,7 +70,7 @@ def test_reset_db_wipes_existing_data(tmp_path: Path) -> None:
     with closing(reset_db(db_path)) as conn:
         assert conn.execute("SELECT count(*) FROM agents").fetchone()[0] == 0
         max_ticks = conn.execute("SELECT value FROM settings WHERE key = 'max_ticks'").fetchone()[0]
-        assert max_ticks == "50"
+        assert max_ticks == "200"
 
 
 @pytest.mark.parametrize("bad_id", ["", "bad.id", "bad id", "bad$id"])
@@ -114,7 +122,7 @@ def test_happy_path_heartbeat() -> None:
     assert len(calls) == 1
     assert calls[0] == [
         {
-            "id": "r1_e2",
+            "id": "e2",
             "op": "llm.chat",
             "args": {
                 "model_id": "demo-model",
@@ -231,7 +239,7 @@ def test_kernel_streams_via_coroutine_without_temp_btree() -> None:
         explain_sql = "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql()))
         plan = conn.execute(
             explain_sql,
-            {"run_id": 1, "agent_id": "assistant", "input": '{"prompt":"hi"}'},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}'},
         ).fetchall()
 
     top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
@@ -383,7 +391,7 @@ def test_effect_merge_preserves_nested_json_types() -> None:
     post_effect = ticks[4]
     assert ticks[3].phase == "effect"
     assert post_effect.phase == "sched"
-    assert post_effect.completions == {"r1_e2": {"ok": True, "value": payload}}
+    assert post_effect.completions == {"e2": {"ok": True, "value": payload}}
 
 
 def test_unknown_agent_raises_value_error() -> None:

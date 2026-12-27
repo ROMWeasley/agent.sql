@@ -3,7 +3,7 @@
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernel"
 
 
@@ -29,7 +29,7 @@ def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """Apply pragmas and idempotently ensure the v1 schema and default settings exist."""
+    """Apply pragmas and idempotently ensure the v2 schema and default settings exist."""
     _apply_pragmas(conn)
     # WAL lets readers/writers operate concurrently while the kernel cursor stays open.
     conn.execute("PRAGMA journal_mode = WAL")

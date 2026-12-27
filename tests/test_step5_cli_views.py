@@ -428,3 +428,144 @@ def test_cli_entrypoints_help() -> None:
     )
     assert proc_mod.returncode == 0
     assert "agent-sql" in proc_mod.stdout
+
+
+def test_schema_v2_tables_and_constraints() -> None:
+    """Schema v2 adds agent_children, agent_subagents, and trace.contexts with CHECK guards."""
+    import sqlite3
+
+    with closing(open_db()) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('parent', 'sequential')")
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('child', 'llm')")
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('sub', 'llm')")
+
+        conn.execute(
+            "INSERT INTO agent_children (parent_id, position, child_id, condition)"
+            " VALUES ('parent', 0, 'child', '{\"path\":\"$.ok\",\"op\":\"=\",\"value\":true}')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO agent_children (parent_id, position, child_id)"
+                " VALUES ('parent', -1, 'child')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO agent_children (parent_id, position, child_id)"
+                " VALUES ('parent', 0, 'sub')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO agent_children (parent_id, position, child_id, condition)"
+                " VALUES ('parent', 1, 'sub', 'not-json')"
+            )
+
+        conn.execute(
+            "INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('child', 'sub')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('child', 'sub')"
+            )
+
+        run_id = int(
+            conn.execute("INSERT INTO runs (agent_id) VALUES ('child') RETURNING id").fetchone()[0]
+        )
+        conn.execute(
+            "INSERT INTO trace (run_id, tick, seq, status, phase, contexts)"
+            " VALUES (?, 0, 1, 'running', 'sched', '{\"t1\":{}}')",
+            (run_id,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO trace (run_id, tick, seq, status, phase, contexts)"
+                " VALUES (?, 1, 1, 'running', 'sched', '{bad')",
+                (run_id,),
+            )
+
+
+def test_agent_definition_errors_checks_reachable_children_and_cycles(tmp_path: Path) -> None:
+    """agent_definition_errors traverses agent_children and agent_subagents without looping."""
+    db_path = tmp_path / "reachable.db"
+    with closing(open_db(db_path)) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('root', 'llm', 'gemini')")
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('mid', 'llm', 'gemini')")
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('leaf', 'llm', NULL)")
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('unrelated', 'llm', 'missing')"
+        )
+        # Include a cycle mid -> root and a nested subagent -> child path.
+        conn.execute("INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('root', 'mid')")
+        conn.execute("INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('mid', 'root')")
+        conn.execute(
+            "INSERT INTO agent_children (parent_id, position, child_id) VALUES ('mid', 0, 'leaf')"
+        )
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('sql_srv', 'sql')")
+        conn.execute("INSERT INTO tools (server_id, name, body) VALUES ('sql_srv', 'q', ' ')")
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('leaf', 'sql_srv', 'q')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('default_model', 'ghost')"
+        )
+        conn.commit()
+
+        rows = conn.execute(
+            "SELECT kind, entity_id FROM agent_definition_errors"
+            " WHERE root_agent_id = 'root' ORDER BY kind, entity_id"
+        ).fetchall()
+        found = {(r["kind"], r["entity_id"]) for r in rows}
+
+        assert ("agent_unknown_model", "leaf") in found
+        assert ("sql_tool_missing_body", "sql_srv.q") in found
+        assert ("invalid_setting", "default_model") in found
+        assert ("agent_unknown_model", "unrelated") not in found
+
+    with pytest.raises(ValueError, match="sql_srv.q"):
+        run_agent(
+            db_path,
+            agent_id="root",
+            input_data={"prompt": "hi"},
+            handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+            install_sigint=False,
+        )
+
+
+def test_trace_timeline_isolates_run_local_effect_ids(tmp_path: Path) -> None:
+    """trace_timeline joins effects by (run_id, effect_id) so runs sharing `e2` never mix."""
+    db_path = tmp_path / "timeline_multi.db"
+    with closing(open_db(db_path)) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('assistant', 'llm', 'gemini')"
+        )
+        conn.commit()
+
+    r1 = run_agent(
+        db_path,
+        agent_id="assistant",
+        input_data={"prompt": "ok"},
+        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "done"}}},
+        install_sigint=False,
+    )
+    r2 = run_agent(
+        db_path,
+        agent_id="assistant",
+        input_data={"prompt": "fail"},
+        handlers={"llm.chat": lambda _a: {"ok": False, "error": "boom"}},
+        install_sigint=False,
+    )
+
+    with closing(connect_db(db_path)) as conn:
+        t1 = conn.execute(
+            "SELECT effect_summary FROM trace_timeline WHERE run_id = ? AND phase = 'effect'",
+            (r1.run_id,),
+        ).fetchone()
+        t2 = conn.execute(
+            "SELECT effect_summary FROM trace_timeline WHERE run_id = ? AND phase = 'effect'",
+            (r2.run_id,),
+        ).fetchone()
+        assert t1["effect_summary"] == "e2 llm.chat -> ok"
+        assert t2["effect_summary"] == "e2 llm.chat -> err"

@@ -1,4 +1,4 @@
--- Idempotent v0 schema applied on every open_db() call; safe against existing data
+-- Idempotent v2 schema applied on every open_db() call; safe against existing data
 -- because tables use IF NOT EXISTS and defaults use INSERT OR IGNORE.
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -44,6 +44,16 @@ CREATE TABLE IF NOT EXISTS agents (
     config       TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(config))
 );
 
+CREATE TABLE IF NOT EXISTS agent_children (
+    parent_id TEXT    NOT NULL REFERENCES agents(id),
+    position  INTEGER NOT NULL CHECK (position >= 0),
+    child_id  TEXT    NOT NULL REFERENCES agents(id),
+    condition TEXT    CHECK (condition IS NULL OR json_valid(condition)),
+    PRIMARY KEY (parent_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_children_child_id ON agent_children(child_id);
+
 CREATE TABLE IF NOT EXISTS tool_servers (
     id     TEXT PRIMARY KEY
            CHECK (id != '' AND id NOT GLOB '*[^a-zA-Z0-9_-]*'),
@@ -74,6 +84,12 @@ CREATE TABLE IF NOT EXISTS agent_tools (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tools_binding
     ON agent_tools(agent_id, server_id, COALESCE(tool_name, ''));
 
+CREATE TABLE IF NOT EXISTS agent_subagents (
+    agent_id    TEXT NOT NULL REFERENCES agents(id),
+    subagent_id TEXT NOT NULL REFERENCES agents(id),
+    PRIMARY KEY (agent_id, subagent_id)
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id    TEXT    NOT NULL REFERENCES agents(id),
@@ -91,16 +107,15 @@ CREATE TABLE IF NOT EXISTS runs (
 
 -- Durable effect journal written by sys() as each effect completes; powers idempotency and replay.
 CREATE TABLE IF NOT EXISTS effects (
-    effect_id  TEXT    PRIMARY KEY
-               CHECK (effect_id != '' AND effect_id NOT GLOB '*[^a-zA-Z0-9_-]*'),
     run_id     INTEGER NOT NULL REFERENCES runs(id),
+    effect_id  TEXT    NOT NULL
+               CHECK (effect_id != '' AND effect_id NOT GLOB '*[^a-zA-Z0-9_-]*'),
     op         TEXT    NOT NULL,
     args       TEXT    NOT NULL CHECK (json_valid(args)),
     completion TEXT    NOT NULL CHECK (json_valid(completion)),
-    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (run_id, effect_id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_effects_run_id ON effects(run_id);
 
 CREATE TABLE IF NOT EXISTS trace (
     run_id      INTEGER NOT NULL REFERENCES runs(id),
@@ -110,6 +125,7 @@ CREATE TABLE IF NOT EXISTS trace (
     phase       TEXT    NOT NULL,
     active_task TEXT,
     tasks       TEXT    CHECK (tasks IS NULL OR json_valid(tasks)),
+    contexts    TEXT    CHECK (contexts IS NULL OR json_valid(contexts)),
     pending     TEXT    CHECK (pending IS NULL OR json_valid(pending)),
     completions TEXT    CHECK (completions IS NULL OR json_valid(completions)),
     usage       TEXT    CHECK (usage IS NULL OR json_valid(usage)),
@@ -117,9 +133,9 @@ CREATE TABLE IF NOT EXISTS trace (
     PRIMARY KEY (run_id, tick)
 );
 
-INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '50');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '200');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('trace_level', 'steps');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('effect_timeout_s', '60');
 
 -- Checked by host/db.py on open to fail fast on incompatible schema versions.
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

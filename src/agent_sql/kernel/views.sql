@@ -127,6 +127,72 @@ WHERE s.key = 'default_model'
       SELECT 1 FROM models AS m WHERE m.id = s.value
   );
 
+CREATE VIEW IF NOT EXISTS agent_definition_errors AS
+WITH RECURSIVE reachable(root_agent_id, agent_id) AS (
+    SELECT a.id, a.id
+    FROM agents AS a
+    UNION
+    SELECT r.root_agent_id, ac.child_id
+    FROM reachable AS r
+    JOIN agent_children AS ac ON ac.parent_id = r.agent_id
+    UNION
+    SELECT r.root_agent_id, asub.subagent_id
+    FROM reachable AS r
+    JOIN agent_subagents AS asub ON asub.agent_id = r.agent_id
+)
+SELECT
+    root.id AS root_agent_id,
+    de.kind,
+    de.entity_id,
+    de.message
+FROM agents AS root
+JOIN definition_errors AS de
+  ON (
+      de.kind = 'invalid_setting'
+      AND (
+          de.entity_id != 'default_model'
+          OR EXISTS (
+              SELECT 1
+              FROM reachable AS r
+              JOIN agents AS a ON a.id = r.agent_id
+              WHERE r.root_agent_id = root.id
+                AND a.kind = 'llm'
+                AND a.model_id IS NULL
+          )
+      )
+  )
+  OR (
+      de.kind != 'invalid_setting'
+      AND EXISTS (
+          SELECT 1
+          FROM reachable AS r
+          WHERE r.root_agent_id = root.id
+            AND r.agent_id = de.entity_id
+      )
+  )
+  OR (
+      de.kind = 'empty_tool_server_binding'
+      AND EXISTS (
+          SELECT 1
+          FROM reachable AS r
+          WHERE r.root_agent_id = root.id
+            AND SUBSTR(de.entity_id, 1, LENGTH(r.agent_id) + 2) = (r.agent_id || '->')
+      )
+  )
+  OR (
+      de.kind = 'sql_tool_missing_body'
+      AND EXISTS (
+          SELECT 1
+          FROM reachable AS r
+          JOIN agent_tools AS at ON at.agent_id = r.agent_id
+          JOIN tools AS t
+            ON t.server_id = at.server_id
+           AND (at.tool_name IS NULL OR at.tool_name = t.name)
+          WHERE r.root_agent_id = root.id
+            AND (t.server_id || '.' || t.name) = de.entity_id
+      )
+  );
+
 CREATE VIEW IF NOT EXISTS trace_timeline AS
 SELECT
     tr.run_id,
@@ -158,14 +224,14 @@ SELECT
                 ORDER BY p.key ASC
             )
             FROM json_each(tr.pending) AS p
-            LEFT JOIN effects AS e ON e.effect_id = (p.value ->> '$.id')
+            LEFT JOIN effects AS e ON e.run_id = tr.run_id AND e.effect_id = (p.value ->> '$.id')
         )
     END AS effect_summary,
     CASE
         WHEN tr.phase = 'effect' AND tr.pending IS NOT NULL THEN (
             SELECT MAX(CAST(e.completion ->> '$.meta.ms' AS INTEGER))
             FROM json_each(tr.pending) AS p
-            JOIN effects AS e ON e.effect_id = (p.value ->> '$.id')
+            JOIN effects AS e ON e.run_id = tr.run_id AND e.effect_id = (p.value ->> '$.id')
         )
     END AS batch_ms,
     COALESCE(CAST(tr.usage ->> '$.tokens' AS INTEGER), 0) AS tokens,

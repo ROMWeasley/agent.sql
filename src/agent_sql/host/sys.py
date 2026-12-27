@@ -99,8 +99,8 @@ class SysDispatcher:
         # Check the journal before dispatching so replay works even with an empty handler map.
         with closing(
             self._writer.execute(
-                "SELECT op, args, completion FROM effects WHERE effect_id = ?",
-                (eff_id,),
+                "SELECT op, args, completion FROM effects WHERE run_id = ? AND effect_id = ?",
+                (self._run_id, eff_id),
             )
         ) as cur:
             row = cur.fetchone()
@@ -166,10 +166,10 @@ class SysDispatcher:
         try:
             self._writer.execute(
                 """
-                INSERT INTO effects (effect_id, run_id, op, args, completion)
+                INSERT INTO effects (run_id, effect_id, op, args, completion)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (eff_id, self._run_id, op, canonical_args, completion_json),
+                (self._run_id, eff_id, op, canonical_args, completion_json),
             )
             self._writer.commit()
         except Exception as exc:
