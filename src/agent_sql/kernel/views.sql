@@ -654,6 +654,36 @@ WHERE at.tool_name IS NULL
 UNION ALL
 
 SELECT
+    'subagent_non_llm_parent' AS kind,
+    a.id AS entity_id,
+    'agent_subagents is only supported on llm agents' AS message
+FROM agents AS a
+WHERE a.kind != 'llm'
+  AND EXISTS (
+      SELECT 1 FROM agent_subagents AS asub WHERE asub.agent_id = a.id
+  )
+
+UNION ALL
+
+SELECT
+    'tool_subagent_collision' AS kind,
+    a.id AS entity_id,
+    'agent binds both a tool and a sub-agent named: ' || asub.subagent_id AS message
+FROM agents AS a
+JOIN agent_subagents AS asub ON asub.agent_id = a.id
+WHERE EXISTS (
+    SELECT 1
+    FROM agent_tools AS at
+    JOIN tools AS t
+      ON t.server_id = at.server_id
+     AND (at.tool_name IS NULL OR at.tool_name = t.name)
+    WHERE at.agent_id = a.id
+      AND t.name = asub.subagent_id
+)
+
+UNION ALL
+
+SELECT
     'invalid_setting' AS kind,
     s.key AS entity_id,
     'settings.trace_level must be off, steps, or full' AS message

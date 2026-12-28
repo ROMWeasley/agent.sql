@@ -1,4 +1,4 @@
--- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router/loop/parallel/map): every tick is one row in `world`.
+-- Single-query agent loop (v1: llm ReAct + subagents + call/human/io.emit + sequential/router/loop/parallel/map): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
@@ -231,18 +231,42 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         )
         FROM (
             SELECT
-                t.name,
-                t.description,
-                t.input_schema,
+                cand.name,
+                cand.description,
+                cand.input_schema,
                 ROW_NUMBER() OVER (
-                    PARTITION BY t.name
-                    ORDER BY CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END, t.server_id ASC
+                    PARTITION BY cand.name
+                    ORDER BY cand.priority ASC, cand.tie_key ASC
                 ) AS rn
-            FROM agent_tools AS at
-            JOIN tools AS t
-              ON t.server_id = at.server_id
-             AND (at.tool_name IS NULL OR at.tool_name = t.name)
-            WHERE at.agent_id = a.id
+            FROM (
+                SELECT
+                    t.name AS name,
+                    t.description AS description,
+                    t.input_schema AS input_schema,
+                    CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END AS priority,
+                    t.server_id AS tie_key
+                FROM agent_tools AS at
+                JOIN tools AS t
+                  ON t.server_id = at.server_id
+                 AND (at.tool_name IS NULL OR at.tool_name = t.name)
+                WHERE at.agent_id = a.id
+                UNION ALL
+                SELECT
+                    sub.id AS name,
+                    COALESCE(sub.description, '') AS description,
+                    CASE
+                        WHEN sub.input_schema IS NOT NULL AND json_type(sub.input_schema) = 'object'
+                            THEN sub.input_schema
+                        WHEN sub.kind = 'llm'
+                            THEN '{"type":"object","properties":{"prompt":{"type":"string"}}}'
+                        ELSE '{"type":"object","properties":{}}'
+                    END AS input_schema,
+                    2 AS priority,
+                    sub.id AS tie_key
+                FROM agent_subagents AS asub
+                JOIN agents AS sub ON sub.id = asub.subagent_id
+                WHERE asub.agent_id = a.id
+            ) AS cand
         ) AS bt
         WHERE bt.rn = 1
     ), '[]'))) AS bound_tools
@@ -434,46 +458,126 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- Tool cycle: `chat waiting` queues tool calls into `tool_queue`, `tool_dispatch` checks
-    -- each call against `agent_tools` + JSON object args before `effect` runs the `pending`
-    -- batch concurrently, and `tool_collect` appends tool messages back in call order before
-    -- flipping the task to `ready` (`mode` cleared) for the next LLM turn. Tools stay effects on
-    -- the active task (not child tasks), and `inflight_calls` maps untrusted `call_id`s to our
-    -- `dep_id`s (or `dep_id = NULL` for SQL-rejected errors) without putting `call_id` in JSON paths.
+    -- each call against `agent_tools` (queuing `e<seq>` effects) and `agent_subagents` (spawning
+    -- `t<seq>` child tasks) before `effect` runs the `pending` batch concurrently, and
+    -- `tool_collect` appends tool messages back in call order (pruning finished sub-agent
+    -- contexts) before flipping the task to `ready` (`mode` cleared) for the next LLM turn.
+    -- `inflight_calls` maps untrusted `call_id`s to our `dep_id`s (or `dep_id = NULL` for
+    -- SQL-rejected errors) without putting `call_id` in JSON paths.
     --
-    -- REDUCE (llm_step, tool_dispatch): micro-step tool_queue[0] into pending or local error.
+    -- REDUCE (llm_step, tool_dispatch): micro-step tool_queue[0] into pending, child task, or error.
     SELECT
         w.tick + 1,
-        CASE WHEN eff_id.value IS NOT NULL THEN w.seq + 1 ELSE w.seq END,
+        CASE WHEN dep_id.value IS NOT NULL THEN w.seq + 1 ELSE w.seq END,
         'running',
         CASE WHEN more.value = 1 THEN 'llm_step' ELSE 'sched' END,
         CASE WHEN more.value = 1 THEN w.active_task ELSE NULL END,
-        json_set(
-            w.tasks,
-            '$.' || w.active_task || '.status', CASE WHEN more.value = 1 THEN 'ready' ELSE 'waiting' END,
-            '$.' || w.active_task || '.mode', CASE WHEN more.value = 1 THEN 'tool_dispatch' ELSE 'tool_collect' END,
-            '$.' || w.active_task || '.waiting_on', json(
-                CASE
-                    WHEN eff_id.value IS NOT NULL THEN json_insert(
+        CASE
+            WHEN dep_id.value GLOB 't*' THEN json_set(
+                w.tasks,
+                '$.' || w.active_task || '.status', CASE WHEN more.value = 1 THEN 'ready' ELSE 'waiting' END,
+                '$.' || w.active_task || '.mode', CASE WHEN more.value = 1 THEN 'tool_dispatch' ELSE 'tool_collect' END,
+                '$.' || w.active_task || '.waiting_on', json(
+                    json_insert(
                         w.tasks -> ('$.' || w.active_task || '.waiting_on'),
                         '$[#]',
-                        eff_id.value
+                        dep_id.value
                     )
-                    ELSE w.tasks -> ('$.' || w.active_task || '.waiting_on')
+                ),
+                '$.' || dep_id.value,
+                CASE
+                    WHEN sub.kind = 'loop' THEN json_object(
+                        'seq', w.seq + 1,
+                        'agent', sub.id,
+                        'parent', w.active_task,
+                        'status', 'ready',
+                        'waiting_on', json('[]'),
+                        'pc', 0,
+                        'iter', 1,
+                        'result', NULL
+                    )
+                    WHEN sub.kind IN ('sequential', 'parallel', 'map') THEN json_object(
+                        'seq', w.seq + 1,
+                        'agent', sub.id,
+                        'parent', w.active_task,
+                        'status', 'ready',
+                        'waiting_on', json('[]'),
+                        'pc', 0,
+                        'result', NULL
+                    )
+                    ELSE json_object(
+                        'seq', w.seq + 1,
+                        'agent', sub.id,
+                        'parent', w.active_task,
+                        'status', 'ready',
+                        'waiting_on', json('[]'),
+                        'result', NULL
+                    )
                 END
             )
-        ),
+            ELSE json_set(
+                w.tasks,
+                '$.' || w.active_task || '.status', CASE WHEN more.value = 1 THEN 'ready' ELSE 'waiting' END,
+                '$.' || w.active_task || '.mode', CASE WHEN more.value = 1 THEN 'tool_dispatch' ELSE 'tool_collect' END,
+                '$.' || w.active_task || '.waiting_on', json(
+                    CASE
+                        WHEN dep_id.value IS NOT NULL THEN json_insert(
+                            w.tasks -> ('$.' || w.active_task || '.waiting_on'),
+                            '$[#]',
+                            dep_id.value
+                        )
+                        ELSE w.tasks -> ('$.' || w.active_task || '.waiting_on')
+                    END
+                )
+            )
+        END,
         jsonb_remove(
             jsonb_insert(
-                w.contexts,
+                CASE
+                    WHEN dep_id.value GLOB 't*' THEN jsonb_set(
+                        w.contexts,
+                        '$.' || dep_id.value,
+                        CASE
+                            WHEN sub.kind = 'llm' THEN jsonb_object(
+                                'input', jsonb(parsed_args.value),
+                                'messages', CASE
+                                    WHEN sub.instruction != ''
+                                     AND json_type(parsed_args.value, '$.prompt') = 'text'
+                                     AND (parsed_args.value ->> '$.prompt') != '' THEN jsonb_array(
+                                        jsonb_object('role', 'system', 'content', sub.instruction),
+                                        jsonb_object('role', 'user', 'content', parsed_args.value ->> '$.prompt')
+                                    )
+                                    WHEN sub.instruction != '' THEN jsonb_array(
+                                        jsonb_object('role', 'system', 'content', sub.instruction)
+                                    )
+                                    WHEN json_type(parsed_args.value, '$.prompt') = 'text'
+                                     AND (parsed_args.value ->> '$.prompt') != '' THEN jsonb_array(
+                                        jsonb_object('role', 'user', 'content', parsed_args.value ->> '$.prompt')
+                                    )
+                                    ELSE jsonb('[]')
+                                END
+                            )
+                            WHEN sub.kind IN ('sequential', 'router', 'loop', 'parallel', 'map') THEN jsonb_object(
+                                'scope', jsonb(parsed_args.value)
+                            )
+                            ELSE jsonb_object(
+                                'input', jsonb(parsed_args.value)
+                            )
+                        END
+                    )
+                    ELSE w.contexts
+                END,
                 '$.' || w.active_task || '.inflight_calls[#]',
                 jsonb_object(
                     'call_id', tc.value ->> '$.id',
-                    'dep_id', eff_id.value,
+                    'dep_id', dep_id.value,
                     'error', CASE
-                        WHEN eff_id.value IS NOT NULL THEN NULL
-                        WHEN resolved.value IS NULL
+                        WHEN dep_id.value IS NOT NULL THEN NULL
+                        WHEN resolved.value IS NOT NULL AND sub.id IS NOT NULL
+                            THEN 'Ambiguous tool name (matches both tool and sub-agent): ' || COALESCE(tc.value ->> '$.function.name', '')
+                        WHEN resolved.value IS NULL AND sub.id IS NULL
                             THEN 'Tool is not bound to this agent: ' || COALESCE(tc.value ->> '$.function.name', '')
-                        WHEN (resolved.value ->> '$.server_kind') != 'python'
+                        WHEN resolved.value IS NOT NULL AND (resolved.value ->> '$.server_kind') != 'python'
                             THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
                         ELSE 'Tool arguments must be a JSON object'
                     END
@@ -485,22 +589,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             END
         ),
         CASE
-            WHEN eff_id.value IS NOT NULL THEN
+            WHEN dep_id.value GLOB 'e*' THEN
                 json_insert(
                     w.pending,
                     '$[#]',
                     json_object(
-                        'id', eff_id.value,
+                        'id', dep_id.value,
                         'op', 'py.call',
                         'args', json_object(
                             'server', resolved.value ->> '$.server_id',
                             'name', resolved.value ->> '$.name',
-                            'arguments', json(
-                                CASE
-                                    WHEN TRIM(tc.value ->> '$.function.arguments') = '' THEN '{}'
-                                    ELSE tc.value ->> '$.function.arguments'
-                                END
-                            )
+                            'arguments', json(parsed_args.value)
                         )
                     )
                 )
@@ -526,21 +625,30 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         ORDER BY CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END, ts.id ASC
         LIMIT 1
     ))) AS resolved
+    LEFT JOIN agent_subagents AS asub
+      ON asub.agent_id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+     AND asub.subagent_id = (tc.value ->> '$.function.name')
+    LEFT JOIN agents AS sub ON sub.id = asub.subagent_id
+    JOIN json_each(json_array(
+        CASE
+            WHEN TRIM(tc.value ->> '$.function.arguments') = '' THEN '{}'
+            WHEN json_valid(tc.value ->> '$.function.arguments') = 1
+             AND json_type(tc.value ->> '$.function.arguments') = 'object'
+                THEN tc.value ->> '$.function.arguments'
+        END
+    )) AS parsed_args
     JOIN json_each(json_array(json_array_length(w.contexts, '$.' || w.active_task || '.tool_queue') > 1)) AS more
     JOIN json_each(json_array(
         CASE
+            WHEN resolved.value IS NOT NULL AND sub.id IS NOT NULL THEN NULL
+            WHEN sub.id IS NOT NULL AND parsed_args.value IS NOT NULL
+                THEN 't' || (w.seq + 1)
             WHEN resolved.value IS NOT NULL
              AND (resolved.value ->> '$.server_kind') = 'python'
-             AND (
-                 TRIM(tc.value ->> '$.function.arguments') = ''
-                 OR (
-                     json_valid(tc.value ->> '$.function.arguments') = 1
-                     AND json_type(tc.value ->> '$.function.arguments') = 'object'
-                 )
-             )
-            THEN 'e' || (w.seq + 1)
+             AND parsed_args.value IS NOT NULL
+                THEN 'e' || (w.seq + 1)
         END
-    )) AS eff_id
+    )) AS dep_id
     WHERE w.status = 'running'
       AND w.phase = 'llm_step'
       AND (w.tasks ->> ('$.' || w.active_task || '.mode')) = 'tool_dispatch'
@@ -548,7 +656,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (llm_step, tool_collect): micro-step inflight_calls[0] into a `tool` message.
-    -- Tool errors (SQL-rejected or handler `ok=false`) become tool messages so the LLM can recover.
+    -- Tool and sub-agent errors become tool messages so the LLM can recover; sub-agent contexts are pruned.
     SELECT
         w.tick + 1,
         w.seq,
@@ -569,7 +677,11 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END,
         jsonb_remove(
             jsonb_insert(
-                w.contexts,
+                CASE
+                    WHEN (item.value ->> '$.dep_id') GLOB 't*'
+                        THEN jsonb_remove(w.contexts, '$.' || (item.value ->> '$.dep_id'))
+                    ELSE w.contexts
+                END,
                 '$.' || w.active_task || '.messages[#]',
                 jsonb(tool_msg.value)
             ),
@@ -580,7 +692,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         ),
         w.pending,
         CASE
-            WHEN (item.value ->> '$.dep_id') IS NOT NULL
+            WHEN (item.value ->> '$.dep_id') GLOB 'e*'
                 THEN json_remove(w.completions, '$.' || (item.value ->> '$.dep_id'))
             ELSE w.completions
         END,
@@ -595,6 +707,22 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             'content', CASE
                 WHEN (item.value ->> '$.dep_id') IS NULL THEN
                     '' || json_object('error', COALESCE(item.value ->> '$.error', 'tool call rejected'))
+                WHEN (item.value ->> '$.dep_id') GLOB 't*' THEN
+                    CASE
+                        WHEN (w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.status')) = 'done' THEN
+                            CASE
+                                WHEN json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result') = 'text'
+                                    THEN w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result')
+                                ELSE '' || COALESCE(w.tasks -> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'null')
+                            END
+                        WHEN json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result') = 'object'
+                         AND json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result.error') IS NOT NULL
+                            THEN '' || (w.tasks -> ('$.' || (item.value ->> '$.dep_id') || '.result'))
+                        ELSE '' || json_object(
+                            'error',
+                            COALESCE(w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'subagent failed')
+                        )
+                    END
                 WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.ok') = 'true' THEN
                     CASE
                         WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.value') = 'text'

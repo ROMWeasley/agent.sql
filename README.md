@@ -69,8 +69,8 @@ WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...)
 
     UNION ALL
 
-    -- 2. REDUCE (llm_step): advance LLM task, queue llm.chat / tool calls into `pending`,
-    --    or consume finished results from `completions`
+    -- 2. REDUCE (llm_step): advance LLM task, queue llm.chat / tool calls into `pending`
+    --    or spawn bound sub-agent tasks, then consume results and prune sub-agent contexts
     SELECT tick + 1, 'sched', NULL, updated_tasks, updated_pending, completions, ...
     FROM world WHERE phase = 'llm_step'
 
@@ -143,4 +143,4 @@ uv run agent-sql trace
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
 - [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, and fail-fast cancellation) done; next: sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
+- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, `agent_subagents` sub-agents as tools, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, and fail-fast cancellation) done; next: `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
