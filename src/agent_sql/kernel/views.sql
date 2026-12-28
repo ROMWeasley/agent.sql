@@ -12,7 +12,7 @@ SELECT
     a.id AS entity_id,
     'agent kind is not implemented yet: ' || a.kind AS message
 FROM agents AS a
-WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential')
+WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router')
 
 UNION ALL
 
@@ -36,6 +36,90 @@ FROM agents AS a
 JOIN agent_children AS ac ON ac.parent_id = a.id
 WHERE a.kind = 'sequential'
   AND ac.condition IS NOT NULL
+
+UNION ALL
+
+SELECT
+    'router_no_children' AS kind,
+    a.id AS entity_id,
+    'router agent requires at least one child in agent_children' AS message
+FROM agents AS a
+WHERE a.kind = 'router'
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id
+  )
+
+UNION ALL
+
+SELECT
+    'router_non_last_default' AS kind,
+    a.id AS entity_id,
+    'router default branch (condition IS NULL) at position ' || ac.position || ' must be the last child' AS message
+FROM agents AS a
+JOIN agent_children AS ac ON ac.parent_id = a.id
+WHERE a.kind = 'router'
+  AND ac.condition IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM agent_children AS ac2
+      WHERE ac2.parent_id = ac.parent_id
+        AND ac2.position > ac.position
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_child_condition' AS kind,
+    checked.parent_id AS entity_id,
+    'router child at position ' || checked.position || ': ' || checked.err AS message
+FROM (
+    SELECT
+        ac.parent_id,
+        ac.position,
+        CASE
+            WHEN json_type(ac.condition) != 'object'
+                THEN 'condition must be a JSON object'
+            -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+            WHEN json_type(ac.condition, '$.path') != 'text'
+              OR (ac.condition ->> '$.path') NOT GLOB '$.*'
+              OR SUBSTR(ac.condition ->> '$.path', 3) = ''
+              OR SUBSTR(ac.condition ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+                THEN 'condition.path must be a safe JSON path starting with $.'
+            WHEN EXISTS (
+                SELECT 1
+                FROM json_each('["' || REPLACE(SUBSTR(ac.condition ->> '$.path', 3), '.', '","') || '"]') AS seg
+                WHERE seg.value = ''
+                   OR EXISTS (
+                       SELECT 1
+                       FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                       WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                          OR (part.key > 0 AND (
+                              LENGTH(part.value) < 2
+                              OR SUBSTR(part.value, -1) != ']'
+                              OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                          ))
+                   )
+            )
+                THEN 'condition.path must be a safe JSON path starting with $.'
+            WHEN json_type(ac.condition, '$.op') != 'text'
+              OR (ac.condition ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
+                THEN 'unsupported condition.op: ' || COALESCE(ac.condition ->> '$.op', '')
+            WHEN (ac.condition ->> '$.op') IN ('=', '!=')
+             AND json_type(ac.condition, '$.value') IS NULL
+                THEN 'condition.value is required for ' || (ac.condition ->> '$.op')
+            WHEN (ac.condition ->> '$.op') IN ('<', '<=', '>', '>=')
+             AND COALESCE(json_type(ac.condition, '$.value'), '') NOT IN ('integer', 'real', 'text')
+                THEN 'condition.value must be a number or string for ' || (ac.condition ->> '$.op')
+            WHEN (ac.condition ->> '$.op') = 'in'
+             AND COALESCE(json_type(ac.condition, '$.value'), '') != 'array'
+                THEN 'condition.value must be an array for in'
+        END AS err
+    FROM agents AS a
+    JOIN agent_children AS ac ON ac.parent_id = a.id
+    WHERE a.kind = 'router'
+      AND ac.condition IS NOT NULL
+) AS checked
+WHERE checked.err IS NOT NULL
 
 UNION ALL
 

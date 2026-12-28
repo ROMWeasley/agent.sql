@@ -1,4 +1,4 @@
--- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential): every tick is one row in `world`.
+-- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
@@ -62,7 +62,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     END
                 )
             )
-            WHEN a.kind = 'sequential' THEN jsonb_object(
+            WHEN a.kind IN ('sequential', 'router') THEN jsonb_object(
                 't1', jsonb_object(
                     'scope', jsonb(:input)
                 )
@@ -126,7 +126,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN json_object('status', 'running', 'phase', 'llm_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind IN ('call', 'human')
                 THEN json_object('status', 'running', 'phase', 'call_step', 'active', pick.value)
-            WHEN pick.value IS NOT NULL AND a.kind = 'sequential'
+            WHEN pick.value IS NOT NULL AND a.kind IN ('sequential', 'router')
                 THEN json_object('status', 'running', 'phase', 'step', 'active', pick.value)
             WHEN pick.value IS NOT NULL
                 THEN json_object('status', 'failed', 'phase', 'halt', 'active', NULL)
@@ -874,8 +874,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (step, ready): validate sequential children and spawn child at ordinal pc.
-    -- Invalid configs fail cleanly with zero sys() calls (checking conditions on pc = 0 too).
+    -- REDUCE (step, ready): validate sequential/router children and spawn next child.
+    -- `step_err` runs before `next_edge` so invalid condition paths never reach json_type().
     SELECT
         w.tick + 1,
         CASE WHEN step_err.value IS NULL AND c.id IS NOT NULL THEN w.seq + 1 ELSE w.seq END,
@@ -950,7 +950,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                 ELSE jsonb('[]')
                             END
                         )
-                        WHEN c.kind = 'sequential' THEN jsonb_object(
+                        WHEN c.kind IN ('sequential', 'router') THEN jsonb_object(
                             'scope', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
                         )
                         ELSE jsonb_object(
@@ -964,31 +964,69 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         w.usage
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
-    JOIN json_each(json_array((
-        SELECT json_object(
-            'child_id', ac.child_id,
-            'position', ac.position,
-            'has_condition', CASE WHEN ac.condition IS NOT NULL THEN 1 ELSE 0 END
-        )
-        FROM agent_children AS ac
-        WHERE ac.parent_id = a.id
-          -- Use a PK-indexed count instead of OFFSET because SQLite rejects outer columns in OFFSET.
-          AND (
-              SELECT COUNT(*)
-              FROM agent_children AS ac2
-              WHERE ac2.parent_id = ac.parent_id
-                AND ac2.position < ac.position
-          ) = COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0)
-    ))) AS next_edge
-    LEFT JOIN agents AS c ON c.id = (next_edge.value ->> '$.child_id')
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind = 'router' THEN (
+                SELECT 'router child at position ' || checked.position || ': ' || checked.err
+                FROM (
+                    SELECT
+                        ac.position,
+                        CASE
+                            WHEN json_type(ac.condition) != 'object'
+                                THEN 'condition must be a JSON object'
+                            -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                            WHEN json_type(ac.condition, '$.path') != 'text'
+                              OR (ac.condition ->> '$.path') NOT GLOB '$.*'
+                              OR SUBSTR(ac.condition ->> '$.path', 3) = ''
+                              OR SUBSTR(ac.condition ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+                                THEN 'condition.path must be a safe JSON path starting with $.'
+                            WHEN EXISTS (
+                                SELECT 1
+                                FROM json_each('["' || REPLACE(SUBSTR(ac.condition ->> '$.path', 3), '.', '","') || '"]') AS seg
+                                WHERE seg.value = ''
+                                   OR EXISTS (
+                                       SELECT 1
+                                       FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                       WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                          OR (part.key > 0 AND (
+                                              LENGTH(part.value) < 2
+                                              OR SUBSTR(part.value, -1) != ']'
+                                              OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                          ))
+                                   )
+                            )
+                                THEN 'condition.path must be a safe JSON path starting with $.'
+                            WHEN json_type(ac.condition, '$.op') != 'text'
+                              OR (ac.condition ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
+                                THEN 'unsupported condition.op: ' || COALESCE(ac.condition ->> '$.op', '')
+                            WHEN (ac.condition ->> '$.op') IN ('=', '!=')
+                             AND json_type(ac.condition, '$.value') IS NULL
+                                THEN 'condition.value is required for ' || (ac.condition ->> '$.op')
+                            WHEN (ac.condition ->> '$.op') IN ('<', '<=', '>', '>=')
+                             AND COALESCE(json_type(ac.condition, '$.value'), '') NOT IN ('integer', 'real', 'text')
+                                THEN 'condition.value must be a number or string for ' || (ac.condition ->> '$.op')
+                            WHEN (ac.condition ->> '$.op') = 'in'
+                             AND COALESCE(json_type(ac.condition, '$.value'), '') != 'array'
+                                THEN 'condition.value must be an array for in'
+                        END AS err
+                    FROM agent_children AS ac
+                    WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+                ) AS checked
+                WHERE checked.err IS NOT NULL
+                ORDER BY checked.position ASC
+                LIMIT 1
+            )
+        END
+    )) AS cond_err
     JOIN json_each(json_array(
         CASE
             WHEN json_type(a.config) != 'object'
                 THEN 'agent config must be a JSON object'
-            WHEN next_edge.value IS NULL
+            WHEN a.kind = 'sequential'
              AND COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) = 0
+             AND NOT EXISTS (SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id)
                 THEN 'sequential agent requires at least one child in agent_children'
-            WHEN COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) = 0
+            WHEN a.kind = 'sequential'
              AND EXISTS (
                  SELECT 1
                  FROM agent_children AS ac
@@ -999,12 +1037,133 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     FROM agent_children AS ac
                     WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
                 ) || ' cannot have a condition'
-            WHEN next_edge.value IS NOT NULL
-             AND (next_edge.value ->> '$.has_condition') = 1
-                THEN 'sequential child at position ' || (next_edge.value ->> '$.position') || ' cannot have a condition'
+            WHEN a.kind = 'router'
+             AND NOT EXISTS (SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id)
+                THEN 'router agent requires at least one child in agent_children'
+            WHEN a.kind = 'router'
+             AND EXISTS (
+                 SELECT 1
+                 FROM agent_children AS ac
+                 WHERE ac.parent_id = a.id
+                   AND ac.condition IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM agent_children AS ac2
+                       WHERE ac2.parent_id = ac.parent_id AND ac2.position > ac.position
+                   )
+             )
+                THEN 'router default branch (condition IS NULL) at position ' || (
+                    SELECT MIN(ac.position)
+                    FROM agent_children AS ac
+                    WHERE ac.parent_id = a.id
+                      AND ac.condition IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM agent_children AS ac2
+                          WHERE ac2.parent_id = ac.parent_id AND ac2.position > ac.position
+                      )
+                ) || ' must be the last child'
+            WHEN cond_err.value IS NOT NULL THEN cond_err.value
             ELSE NULL
         END
     )) AS step_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN step_err.value IS NOT NULL THEN NULL
+            WHEN a.kind = 'sequential' THEN (
+                SELECT ac.child_id
+                FROM agent_children AS ac
+                WHERE ac.parent_id = a.id
+                  -- Use a PK-indexed count instead of OFFSET because SQLite rejects outer columns in OFFSET.
+                  AND (
+                      SELECT COUNT(*)
+                      FROM agent_children AS ac2
+                      WHERE ac2.parent_id = ac.parent_id
+                        AND ac2.position < ac.position
+                  ) = COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0)
+            )
+            WHEN a.kind = 'router' THEN (
+                SELECT ac.child_id
+                FROM agent_children AS ac
+                JOIN json_each(json_array(
+                    CASE
+                        WHEN ac.condition IS NOT NULL
+                            THEN '$.' || w.active_task || '.scope' || SUBSTR(ac.condition ->> '$.path', 2)
+                    END
+                )) AS sp
+                WHERE ac.parent_id = a.id
+                  AND (
+                      ac.condition IS NULL
+                      OR CASE (ac.condition ->> '$.op')
+                          WHEN 'exists' THEN json_type(w.contexts, sp.value) IS NOT NULL
+                          WHEN 'not_exists' THEN json_type(w.contexts, sp.value) IS NULL
+                          WHEN '=' THEN CASE
+                              WHEN json_type(w.contexts, sp.value) IS NULL THEN 0
+                              WHEN json_type(w.contexts, sp.value) IN ('integer', 'real')
+                               AND json_type(ac.condition, '$.value') IN ('integer', 'real')
+                                  THEN (w.contexts ->> sp.value) = (ac.condition ->> '$.value')
+                              WHEN json_type(w.contexts, sp.value) != json_type(ac.condition, '$.value') THEN 0
+                              WHEN json_type(w.contexts, sp.value) IN ('null', 'true', 'false') THEN 1
+                              WHEN json_type(w.contexts, sp.value) = 'text'
+                                  THEN (w.contexts ->> sp.value) = (ac.condition ->> '$.value')
+                              ELSE json(w.contexts -> sp.value) = json(ac.condition -> '$.value')
+                          END
+                          WHEN '!=' THEN CASE
+                              WHEN json_type(w.contexts, sp.value) IS NULL THEN 1
+                              WHEN json_type(w.contexts, sp.value) IN ('integer', 'real')
+                               AND json_type(ac.condition, '$.value') IN ('integer', 'real')
+                                  THEN (w.contexts ->> sp.value) != (ac.condition ->> '$.value')
+                              WHEN json_type(w.contexts, sp.value) != json_type(ac.condition, '$.value') THEN 1
+                              WHEN json_type(w.contexts, sp.value) IN ('null', 'true', 'false') THEN 0
+                              WHEN json_type(w.contexts, sp.value) = 'text'
+                                  THEN (w.contexts ->> sp.value) != (ac.condition ->> '$.value')
+                              ELSE json(w.contexts -> sp.value) != json(ac.condition -> '$.value')
+                          END
+                          WHEN '<' THEN (
+                              (json_type(w.contexts, sp.value) IN ('integer', 'real')
+                               AND json_type(ac.condition, '$.value') IN ('integer', 'real'))
+                              OR (json_type(w.contexts, sp.value) = 'text'
+                               AND json_type(ac.condition, '$.value') = 'text')
+                          ) AND (w.contexts ->> sp.value) < (ac.condition ->> '$.value')
+                          WHEN '<=' THEN (
+                              (json_type(w.contexts, sp.value) IN ('integer', 'real')
+                               AND json_type(ac.condition, '$.value') IN ('integer', 'real'))
+                              OR (json_type(w.contexts, sp.value) = 'text'
+                               AND json_type(ac.condition, '$.value') = 'text')
+                          ) AND (w.contexts ->> sp.value) <= (ac.condition ->> '$.value')
+                          WHEN '>' THEN (
+                              (json_type(w.contexts, sp.value) IN ('integer', 'real')
+                               AND json_type(ac.condition, '$.value') IN ('integer', 'real'))
+                              OR (json_type(w.contexts, sp.value) = 'text'
+                               AND json_type(ac.condition, '$.value') = 'text')
+                          ) AND (w.contexts ->> sp.value) > (ac.condition ->> '$.value')
+                          WHEN '>=' THEN (
+                              (json_type(w.contexts, sp.value) IN ('integer', 'real')
+                               AND json_type(ac.condition, '$.value') IN ('integer', 'real'))
+                              OR (json_type(w.contexts, sp.value) = 'text'
+                               AND json_type(ac.condition, '$.value') = 'text')
+                          ) AND (w.contexts ->> sp.value) >= (ac.condition ->> '$.value')
+                          WHEN 'in' THEN json_type(w.contexts, sp.value) IS NOT NULL AND EXISTS (
+                              SELECT 1
+                              FROM json_each(ac.condition -> '$.value') AS elem
+                              WHERE CASE
+                                  WHEN json_type(w.contexts, sp.value) IN ('integer', 'real')
+                                   AND elem.type IN ('integer', 'real')
+                                      THEN (w.contexts ->> sp.value) = elem.value
+                                  WHEN json_type(w.contexts, sp.value) != elem.type THEN 0
+                                  WHEN elem.type IN ('null', 'true', 'false') THEN 1
+                                  WHEN elem.type = 'text'
+                                      THEN (w.contexts ->> sp.value) = elem.value
+                                  ELSE json(w.contexts -> sp.value) = json(elem.value)
+                              END
+                          )
+                          ELSE 0
+                      END = 1
+                  )
+                ORDER BY ac.position ASC
+                LIMIT 1
+            )
+        END
+    )) AS next_edge
+    LEFT JOIN agents AS c ON c.id = next_edge.value
     WHERE w.status = 'running'
       AND w.phase = 'step'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
@@ -1064,6 +1223,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         w.completions,
         w.usage
     FROM world AS w
+    JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
     JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS child_tid
     JOIN agents AS c ON c.id = (w.tasks ->> ('$.' || child_tid.value || '.agent'))
     JOIN json_each(json_array(
@@ -1085,10 +1245,11 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END
     )) AS next_scope
     JOIN json_each(json_array(
-        (
+        a.kind = 'sequential'
+        AND (
             SELECT COUNT(*)
             FROM agent_children AS ac
-            WHERE ac.parent_id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+            WHERE ac.parent_id = a.id
         ) > (COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1)
     )) AS has_next
     WHERE w.status = 'running'
