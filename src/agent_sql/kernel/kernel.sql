@@ -1,4 +1,4 @@
--- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router): every tick is one row in `world`.
+-- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router/loop): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
@@ -20,6 +20,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         'sched',
         NULL,
         CASE
+            WHEN a.kind = 'loop' THEN json_object(
+                't1', json_object(
+                    'seq', 1,
+                    'agent', a.id,
+                    'status', 'ready',
+                    'waiting_on', json('[]'),
+                    'pc', 0,
+                    'iter', 1,
+                    'result', NULL
+                )
+            )
             WHEN a.kind = 'sequential' THEN json_object(
                 't1', json_object(
                     'seq', 1,
@@ -62,7 +73,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     END
                 )
             )
-            WHEN a.kind IN ('sequential', 'router') THEN jsonb_object(
+            WHEN a.kind IN ('sequential', 'router', 'loop') THEN jsonb_object(
                 't1', jsonb_object(
                     'scope', jsonb(:input)
                 )
@@ -126,7 +137,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN json_object('status', 'running', 'phase', 'llm_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind IN ('call', 'human')
                 THEN json_object('status', 'running', 'phase', 'call_step', 'active', pick.value)
-            WHEN pick.value IS NOT NULL AND a.kind IN ('sequential', 'router')
+            WHEN pick.value IS NOT NULL AND a.kind IN ('sequential', 'router', 'loop')
                 THEN json_object('status', 'running', 'phase', 'step', 'active', pick.value)
             WHEN pick.value IS NOT NULL
                 THEN json_object('status', 'failed', 'phase', 'halt', 'active', NULL)
@@ -874,7 +885,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (step, ready): validate sequential/router children and spawn next child.
+    -- REDUCE (step, ready): validate sequential/router/loop children and spawn next child.
     -- `step_err` runs before `next_edge` so invalid condition paths never reach json_type().
     SELECT
         w.tick + 1,
@@ -904,6 +915,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.waiting_on', json_array('t' || (w.seq + 1)),
                     '$.t' || (w.seq + 1),
                     CASE
+                        WHEN c.kind = 'loop' THEN json_object(
+                            'seq', w.seq + 1,
+                            'agent', c.id,
+                            'parent', w.active_task,
+                            'status', 'ready',
+                            'waiting_on', json('[]'),
+                            'pc', 0,
+                            'iter', 1,
+                            'result', NULL
+                        )
                         WHEN c.kind = 'sequential' THEN json_object(
                             'seq', w.seq + 1,
                             'agent', c.id,
@@ -950,7 +971,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                 ELSE jsonb('[]')
                             END
                         )
-                        WHEN c.kind IN ('sequential', 'router') THEN jsonb_object(
+                        WHEN c.kind IN ('sequential', 'router', 'loop') THEN jsonb_object(
                             'scope', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
                         )
                         ELSE jsonb_object(
@@ -966,23 +987,24 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
     JOIN json_each(json_array(
         CASE
-            WHEN a.kind = 'router' THEN (
-                SELECT 'router child at position ' || checked.position || ': ' || checked.err
+            WHEN a.kind IN ('router', 'loop') THEN (
+                SELECT checked.prefix || checked.err
                 FROM (
                     SELECT
-                        ac.position,
+                        src.pos,
+                        src.prefix,
                         CASE
-                            WHEN json_type(ac.condition) != 'object'
+                            WHEN json_type(src.cond) != 'object'
                                 THEN 'condition must be a JSON object'
                             -- Separate WHEN short-circuits quotes/backslashes before json_each split.
-                            WHEN json_type(ac.condition, '$.path') != 'text'
-                              OR (ac.condition ->> '$.path') NOT GLOB '$.*'
-                              OR SUBSTR(ac.condition ->> '$.path', 3) = ''
-                              OR SUBSTR(ac.condition ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+                            WHEN json_type(src.cond, '$.path') != 'text'
+                              OR (src.cond ->> '$.path') NOT GLOB '$.*'
+                              OR SUBSTR(src.cond ->> '$.path', 3) = ''
+                              OR SUBSTR(src.cond ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
                                 THEN 'condition.path must be a safe JSON path starting with $.'
                             WHEN EXISTS (
                                 SELECT 1
-                                FROM json_each('["' || REPLACE(SUBSTR(ac.condition ->> '$.path', 3), '.', '","') || '"]') AS seg
+                                FROM json_each('["' || REPLACE(SUBSTR(src.cond ->> '$.path', 3), '.', '","') || '"]') AS seg
                                 WHERE seg.value = ''
                                    OR EXISTS (
                                        SELECT 1
@@ -996,24 +1018,38 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                    )
                             )
                                 THEN 'condition.path must be a safe JSON path starting with $.'
-                            WHEN json_type(ac.condition, '$.op') != 'text'
-                              OR (ac.condition ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
-                                THEN 'unsupported condition.op: ' || COALESCE(ac.condition ->> '$.op', '')
-                            WHEN (ac.condition ->> '$.op') IN ('=', '!=')
-                             AND json_type(ac.condition, '$.value') IS NULL
-                                THEN 'condition.value is required for ' || (ac.condition ->> '$.op')
-                            WHEN (ac.condition ->> '$.op') IN ('<', '<=', '>', '>=')
-                             AND COALESCE(json_type(ac.condition, '$.value'), '') NOT IN ('integer', 'real', 'text')
-                                THEN 'condition.value must be a number or string for ' || (ac.condition ->> '$.op')
-                            WHEN (ac.condition ->> '$.op') = 'in'
-                             AND COALESCE(json_type(ac.condition, '$.value'), '') != 'array'
+                            WHEN json_type(src.cond, '$.op') != 'text'
+                              OR (src.cond ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
+                                THEN 'unsupported condition.op: ' || COALESCE(src.cond ->> '$.op', '')
+                            WHEN (src.cond ->> '$.op') IN ('=', '!=')
+                             AND json_type(src.cond, '$.value') IS NULL
+                                THEN 'condition.value is required for ' || (src.cond ->> '$.op')
+                            WHEN (src.cond ->> '$.op') IN ('<', '<=', '>', '>=')
+                             AND COALESCE(json_type(src.cond, '$.value'), '') NOT IN ('integer', 'real', 'text')
+                                THEN 'condition.value must be a number or string for ' || (src.cond ->> '$.op')
+                            WHEN (src.cond ->> '$.op') = 'in'
+                             AND COALESCE(json_type(src.cond, '$.value'), '') != 'array'
                                 THEN 'condition.value must be an array for in'
                         END AS err
-                    FROM agent_children AS ac
-                    WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+                    FROM (
+                        SELECT
+                            ac.position AS pos,
+                            'router child at position ' || ac.position || ': ' AS prefix,
+                            ac.condition AS cond
+                        FROM agent_children AS ac
+                        WHERE a.kind = 'router' AND ac.parent_id = a.id AND ac.condition IS NOT NULL
+                        UNION ALL
+                        SELECT
+                            0 AS pos,
+                            'loop config.until: ' AS prefix,
+                            a.config -> '$.until' AS cond
+                        WHERE a.kind = 'loop'
+                          AND json_type(a.config) = 'object'
+                          AND json_type(a.config, '$.until') IS NOT NULL
+                    ) AS src
                 ) AS checked
                 WHERE checked.err IS NOT NULL
-                ORDER BY checked.position ASC
+                ORDER BY checked.pos ASC
                 LIMIT 1
             )
         END
@@ -1061,6 +1097,27 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                           WHERE ac2.parent_id = ac.parent_id AND ac2.position > ac.position
                       )
                 ) || ' must be the last child'
+            WHEN a.kind = 'loop'
+             AND COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) = 0
+             AND NOT EXISTS (SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id)
+                THEN 'loop agent requires at least one child in agent_children'
+            WHEN a.kind = 'loop'
+             AND EXISTS (
+                 SELECT 1
+                 FROM agent_children AS ac
+                 WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+             )
+                THEN 'loop child at position ' || (
+                    SELECT MIN(ac.position)
+                    FROM agent_children AS ac
+                    WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+                ) || ' cannot have a condition'
+            WHEN a.kind = 'loop'
+             AND (
+                 COALESCE(json_type(a.config, '$.max_iterations'), '') != 'integer'
+                 OR CAST(a.config ->> '$.max_iterations' AS INTEGER) <= 0
+             )
+                THEN 'loop config.max_iterations must be a positive integer'
             WHEN cond_err.value IS NOT NULL THEN cond_err.value
             ELSE NULL
         END
@@ -1068,7 +1125,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE
             WHEN step_err.value IS NOT NULL THEN NULL
-            WHEN a.kind = 'sequential' THEN (
+            WHEN a.kind IN ('sequential', 'loop') THEN (
                 SELECT ac.child_id
                 FROM agent_children AS ac
                 WHERE ac.parent_id = a.id
@@ -1201,6 +1258,15 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.pc',
                     COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1
                 )
+            WHEN loop_continue.value = 1 THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'ready',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.pc', 0,
+                    '$.' || w.active_task || '.iter',
+                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.iter') AS INTEGER), 1) + 1
+                )
             ELSE
                 json_set(
                     w.tasks,
@@ -1245,13 +1311,92 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END
     )) AS next_scope
     JOIN json_each(json_array(
-        a.kind = 'sequential'
+        a.kind IN ('sequential', 'loop')
         AND (
             SELECT COUNT(*)
             FROM agent_children AS ac
             WHERE ac.parent_id = a.id
         ) > (COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1)
     )) AS has_next
+    -- Post-check loop exit (`do ... until`) against `next_scope` after a full pass finishes.
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind != 'loop'
+              OR (w.tasks ->> ('$.' || child_tid.value || '.status')) != 'done'
+              OR has_next.value = 1
+              OR COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.iter') AS INTEGER), 1)
+                 >= CAST(a.config ->> '$.max_iterations' AS INTEGER)
+                THEN 0
+            WHEN json_type(a.config, '$.until') IS NULL THEN 1
+            ELSE (
+                COALESCE(CASE (a.config ->> '$.until.op')
+                    WHEN 'exists' THEN json_type(next_scope.value, a.config ->> '$.until.path') IS NOT NULL
+                    WHEN 'not_exists' THEN json_type(next_scope.value, a.config ->> '$.until.path') IS NULL
+                    WHEN '=' THEN CASE
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') IS NULL THEN 0
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                         AND json_type(a.config, '$.until.value') IN ('integer', 'real')
+                            THEN (next_scope.value ->> (a.config ->> '$.until.path')) = (a.config ->> '$.until.value')
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') != json_type(a.config, '$.until.value') THEN 0
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') IN ('null', 'true', 'false') THEN 1
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') = 'text'
+                            THEN (next_scope.value ->> (a.config ->> '$.until.path')) = (a.config ->> '$.until.value')
+                        ELSE json(next_scope.value -> (a.config ->> '$.until.path')) = json(a.config -> '$.until.value')
+                    END
+                    WHEN '!=' THEN CASE
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') IS NULL THEN 1
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                         AND json_type(a.config, '$.until.value') IN ('integer', 'real')
+                            THEN (next_scope.value ->> (a.config ->> '$.until.path')) != (a.config ->> '$.until.value')
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') != json_type(a.config, '$.until.value') THEN 1
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') IN ('null', 'true', 'false') THEN 0
+                        WHEN json_type(next_scope.value, a.config ->> '$.until.path') = 'text'
+                            THEN (next_scope.value ->> (a.config ->> '$.until.path')) != (a.config ->> '$.until.value')
+                        ELSE json(next_scope.value -> (a.config ->> '$.until.path')) != json(a.config -> '$.until.value')
+                    END
+                    WHEN '<' THEN (
+                        (json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                         AND json_type(a.config, '$.until.value') IN ('integer', 'real'))
+                        OR (json_type(next_scope.value, a.config ->> '$.until.path') = 'text'
+                         AND json_type(a.config, '$.until.value') = 'text')
+                    ) AND (next_scope.value ->> (a.config ->> '$.until.path')) < (a.config ->> '$.until.value')
+                    WHEN '<=' THEN (
+                        (json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                         AND json_type(a.config, '$.until.value') IN ('integer', 'real'))
+                        OR (json_type(next_scope.value, a.config ->> '$.until.path') = 'text'
+                         AND json_type(a.config, '$.until.value') = 'text')
+                    ) AND (next_scope.value ->> (a.config ->> '$.until.path')) <= (a.config ->> '$.until.value')
+                    WHEN '>' THEN (
+                        (json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                         AND json_type(a.config, '$.until.value') IN ('integer', 'real'))
+                        OR (json_type(next_scope.value, a.config ->> '$.until.path') = 'text'
+                         AND json_type(a.config, '$.until.value') = 'text')
+                    ) AND (next_scope.value ->> (a.config ->> '$.until.path')) > (a.config ->> '$.until.value')
+                    WHEN '>=' THEN (
+                        (json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                         AND json_type(a.config, '$.until.value') IN ('integer', 'real'))
+                        OR (json_type(next_scope.value, a.config ->> '$.until.path') = 'text'
+                         AND json_type(a.config, '$.until.value') = 'text')
+                    ) AND (next_scope.value ->> (a.config ->> '$.until.path')) >= (a.config ->> '$.until.value')
+                    WHEN 'in' THEN json_type(next_scope.value, a.config ->> '$.until.path') IS NOT NULL AND EXISTS (
+                        SELECT 1
+                        FROM json_each(a.config -> '$.until.value') AS elem
+                        WHERE CASE
+                            WHEN json_type(next_scope.value, a.config ->> '$.until.path') IN ('integer', 'real')
+                             AND elem.type IN ('integer', 'real')
+                                THEN (next_scope.value ->> (a.config ->> '$.until.path')) = elem.value
+                            WHEN json_type(next_scope.value, a.config ->> '$.until.path') != elem.type THEN 0
+                            WHEN elem.type IN ('null', 'true', 'false') THEN 1
+                            WHEN elem.type = 'text'
+                                THEN (next_scope.value ->> (a.config ->> '$.until.path')) = elem.value
+                            ELSE json(next_scope.value -> (a.config ->> '$.until.path')) = json(elem.value)
+                        END
+                    )
+                    ELSE 0
+                END, 0) != 1
+            )
+        END
+    )) AS loop_continue
     WHERE w.status = 'running'
       AND w.phase = 'step'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'

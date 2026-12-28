@@ -12,7 +12,7 @@ SELECT
     a.id AS entity_id,
     'agent kind is not implemented yet: ' || a.kind AS message
 FROM agents AS a
-WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router')
+WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router', 'loop')
 
 UNION ALL
 
@@ -69,25 +69,63 @@ WHERE a.kind = 'router'
 UNION ALL
 
 SELECT
-    'invalid_child_condition' AS kind,
+    'loop_no_children' AS kind,
+    a.id AS entity_id,
+    'loop agent requires at least one child in agent_children' AS message
+FROM agents AS a
+WHERE a.kind = 'loop'
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id
+  )
+
+UNION ALL
+
+SELECT
+    'loop_child_condition' AS kind,
+    a.id AS entity_id,
+    'loop child at position ' || ac.position || ' cannot have a condition' AS message
+FROM agents AS a
+JOIN agent_children AS ac ON ac.parent_id = a.id
+WHERE a.kind = 'loop'
+  AND ac.condition IS NOT NULL
+
+UNION ALL
+
+SELECT
+    'loop_invalid_config' AS kind,
+    a.id AS entity_id,
+    'loop config.max_iterations must be a positive integer' AS message
+FROM agents AS a
+WHERE a.kind = 'loop'
+  AND json_type(a.config) = 'object'
+  AND (
+      COALESCE(json_type(a.config, '$.max_iterations'), '') != 'integer'
+      OR CAST(a.config ->> '$.max_iterations' AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    checked.err_kind AS kind,
     checked.parent_id AS entity_id,
-    'router child at position ' || checked.position || ': ' || checked.err AS message
+    checked.prefix || checked.err AS message
 FROM (
     SELECT
-        ac.parent_id,
-        ac.position,
+        src.err_kind,
+        src.parent_id,
+        src.prefix,
         CASE
-            WHEN json_type(ac.condition) != 'object'
+            WHEN json_type(src.cond) != 'object'
                 THEN 'condition must be a JSON object'
             -- Separate WHEN short-circuits quotes/backslashes before json_each split.
-            WHEN json_type(ac.condition, '$.path') != 'text'
-              OR (ac.condition ->> '$.path') NOT GLOB '$.*'
-              OR SUBSTR(ac.condition ->> '$.path', 3) = ''
-              OR SUBSTR(ac.condition ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+            WHEN json_type(src.cond, '$.path') != 'text'
+              OR (src.cond ->> '$.path') NOT GLOB '$.*'
+              OR SUBSTR(src.cond ->> '$.path', 3) = ''
+              OR SUBSTR(src.cond ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
                 THEN 'condition.path must be a safe JSON path starting with $.'
             WHEN EXISTS (
                 SELECT 1
-                FROM json_each('["' || REPLACE(SUBSTR(ac.condition ->> '$.path', 3), '.', '","') || '"]') AS seg
+                FROM json_each('["' || REPLACE(SUBSTR(src.cond ->> '$.path', 3), '.', '","') || '"]') AS seg
                 WHERE seg.value = ''
                    OR EXISTS (
                        SELECT 1
@@ -101,23 +139,40 @@ FROM (
                    )
             )
                 THEN 'condition.path must be a safe JSON path starting with $.'
-            WHEN json_type(ac.condition, '$.op') != 'text'
-              OR (ac.condition ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
-                THEN 'unsupported condition.op: ' || COALESCE(ac.condition ->> '$.op', '')
-            WHEN (ac.condition ->> '$.op') IN ('=', '!=')
-             AND json_type(ac.condition, '$.value') IS NULL
-                THEN 'condition.value is required for ' || (ac.condition ->> '$.op')
-            WHEN (ac.condition ->> '$.op') IN ('<', '<=', '>', '>=')
-             AND COALESCE(json_type(ac.condition, '$.value'), '') NOT IN ('integer', 'real', 'text')
-                THEN 'condition.value must be a number or string for ' || (ac.condition ->> '$.op')
-            WHEN (ac.condition ->> '$.op') = 'in'
-             AND COALESCE(json_type(ac.condition, '$.value'), '') != 'array'
+            WHEN json_type(src.cond, '$.op') != 'text'
+              OR (src.cond ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
+                THEN 'unsupported condition.op: ' || COALESCE(src.cond ->> '$.op', '')
+            WHEN (src.cond ->> '$.op') IN ('=', '!=')
+             AND json_type(src.cond, '$.value') IS NULL
+                THEN 'condition.value is required for ' || (src.cond ->> '$.op')
+            WHEN (src.cond ->> '$.op') IN ('<', '<=', '>', '>=')
+             AND COALESCE(json_type(src.cond, '$.value'), '') NOT IN ('integer', 'real', 'text')
+                THEN 'condition.value must be a number or string for ' || (src.cond ->> '$.op')
+            WHEN (src.cond ->> '$.op') = 'in'
+             AND COALESCE(json_type(src.cond, '$.value'), '') != 'array'
                 THEN 'condition.value must be an array for in'
         END AS err
-    FROM agents AS a
-    JOIN agent_children AS ac ON ac.parent_id = a.id
-    WHERE a.kind = 'router'
-      AND ac.condition IS NOT NULL
+    FROM (
+        SELECT
+            'invalid_child_condition' AS err_kind,
+            ac.parent_id,
+            'router child at position ' || ac.position || ': ' AS prefix,
+            ac.condition AS cond
+        FROM agents AS a
+        JOIN agent_children AS ac ON ac.parent_id = a.id
+        WHERE a.kind = 'router'
+          AND ac.condition IS NOT NULL
+        UNION ALL
+        SELECT
+            'loop_invalid_config' AS err_kind,
+            a.id AS parent_id,
+            'loop config.until: ' AS prefix,
+            a.config -> '$.until' AS cond
+        FROM agents AS a
+        WHERE a.kind = 'loop'
+          AND json_type(a.config) = 'object'
+          AND json_type(a.config, '$.until') IS NOT NULL
+    ) AS src
 ) AS checked
 WHERE checked.err IS NOT NULL
 

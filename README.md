@@ -83,8 +83,8 @@ WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...)
 
     UNION ALL
 
-    -- 4. REDUCE (step): spawn the next child task for a composite agent (sequential or
-    --    condition-routed router), collect its result into the parent scope under output_key,
+    -- 4. REDUCE (step): spawn the next child task for a composite agent (sequential,
+    --    router, or loop), collect its result into the parent scope under output_key,
     --    and prune child contexts
     SELECT tick + 1, 'sched', NULL, updated_tasks, pending, completions, ...
     FROM world WHERE phase = 'step'
@@ -136,4 +136,4 @@ uv run agent-sql trace
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
 - [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: `call`, `human`, built-in `io.emit`, `sequential`, and `router` (with pure-SQL condition evaluation, scoped `output_key` propagation, and child context pruning) done; next: `loop`, `parallel`, `map`, sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
+- [ ] **v1** *(in progress)*: `call`, `human`, built-in `io.emit`, `sequential`, `router`, and `loop` (with pure-SQL condition evaluation, scoped `output_key` propagation, and child context pruning) done; next: `parallel`, `map`, sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
