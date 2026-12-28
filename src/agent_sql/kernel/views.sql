@@ -12,7 +12,7 @@ SELECT
     a.id AS entity_id,
     'agent kind is not implemented yet: ' || a.kind AS message
 FROM agents AS a
-WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router', 'loop', 'parallel')
+WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router', 'loop', 'parallel', 'map')
 
 UNION ALL
 
@@ -102,6 +102,78 @@ WHERE a.kind = 'parallel'
   AND c.output_key IS NOT NULL
 GROUP BY a.id, c.output_key
 HAVING COUNT(*) > 1
+
+UNION ALL
+
+SELECT
+    'map_wrong_child_count' AS kind,
+    a.id AS entity_id,
+    'map agent requires exactly one child in agent_children' AS message
+FROM agents AS a
+WHERE a.kind = 'map'
+  AND (SELECT COUNT(*) FROM agent_children AS ac WHERE ac.parent_id = a.id) != 1
+
+UNION ALL
+
+SELECT
+    'map_child_condition' AS kind,
+    a.id AS entity_id,
+    'map child at position ' || ac.position || ' cannot have a condition' AS message
+FROM agents AS a
+JOIN agent_children AS ac ON ac.parent_id = a.id
+WHERE a.kind = 'map'
+  AND ac.condition IS NOT NULL
+
+UNION ALL
+
+SELECT
+    'map_invalid_config' AS kind,
+    a.id AS entity_id,
+    'map config.over must be a safe JSON path starting with $.' AS message
+FROM agents AS a
+WHERE a.kind = 'map'
+  AND json_type(a.config) = 'object'
+  AND CASE
+      -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+      WHEN COALESCE(json_type(a.config, '$.over'), '') != 'text'
+        OR (a.config ->> '$.over') NOT GLOB '$.*'
+        OR SUBSTR(a.config ->> '$.over', 3) = ''
+        OR SUBSTR(a.config ->> '$.over', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+          THEN 1
+      WHEN EXISTS (
+          SELECT 1
+          FROM json_each('["' || REPLACE(SUBSTR(a.config ->> '$.over', 3), '.', '","') || '"]') AS seg
+          WHERE seg.value = ''
+             OR EXISTS (
+                 SELECT 1
+                 FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                 WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                    OR (part.key > 0 AND (
+                        LENGTH(part.value) < 2
+                        OR SUBSTR(part.value, -1) != ']'
+                        OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                    ))
+             )
+      )
+          THEN 1
+      ELSE 0
+  END = 1
+
+UNION ALL
+
+SELECT
+    'map_invalid_config' AS kind,
+    a.id AS entity_id,
+    'map config.item_key must be a non-empty identifier ([a-zA-Z0-9_-]+)' AS message
+FROM agents AS a
+WHERE a.kind = 'map'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.item_key') IS NOT NULL
+  AND (
+      json_type(a.config, '$.item_key') != 'text'
+      OR (a.config ->> '$.item_key') = ''
+      OR (a.config ->> '$.item_key') GLOB '*[^a-zA-Z0-9_-]*'
+  )
 
 UNION ALL
 

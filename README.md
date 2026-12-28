@@ -91,8 +91,8 @@ WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...)
 
     UNION ALL
 
-    -- 5. REDUCE (fanout): spawn parallel children one per tick, fail-fast cancel
-    --    descendants on error, or ordered-join results into scope and prune contexts
+    -- 5. REDUCE (fanout): spawn parallel/map children one per tick, fail-fast cancel
+    --    descendants on error, or ordered-join results into scope/array and prune contexts
     SELECT tick + 1, next_phase, next_active, updated_tasks, pending, completions, ...
     FROM world WHERE phase = 'fanout'
 
@@ -109,7 +109,7 @@ How the loop runs step by step:
 
 1. **Anchor (`tick = 0`):** Seeds the initial `world` row from the `agents` table with `phase = 'sched'`.
 2. **`sched`:** Evaluates stop conditions (skipping tasks with `failed`/`cancelled` ancestors, and waking `parallel`/`map` parents immediately on any failed child) and picks the next runnable task (`phase = 'llm_step'`, `'call_step'`, `'step'`, or `'fanout'`). Once no task can advance in pure SQL and `pending` is non-empty, it switches to `phase = 'effect'`.
-3. **`llm_step` / `call_step` / `step` / `fanout`:** Pure SQL updates task state/messages, spawns or joins child tasks for composite agents (propagating `output_key` into parent `scope`, cancelling descendants fail-fast on `parallel` errors), appends new effect requests (`llm.chat`, `py.call`, `io.emit`, `human.ask`, ...) to `pending` or consumes settled results from `completions`, and returns to `phase = 'sched'`.
+3. **`llm_step` / `call_step` / `step` / `fanout`:** Pure SQL updates task state/messages, spawns or joins child tasks for composite agents (propagating `output_key` into parent `scope`, collecting ordered arrays for `map`, and cancelling descendants fail-fast on `parallel`/`map` errors), appends new effect requests (`llm.chat`, `py.call`, `io.emit`, `human.ask`, ...) to `pending` or consumes settled results from `completions`, and returns to `phase = 'sched'`.
 4. **`effect`:** Calls `sys(pending)` once for the entire batch, merges the returned JSON results into `completions`, clears `pending`, and returns to `phase = 'sched'`.
 5. **`halt`:** Once the root task finishes (or hits an error or `max_ticks`), `sched` emits a row with `phase = 'halt'`. Because no `UNION ALL` branch matches `WHERE phase = 'halt'`, recursion stops automatically and the query ends.
 
@@ -143,4 +143,4 @@ uv run agent-sql trace
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
 - [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: `call`, `human`, built-in `io.emit`, `sequential`, `router`, `loop`, and `parallel` (with pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, and fail-fast cancellation) done; next: `map`, sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
+- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, and fail-fast cancellation) done; next: sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets

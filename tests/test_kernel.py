@@ -215,7 +215,9 @@ def test_empty_instruction_and_empty_input_gives_empty_messages() -> None:
 def test_unsupported_agent_kind_fails_cleanly() -> None:
     """An unimplemented agent kind halts with status='failed' instead of looping."""
     with closing(open_db()) as conn:
-        _add_agent(conn, kind="map")
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        _add_agent(conn, kind="graph")
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
         ticks = list(
             run_kernel(conn, agent_id="assistant", input_data={}, sys_fn=lambda _e: {})
         )

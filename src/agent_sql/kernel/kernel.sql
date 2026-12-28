@@ -1,4 +1,4 @@
--- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router/loop/parallel): every tick is one row in `world`.
+-- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router/loop/parallel/map): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
@@ -31,7 +31,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     'result', NULL
                 )
             )
-            WHEN a.kind IN ('sequential', 'parallel') THEN json_object(
+            WHEN a.kind IN ('sequential', 'parallel', 'map') THEN json_object(
                 't1', json_object(
                     'seq', 1,
                     'agent', a.id,
@@ -73,7 +73,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     END
                 )
             )
-            WHEN a.kind IN ('sequential', 'router', 'loop', 'parallel') THEN jsonb_object(
+            WHEN a.kind IN ('sequential', 'router', 'loop', 'parallel', 'map') THEN jsonb_object(
                 't1', jsonb_object(
                     'scope', jsonb(:input)
                 )
@@ -167,7 +167,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN json_object('status', 'running', 'phase', 'call_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind IN ('sequential', 'router', 'loop')
                 THEN json_object('status', 'running', 'phase', 'step', 'active', pick.value)
-            WHEN pick.value IS NOT NULL AND a.kind = 'parallel'
+            WHEN pick.value IS NOT NULL AND a.kind IN ('parallel', 'map')
                 THEN json_object('status', 'running', 'phase', 'fanout', 'active', pick.value)
             WHEN pick.value IS NOT NULL
                 THEN json_object('status', 'failed', 'phase', 'halt', 'active', NULL)
@@ -955,7 +955,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             'iter', 1,
                             'result', NULL
                         )
-                        WHEN c.kind IN ('sequential', 'parallel') THEN json_object(
+                        WHEN c.kind IN ('sequential', 'parallel', 'map') THEN json_object(
                             'seq', w.seq + 1,
                             'agent', c.id,
                             'parent', w.active_task,
@@ -1001,7 +1001,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                 ELSE jsonb('[]')
                             END
                         )
-                        WHEN c.kind IN ('sequential', 'router', 'loop', 'parallel') THEN jsonb_object(
+                        WHEN c.kind IN ('sequential', 'router', 'loop', 'parallel', 'map') THEN jsonb_object(
                             'scope', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
                         )
                         ELSE jsonb_object(
@@ -1433,13 +1433,19 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (fanout, ready): validate parallel children and micro-step spawning one child per tick.
+    -- REDUCE (fanout, ready): validate parallel/map and micro-step spawning one child per tick.
     SELECT
         w.tick + 1,
-        CASE WHEN fanout_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
+        CASE WHEN fanout_err.value IS NULL AND total_items.value > 0 THEN w.seq + 1 ELSE w.seq END,
         'running',
-        CASE WHEN fanout_err.value IS NULL AND has_more.value = 1 THEN 'fanout' ELSE 'sched' END,
-        CASE WHEN fanout_err.value IS NULL AND has_more.value = 1 THEN w.active_task ELSE NULL END,
+        CASE
+            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND has_more.value = 1 THEN 'fanout'
+            ELSE 'sched'
+        END,
+        CASE
+            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND has_more.value = 1 THEN w.active_task
+            ELSE NULL
+        END,
         CASE
             WHEN fanout_err.value IS NOT NULL THEN
                 json_set(
@@ -1447,6 +1453,13 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.status', 'failed',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
                     '$.' || w.active_task || '.result', json_object('error', fanout_err.value)
+                )
+            WHEN total_items.value = 0 THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'done',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json('[]')
                 )
             ELSE
                 json_set(
@@ -1472,7 +1485,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             'iter', 1,
                             'result', NULL
                         )
-                        WHEN c.kind IN ('sequential', 'parallel') THEN json_object(
+                        WHEN c.kind IN ('sequential', 'parallel', 'map') THEN json_object(
                             'seq', w.seq + 1,
                             'agent', c.id,
                             'parent', w.active_task,
@@ -1493,36 +1506,36 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 )
         END,
         CASE
-            WHEN fanout_err.value IS NOT NULL THEN w.contexts
+            WHEN fanout_err.value IS NOT NULL OR total_items.value = 0 THEN w.contexts
             ELSE
                 jsonb_set(
                     w.contexts,
                     '$.t' || (w.seq + 1),
                     CASE
                         WHEN c.kind = 'llm' THEN jsonb_object(
-                            'input', jsonb(w.contexts -> ('$.' || w.active_task || '.scope')),
+                            'input', jsonb(child_scope.value),
                             'messages', CASE
                                 WHEN c.instruction != ''
-                                 AND json_type(w.contexts, '$.' || w.active_task || '.scope.prompt') = 'text'
-                                 AND (w.contexts ->> ('$.' || w.active_task || '.scope.prompt')) != '' THEN jsonb_array(
+                                 AND json_type(child_scope.value, '$.prompt') = 'text'
+                                 AND (child_scope.value ->> '$.prompt') != '' THEN jsonb_array(
                                     jsonb_object('role', 'system', 'content', c.instruction),
-                                    jsonb_object('role', 'user', 'content', w.contexts ->> ('$.' || w.active_task || '.scope.prompt'))
+                                    jsonb_object('role', 'user', 'content', child_scope.value ->> '$.prompt')
                                 )
                                 WHEN c.instruction != '' THEN jsonb_array(
                                     jsonb_object('role', 'system', 'content', c.instruction)
                                 )
-                                WHEN json_type(w.contexts, '$.' || w.active_task || '.scope.prompt') = 'text'
-                                 AND (w.contexts ->> ('$.' || w.active_task || '.scope.prompt')) != '' THEN jsonb_array(
-                                    jsonb_object('role', 'user', 'content', w.contexts ->> ('$.' || w.active_task || '.scope.prompt'))
+                                WHEN json_type(child_scope.value, '$.prompt') = 'text'
+                                 AND (child_scope.value ->> '$.prompt') != '' THEN jsonb_array(
+                                    jsonb_object('role', 'user', 'content', child_scope.value ->> '$.prompt')
                                 )
                                 ELSE jsonb('[]')
                             END
                         )
-                        WHEN c.kind IN ('sequential', 'router', 'loop', 'parallel') THEN jsonb_object(
-                            'scope', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
+                        WHEN c.kind IN ('sequential', 'router', 'loop', 'parallel', 'map') THEN jsonb_object(
+                            'scope', jsonb(child_scope.value)
                         )
                         ELSE jsonb_object(
-                            'input', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
+                            'input', jsonb(child_scope.value)
                         )
                     END
                 )
@@ -1570,28 +1583,119 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     ORDER BY c_dup.output_key ASC
                     LIMIT 1
                 )
+            WHEN a.kind = 'map'
+             AND (SELECT COUNT(*) FROM agent_children AS ac WHERE ac.parent_id = a.id) != 1
+                THEN 'map agent requires exactly one child in agent_children'
+            WHEN a.kind = 'map'
+             AND EXISTS (
+                 SELECT 1
+                 FROM agent_children AS ac
+                 WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+             )
+                THEN 'map child at position ' || (
+                    SELECT MIN(ac.position)
+                    FROM agent_children AS ac
+                    WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+                ) || ' cannot have a condition'
+            -- Separate WHEN short-circuits quotes/backslashes before json_each split and json_type().
+            WHEN a.kind = 'map'
+             AND (
+                 COALESCE(json_type(a.config, '$.over'), '') != 'text'
+                 OR (a.config ->> '$.over') NOT GLOB '$.*'
+                 OR SUBSTR(a.config ->> '$.over', 3) = ''
+                 OR SUBSTR(a.config ->> '$.over', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+             )
+                THEN 'map config.over must be a safe JSON path starting with $.'
+            WHEN a.kind = 'map'
+             AND EXISTS (
+                 SELECT 1
+                 FROM json_each('["' || REPLACE(SUBSTR(a.config ->> '$.over', 3), '.', '","') || '"]') AS seg
+                 WHERE seg.value = ''
+                    OR EXISTS (
+                        SELECT 1
+                        FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                        WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                           OR (part.key > 0 AND (
+                               LENGTH(part.value) < 2
+                               OR SUBSTR(part.value, -1) != ']'
+                               OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                           ))
+                    )
+             )
+                THEN 'map config.over must be a safe JSON path starting with $.'
+            WHEN a.kind = 'map'
+             AND json_type(a.config, '$.item_key') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.item_key') != 'text'
+                 OR (a.config ->> '$.item_key') = ''
+                 OR (a.config ->> '$.item_key') GLOB '*[^a-zA-Z0-9_-]*'
+             )
+                THEN 'map config.item_key must be a non-empty identifier ([a-zA-Z0-9_-]+)'
+            WHEN a.kind = 'map'
+             AND COALESCE(
+                 json_type(w.contexts, '$.' || w.active_task || '.scope' || SUBSTR(a.config ->> '$.over', 2)),
+                 ''
+             ) != 'array'
+                THEN 'map config.over path must resolve to a JSON array: ' || (a.config ->> '$.over')
             ELSE NULL
         END
     )) AS fanout_err
-    LEFT JOIN agents AS c ON fanout_err.value IS NULL AND c.id = (
-        SELECT ac.child_id
-        FROM agent_children AS ac
-        WHERE ac.parent_id = a.id
-          AND (
-              SELECT COUNT(*)
-              FROM agent_children AS ac2
-              WHERE ac2.parent_id = ac.parent_id
-                AND ac2.position < ac.position
-          ) = COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0)
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind = 'map' AND fanout_err.value IS NULL
+                THEN '$.' || w.active_task || '.scope' || SUBSTR(a.config ->> '$.over', 2)
+        END
+    )) AS over_path
+    JOIN json_each(json_array(
+        CASE
+            WHEN fanout_err.value IS NOT NULL THEN 0
+            WHEN a.kind = 'map' THEN json_array_length(w.contexts, over_path.value)
+            ELSE (SELECT COUNT(*) FROM agent_children AS ac WHERE ac.parent_id = a.id)
+        END
+    )) AS total_items
+    LEFT JOIN agents AS c ON fanout_err.value IS NULL AND total_items.value > 0 AND c.id = (
+        CASE
+            WHEN a.kind = 'map' THEN (
+                SELECT ac.child_id
+                FROM agent_children AS ac
+                WHERE ac.parent_id = a.id
+                LIMIT 1
+            )
+            ELSE (
+                SELECT ac.child_id
+                FROM agent_children AS ac
+                WHERE ac.parent_id = a.id
+                  AND (
+                      SELECT COUNT(*)
+                      FROM agent_children AS ac2
+                      WHERE ac2.parent_id = ac.parent_id
+                        AND ac2.position < ac.position
+                  ) = COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0)
+            )
+        END
     )
     JOIN json_each(json_array(
         fanout_err.value IS NULL
-        AND (
-            SELECT COUNT(*)
-            FROM agent_children AS ac
-            WHERE ac.parent_id = a.id
-        ) > (COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1)
+        AND total_items.value > (COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1)
     )) AS has_more
+    JOIN json_each(json_array(
+        CASE
+            WHEN fanout_err.value IS NOT NULL OR total_items.value = 0 THEN NULL
+            WHEN a.kind = 'map' THEN
+                json_set(
+                    w.contexts -> ('$.' || w.active_task || '.scope'),
+                    '$.' || COALESCE(a.config ->> '$.item_key', 'item'),
+                    CASE json_type(w.contexts, over_path.value || '[' || COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) || ']')
+                        WHEN 'object' THEN json(w.contexts -> (over_path.value || '[' || COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) || ']'))
+                        WHEN 'array'  THEN json(w.contexts -> (over_path.value || '[' || COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) || ']'))
+                        WHEN 'true'   THEN json('true')
+                        WHEN 'false'  THEN json('false')
+                        ELSE w.contexts ->> (over_path.value || '[' || COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) || ']')
+                    END
+                )
+            ELSE json(w.contexts -> ('$.' || w.active_task || '.scope'))
+        END
+    )) AS child_scope
     WHERE w.status = 'running'
       AND w.phase = 'fanout'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
@@ -1599,7 +1703,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (fanout, waiting): fail-fast cancel descendants on any failed child,
-    -- or ordered-join finished child results into scope and prune descendant contexts.
+    -- or ordered-join finished child results (array for map, scope merge for parallel)
+    -- and prune descendant contexts.
     SELECT
         w.tick + 1,
         w.seq,
@@ -1647,15 +1752,15 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     w.tasks,
                     '$.' || w.active_task || '.status', 'done',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', json(next_scope.value)
+                    '$.' || w.active_task || '.result', json(next_result.value)
                 )
         END,
         (
             SELECT jsonb_group_object(
                 ctx.key,
                 CASE
-                    WHEN ctx.key = w.active_task AND failed_child.value IS NULL
-                        THEN jsonb_set(jsonb(ctx.value), '$.scope', jsonb(next_scope.value))
+                    WHEN ctx.key = w.active_task AND failed_child.value IS NULL AND a.kind = 'parallel'
+                        THEN jsonb_set(jsonb(ctx.value), '$.scope', jsonb(next_result.value))
                     ELSE jsonb(ctx.value)
                 END
             )
@@ -1676,7 +1781,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         w.completions,
         w.usage
     FROM world AS w
-    -- Pick the first failed child in waiting_on (child position) order for deterministic errors.
+    JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    -- Pick the first failed child in waiting_on (child position / array index) order.
     JOIN json_each(json_array((
         SELECT dep.value
         FROM json_each(w.tasks -> ('$.' || w.active_task || '.waiting_on')) AS dep
@@ -1687,6 +1793,19 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE
             WHEN failed_child.value IS NOT NULL THEN '{}'
+            WHEN a.kind = 'map' THEN COALESCE((
+                SELECT json_group_array(
+                    CASE json_type(w.tasks, '$.' || dep.value || '.result')
+                        WHEN 'object' THEN json(w.tasks -> ('$.' || dep.value || '.result'))
+                        WHEN 'array'  THEN json(w.tasks -> ('$.' || dep.value || '.result'))
+                        WHEN 'true'   THEN json('true')
+                        WHEN 'false'  THEN json('false')
+                        ELSE w.tasks ->> ('$.' || dep.value || '.result')
+                    END
+                    ORDER BY dep.key ASC
+                )
+                FROM json_each(w.tasks -> ('$.' || w.active_task || '.waiting_on')) AS dep
+            ), '[]')
             ELSE COALESCE((
                 SELECT json_group_object(
                     merged.k,
@@ -1722,7 +1841,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 ) AS merged
             ), '{}')
         END
-    )) AS next_scope
+    )) AS next_result
     WHERE w.status = 'running'
       AND w.phase = 'fanout'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'
