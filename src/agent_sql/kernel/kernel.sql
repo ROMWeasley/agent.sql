@@ -1,11 +1,11 @@
--- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router/loop): every tick is one row in `world`.
+-- Single-query agent loop (v1: llm ReAct + call/human/io.emit + sequential/router/loop/parallel): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
 -- Hot scheduling state (`tasks`, JSON text) is split from cold payloads (`contexts`, JSONB
 -- inside the CTE and converted to JSON text in the outer SELECT) so `sched` and `effect`
 -- ticks pass `contexts` through untouched.
--- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`, `call_step`, `step`) and batched
+-- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`, `call_step`, `step`, `fanout`) and batched
 -- impure EFFECT ticks (`effect`, the sole place `sys()` is invoked). Each recursive
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
@@ -31,7 +31,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     'result', NULL
                 )
             )
-            WHEN a.kind = 'sequential' THEN json_object(
+            WHEN a.kind IN ('sequential', 'parallel') THEN json_object(
                 't1', json_object(
                     'seq', 1,
                     'agent', a.id,
@@ -73,7 +73,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     END
                 )
             )
-            WHEN a.kind IN ('sequential', 'router', 'loop') THEN jsonb_object(
+            WHEN a.kind IN ('sequential', 'router', 'loop', 'parallel') THEN jsonb_object(
                 't1', jsonb_object(
                     'scope', jsonb(:input)
                 )
@@ -113,16 +113,44 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array((
         SELECT t.key
         FROM json_each(w.tasks) AS t
-        WHERE (t.value ->> '$.status') = 'ready'
-           OR (
-               (t.value ->> '$.status') = 'waiting'
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM json_each(t.value -> '$.waiting_on') AS dep
-                   WHERE json_type(w.completions, '$.' || dep.value) IS NULL
-                     AND COALESCE(w.tasks ->> ('$.' || dep.value || '.status'), '') NOT IN ('done', 'failed')
+        LEFT JOIN agents AS ta ON ta.id = (t.value ->> '$.agent')
+        WHERE (
+               (t.value ->> '$.status') = 'ready'
+               OR (
+                   (t.value ->> '$.status') = 'waiting'
+                   AND (
+                       NOT EXISTS (
+                           SELECT 1
+                           FROM json_each(t.value -> '$.waiting_on') AS dep
+                           WHERE json_type(w.completions, '$.' || dep.value) IS NULL
+                             AND COALESCE(w.tasks ->> ('$.' || dep.value || '.status'), '') NOT IN ('done', 'failed')
+                       )
+                       OR (
+                           ta.kind IN ('parallel', 'map')
+                           AND EXISTS (
+                               SELECT 1
+                               FROM json_each(t.value -> '$.waiting_on') AS dep
+                               WHERE COALESCE(w.tasks ->> ('$.' || dep.value || '.status'), '') = 'failed'
+                           )
+                       )
+                   )
                )
            )
+          -- Never schedule a descendant whose ancestor has already failed or been cancelled.
+          AND NOT EXISTS (
+              WITH RECURSIVE anc(tid) AS (
+                  SELECT t.value ->> '$.parent'
+                  UNION ALL
+                  SELECT w.tasks ->> ('$.' || anc.tid || '.parent')
+                  FROM anc
+                  WHERE anc.tid IS NOT NULL
+                    AND (w.tasks ->> ('$.' || anc.tid || '.parent')) IS NOT NULL
+              )
+              SELECT 1
+              FROM anc
+              WHERE anc.tid IS NOT NULL
+                AND COALESCE(w.tasks ->> ('$.' || anc.tid || '.status'), '') IN ('failed', 'cancelled')
+          )
         ORDER BY CAST(t.value ->> '$.seq' AS INTEGER) ASC
         LIMIT 1
     ))) AS pick
@@ -139,6 +167,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN json_object('status', 'running', 'phase', 'call_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind IN ('sequential', 'router', 'loop')
                 THEN json_object('status', 'running', 'phase', 'step', 'active', pick.value)
+            WHEN pick.value IS NOT NULL AND a.kind = 'parallel'
+                THEN json_object('status', 'running', 'phase', 'fanout', 'active', pick.value)
             WHEN pick.value IS NOT NULL
                 THEN json_object('status', 'failed', 'phase', 'halt', 'active', NULL)
             WHEN json_array_length(w.pending) > 0
@@ -925,7 +955,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             'iter', 1,
                             'result', NULL
                         )
-                        WHEN c.kind = 'sequential' THEN json_object(
+                        WHEN c.kind IN ('sequential', 'parallel') THEN json_object(
                             'seq', w.seq + 1,
                             'agent', c.id,
                             'parent', w.active_task,
@@ -971,7 +1001,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                 ELSE jsonb('[]')
                             END
                         )
-                        WHEN c.kind IN ('sequential', 'router', 'loop') THEN jsonb_object(
+                        WHEN c.kind IN ('sequential', 'router', 'loop', 'parallel') THEN jsonb_object(
                             'scope', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
                         )
                         ELSE jsonb_object(
@@ -1399,6 +1429,302 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS loop_continue
     WHERE w.status = 'running'
       AND w.phase = 'step'
+      AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'
+
+    UNION ALL
+
+    -- REDUCE (fanout, ready): validate parallel children and micro-step spawning one child per tick.
+    SELECT
+        w.tick + 1,
+        CASE WHEN fanout_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
+        'running',
+        CASE WHEN fanout_err.value IS NULL AND has_more.value = 1 THEN 'fanout' ELSE 'sched' END,
+        CASE WHEN fanout_err.value IS NULL AND has_more.value = 1 THEN w.active_task ELSE NULL END,
+        CASE
+            WHEN fanout_err.value IS NOT NULL THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object('error', fanout_err.value)
+                )
+            ELSE
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', CASE WHEN has_more.value = 1 THEN 'ready' ELSE 'waiting' END,
+                    '$.' || w.active_task || '.pc',
+                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1,
+                    '$.' || w.active_task || '.waiting_on',
+                    json(json_insert(
+                        w.tasks -> ('$.' || w.active_task || '.waiting_on'),
+                        '$[#]',
+                        't' || (w.seq + 1)
+                    )),
+                    '$.t' || (w.seq + 1),
+                    CASE
+                        WHEN c.kind = 'loop' THEN json_object(
+                            'seq', w.seq + 1,
+                            'agent', c.id,
+                            'parent', w.active_task,
+                            'status', 'ready',
+                            'waiting_on', json('[]'),
+                            'pc', 0,
+                            'iter', 1,
+                            'result', NULL
+                        )
+                        WHEN c.kind IN ('sequential', 'parallel') THEN json_object(
+                            'seq', w.seq + 1,
+                            'agent', c.id,
+                            'parent', w.active_task,
+                            'status', 'ready',
+                            'waiting_on', json('[]'),
+                            'pc', 0,
+                            'result', NULL
+                        )
+                        ELSE json_object(
+                            'seq', w.seq + 1,
+                            'agent', c.id,
+                            'parent', w.active_task,
+                            'status', 'ready',
+                            'waiting_on', json('[]'),
+                            'result', NULL
+                        )
+                    END
+                )
+        END,
+        CASE
+            WHEN fanout_err.value IS NOT NULL THEN w.contexts
+            ELSE
+                jsonb_set(
+                    w.contexts,
+                    '$.t' || (w.seq + 1),
+                    CASE
+                        WHEN c.kind = 'llm' THEN jsonb_object(
+                            'input', jsonb(w.contexts -> ('$.' || w.active_task || '.scope')),
+                            'messages', CASE
+                                WHEN c.instruction != ''
+                                 AND json_type(w.contexts, '$.' || w.active_task || '.scope.prompt') = 'text'
+                                 AND (w.contexts ->> ('$.' || w.active_task || '.scope.prompt')) != '' THEN jsonb_array(
+                                    jsonb_object('role', 'system', 'content', c.instruction),
+                                    jsonb_object('role', 'user', 'content', w.contexts ->> ('$.' || w.active_task || '.scope.prompt'))
+                                )
+                                WHEN c.instruction != '' THEN jsonb_array(
+                                    jsonb_object('role', 'system', 'content', c.instruction)
+                                )
+                                WHEN json_type(w.contexts, '$.' || w.active_task || '.scope.prompt') = 'text'
+                                 AND (w.contexts ->> ('$.' || w.active_task || '.scope.prompt')) != '' THEN jsonb_array(
+                                    jsonb_object('role', 'user', 'content', w.contexts ->> ('$.' || w.active_task || '.scope.prompt'))
+                                )
+                                ELSE jsonb('[]')
+                            END
+                        )
+                        WHEN c.kind IN ('sequential', 'router', 'loop', 'parallel') THEN jsonb_object(
+                            'scope', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
+                        )
+                        ELSE jsonb_object(
+                            'input', jsonb(w.contexts -> ('$.' || w.active_task || '.scope'))
+                        )
+                    END
+                )
+        END,
+        w.pending,
+        w.completions,
+        w.usage
+    FROM world AS w
+    JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    JOIN json_each(json_array(
+        CASE
+            WHEN json_type(a.config) != 'object'
+                THEN 'agent config must be a JSON object'
+            WHEN a.kind = 'parallel'
+             AND COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) = 0
+             AND NOT EXISTS (SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id)
+                THEN 'parallel agent requires at least one child in agent_children'
+            WHEN a.kind = 'parallel'
+             AND EXISTS (
+                 SELECT 1
+                 FROM agent_children AS ac
+                 WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+             )
+                THEN 'parallel child at position ' || (
+                    SELECT MIN(ac.position)
+                    FROM agent_children AS ac
+                    WHERE ac.parent_id = a.id AND ac.condition IS NOT NULL
+                ) || ' cannot have a condition'
+            WHEN a.kind = 'parallel'
+             AND EXISTS (
+                 SELECT 1
+                 FROM agent_children AS ac
+                 JOIN agents AS c_dup ON c_dup.id = ac.child_id
+                 WHERE ac.parent_id = a.id AND c_dup.output_key IS NOT NULL
+                 GROUP BY c_dup.output_key
+                 HAVING COUNT(*) > 1
+             )
+                THEN 'parallel children share duplicate output_key: ' || (
+                    SELECT c_dup.output_key
+                    FROM agent_children AS ac
+                    JOIN agents AS c_dup ON c_dup.id = ac.child_id
+                    WHERE ac.parent_id = a.id AND c_dup.output_key IS NOT NULL
+                    GROUP BY c_dup.output_key
+                    HAVING COUNT(*) > 1
+                    ORDER BY c_dup.output_key ASC
+                    LIMIT 1
+                )
+            ELSE NULL
+        END
+    )) AS fanout_err
+    LEFT JOIN agents AS c ON fanout_err.value IS NULL AND c.id = (
+        SELECT ac.child_id
+        FROM agent_children AS ac
+        WHERE ac.parent_id = a.id
+          AND (
+              SELECT COUNT(*)
+              FROM agent_children AS ac2
+              WHERE ac2.parent_id = ac.parent_id
+                AND ac2.position < ac.position
+          ) = COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0)
+    )
+    JOIN json_each(json_array(
+        fanout_err.value IS NULL
+        AND (
+            SELECT COUNT(*)
+            FROM agent_children AS ac
+            WHERE ac.parent_id = a.id
+        ) > (COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1)
+    )) AS has_more
+    WHERE w.status = 'running'
+      AND w.phase = 'fanout'
+      AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
+
+    UNION ALL
+
+    -- REDUCE (fanout, waiting): fail-fast cancel descendants on any failed child,
+    -- or ordered-join finished child results into scope and prune descendant contexts.
+    SELECT
+        w.tick + 1,
+        w.seq,
+        'running',
+        'sched',
+        NULL,
+        CASE
+            WHEN failed_child.value IS NOT NULL THEN (
+                SELECT json_group_object(
+                    t.key,
+                    CASE
+                        WHEN t.key = w.active_task THEN json_set(
+                            t.value,
+                            '$.status', 'failed',
+                            '$.waiting_on', json('[]'),
+                            '$.result',
+                            CASE json_type(w.tasks, '$.' || failed_child.value || '.result')
+                                WHEN 'object' THEN json(w.tasks -> ('$.' || failed_child.value || '.result'))
+                                WHEN 'array'  THEN json(w.tasks -> ('$.' || failed_child.value || '.result'))
+                                WHEN 'true'   THEN json('true')
+                                WHEN 'false'  THEN json('false')
+                                ELSE w.tasks ->> ('$.' || failed_child.value || '.result')
+                            END
+                        )
+                        WHEN (t.value ->> '$.status') NOT IN ('done', 'failed', 'cancelled')
+                         AND EXISTS (
+                             WITH RECURSIVE anc(tid) AS (
+                                 SELECT t.value ->> '$.parent'
+                                 UNION ALL
+                                 SELECT w.tasks ->> ('$.' || anc.tid || '.parent')
+                                 FROM anc
+                                 WHERE anc.tid IS NOT NULL
+                                   AND (w.tasks ->> ('$.' || anc.tid || '.parent')) IS NOT NULL
+                             )
+                             SELECT 1 FROM anc WHERE anc.tid = w.active_task
+                         )
+                            THEN json_set(t.value, '$.status', 'cancelled', '$.waiting_on', json('[]'))
+                        ELSE json(t.value)
+                    END
+                )
+                FROM json_each(w.tasks) AS t
+            )
+            ELSE
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'done',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json(next_scope.value)
+                )
+        END,
+        (
+            SELECT jsonb_group_object(
+                ctx.key,
+                CASE
+                    WHEN ctx.key = w.active_task AND failed_child.value IS NULL
+                        THEN jsonb_set(jsonb(ctx.value), '$.scope', jsonb(next_scope.value))
+                    ELSE jsonb(ctx.value)
+                END
+            )
+            FROM json_each(w.contexts) AS ctx
+            WHERE NOT EXISTS (
+                WITH RECURSIVE anc(tid) AS (
+                    SELECT w.tasks ->> ('$.' || ctx.key || '.parent')
+                    UNION ALL
+                    SELECT w.tasks ->> ('$.' || anc.tid || '.parent')
+                    FROM anc
+                    WHERE anc.tid IS NOT NULL
+                      AND (w.tasks ->> ('$.' || anc.tid || '.parent')) IS NOT NULL
+                )
+                SELECT 1 FROM anc WHERE anc.tid = w.active_task
+            )
+        ),
+        w.pending,
+        w.completions,
+        w.usage
+    FROM world AS w
+    -- Pick the first failed child in waiting_on (child position) order for deterministic errors.
+    JOIN json_each(json_array((
+        SELECT dep.value
+        FROM json_each(w.tasks -> ('$.' || w.active_task || '.waiting_on')) AS dep
+        WHERE COALESCE(w.tasks ->> ('$.' || dep.value || '.status'), '') = 'failed'
+        ORDER BY dep.key ASC
+        LIMIT 1
+    ))) AS failed_child
+    JOIN json_each(json_array(
+        CASE
+            WHEN failed_child.value IS NOT NULL THEN '{}'
+            ELSE COALESCE((
+                SELECT json_group_object(
+                    merged.k,
+                    CASE merged.t
+                        WHEN 'object' THEN json(merged.v)
+                        WHEN 'array'  THEN json(merged.v)
+                        WHEN 'true'   THEN json('true')
+                        WHEN 'false'  THEN json('false')
+                        ELSE merged.v
+                    END
+                )
+                FROM (
+                    SELECT b.key AS k, b.type AS t, b.value AS v
+                    FROM json_each(w.contexts -> ('$.' || w.active_task || '.scope')) AS b
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM json_each(w.tasks -> ('$.' || w.active_task || '.waiting_on')) AS dep
+                        JOIN agents AS c ON c.id = (w.tasks ->> ('$.' || dep.value || '.agent'))
+                        WHERE c.output_key = b.key
+                    )
+                    UNION ALL
+                    SELECT
+                        c.output_key AS k,
+                        json_type(w.tasks, '$.' || dep.value || '.result') AS t,
+                        CASE json_type(w.tasks, '$.' || dep.value || '.result')
+                            WHEN 'object' THEN w.tasks -> ('$.' || dep.value || '.result')
+                            WHEN 'array'  THEN w.tasks -> ('$.' || dep.value || '.result')
+                            ELSE w.tasks ->> ('$.' || dep.value || '.result')
+                        END AS v
+                    FROM json_each(w.tasks -> ('$.' || w.active_task || '.waiting_on')) AS dep
+                    JOIN agents AS c ON c.id = (w.tasks ->> ('$.' || dep.value || '.agent'))
+                    WHERE c.output_key IS NOT NULL
+                ) AS merged
+            ), '{}')
+        END
+    )) AS next_scope
+    WHERE w.status = 'running'
+      AND w.phase = 'fanout'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'
 
     UNION ALL

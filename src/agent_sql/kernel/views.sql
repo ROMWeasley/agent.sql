@@ -12,7 +12,7 @@ SELECT
     a.id AS entity_id,
     'agent kind is not implemented yet: ' || a.kind AS message
 FROM agents AS a
-WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router', 'loop')
+WHERE a.kind NOT IN ('llm', 'call', 'human', 'sequential', 'router', 'loop', 'parallel')
 
 UNION ALL
 
@@ -65,6 +65,43 @@ WHERE a.kind = 'router'
       WHERE ac2.parent_id = ac.parent_id
         AND ac2.position > ac.position
   )
+
+UNION ALL
+
+SELECT
+    'parallel_no_children' AS kind,
+    a.id AS entity_id,
+    'parallel agent requires at least one child in agent_children' AS message
+FROM agents AS a
+WHERE a.kind = 'parallel'
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_children AS ac WHERE ac.parent_id = a.id
+  )
+
+UNION ALL
+
+SELECT
+    'parallel_child_condition' AS kind,
+    a.id AS entity_id,
+    'parallel child at position ' || ac.position || ' cannot have a condition' AS message
+FROM agents AS a
+JOIN agent_children AS ac ON ac.parent_id = a.id
+WHERE a.kind = 'parallel'
+  AND ac.condition IS NOT NULL
+
+UNION ALL
+
+SELECT
+    'parallel_duplicate_output_key' AS kind,
+    a.id AS entity_id,
+    'parallel children share duplicate output_key: ' || c.output_key AS message
+FROM agents AS a
+JOIN agent_children AS ac ON ac.parent_id = a.id
+JOIN agents AS c ON c.id = ac.child_id
+WHERE a.kind = 'parallel'
+  AND c.output_key IS NOT NULL
+GROUP BY a.id, c.output_key
+HAVING COUNT(*) > 1
 
 UNION ALL
 

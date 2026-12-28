@@ -23,7 +23,7 @@ Ticks alternate between pure-SQL **REDUCE** steps and batched **EFFECT** calls t
 SQLite (one WITH RECURSIVE query)                 Python host (thin I/O shell)
 ┌───────────────────────────────────────────┐
 │  REDUCE (pure SQL: sched, llm_step,       │
-│  call_step, step)                         │
+│  call_step, step, fanout)                 │
 │  pick runnable task, update state,        │
 │  queue I/O requests into `pending`        │
 └─────┬─────────────────────────────────────┘
@@ -53,7 +53,7 @@ $$
 
 Because $\delta$ is pure, recording $c$ in an `effects` table is enough to replay, recover, or test any run deterministically without calling an LLM.
 
-In SQLite, this state machine is expressed as one compound `WITH RECURSIVE` query. Each `world` row carries a `phase` field (`sched`, `llm_step`, `call_step`, `step`, `effect`, or `halt`), and every `UNION ALL` branch filters on `WHERE phase = ...` so at most one branch fires per tick:
+In SQLite, this state machine is expressed as one compound `WITH RECURSIVE` query. Each `world` row carries a `phase` field (`sched`, `llm_step`, `call_step`, `step`, `fanout`, `effect`, or `halt`), and every `UNION ALL` branch filters on `WHERE phase = ...` so at most one branch fires per tick:
 
 ```sql
 WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...) AS (
@@ -91,7 +91,14 @@ WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...)
 
     UNION ALL
 
-    -- 5. EFFECT (the only impure branch): execute all queued effects in one sys() batch
+    -- 5. REDUCE (fanout): spawn parallel children one per tick, fail-fast cancel
+    --    descendants on error, or ordered-join results into scope and prune contexts
+    SELECT tick + 1, next_phase, next_active, updated_tasks, pending, completions, ...
+    FROM world WHERE phase = 'fanout'
+
+    UNION ALL
+
+    -- 6. EFFECT (the only impure branch): execute all queued effects in one sys() batch
     SELECT tick + 1, 'sched', NULL, tasks, '[]', merge(completions, sys(pending)), ...
     FROM world WHERE phase = 'effect'
 )
@@ -101,8 +108,8 @@ SELECT * FROM world;
 How the loop runs step by step:
 
 1. **Anchor (`tick = 0`):** Seeds the initial `world` row from the `agents` table with `phase = 'sched'`.
-2. **`sched`:** Evaluates stop conditions and picks the next runnable task (`phase = 'llm_step'`, `'call_step'`, or `'step'`). Once no task can advance in pure SQL and `pending` is non-empty, it switches to `phase = 'effect'`.
-3. **`llm_step` / `call_step` / `step`:** Pure SQL updates task state/messages, spawns or joins child tasks for composite agents (propagating `output_key` into parent `scope`), appends new effect requests (`llm.chat`, `py.call`, `io.emit`, `human.ask`, ...) to `pending` or consumes settled results from `completions`, and returns to `phase = 'sched'`.
+2. **`sched`:** Evaluates stop conditions (skipping tasks with `failed`/`cancelled` ancestors, and waking `parallel`/`map` parents immediately on any failed child) and picks the next runnable task (`phase = 'llm_step'`, `'call_step'`, `'step'`, or `'fanout'`). Once no task can advance in pure SQL and `pending` is non-empty, it switches to `phase = 'effect'`.
+3. **`llm_step` / `call_step` / `step` / `fanout`:** Pure SQL updates task state/messages, spawns or joins child tasks for composite agents (propagating `output_key` into parent `scope`, cancelling descendants fail-fast on `parallel` errors), appends new effect requests (`llm.chat`, `py.call`, `io.emit`, `human.ask`, ...) to `pending` or consumes settled results from `completions`, and returns to `phase = 'sched'`.
 4. **`effect`:** Calls `sys(pending)` once for the entire batch, merges the returned JSON results into `completions`, clears `pending`, and returns to `phase = 'sched'`.
 5. **`halt`:** Once the root task finishes (or hits an error or `max_ticks`), `sched` emits a row with `phase = 'halt'`. Because no `UNION ALL` branch matches `WHERE phase = 'halt'`, recursion stops automatically and the query ends.
 
@@ -136,4 +143,4 @@ uv run agent-sql trace
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
 - [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: `call`, `human`, built-in `io.emit`, `sequential`, `router`, and `loop` (with pure-SQL condition evaluation, scoped `output_key` propagation, and child context pruning) done; next: `parallel`, `map`, sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
+- [ ] **v1** *(in progress)*: `call`, `human`, built-in `io.emit`, `sequential`, `router`, `loop`, and `parallel` (with pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, and fail-fast cancellation) done; next: `map`, sub-agents as tools, `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
