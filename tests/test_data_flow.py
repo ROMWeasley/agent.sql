@@ -3,13 +3,16 @@
 import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_sql.host.db import open_db
+from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, IoEmitHandler, register_google_model
+from agent_sql.host.cli import main as cli_main
+from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.render import render_template
-from agent_sql.host.runner import load_kernel_sql, run_kernel
+from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
 
 
 def _add_agent(
@@ -34,10 +37,12 @@ def _add_child(
     parent_id: str,
     position: int,
     child_id: str,
+    condition: dict[str, Any] | None = None,
 ) -> None:
     conn.execute(
-        "INSERT INTO agent_children (parent_id, position, child_id) VALUES (?, ?, ?)",
-        (parent_id, position, child_id),
+        "INSERT INTO agent_children (parent_id, position, child_id, condition)"
+        " VALUES (?, ?, ?, ?)",
+        (parent_id, position, child_id, json.dumps(condition) if condition is not None else None),
     )
 
 
@@ -426,3 +431,192 @@ def test_call_invalid_ref_caught_in_view_and_kernel(bad_arg: dict[str, Any]) -> 
     assert calls == []
     assert ticks[-1].status == "failed"
     assert "$ref" in ticks[-1].tasks["t1"]["result"]["error"]
+
+
+def test_scoped_data_flow_pipeline_run_agent_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """End-to-end drafter -> spellcheck($ref) -> editor({checked}) -> io.emit({final}) pipeline."""
+    tools_file = tmp_path / "text_tools.py"
+    tools_file.write_text(
+        "from agent_sql.handlers import tool\n\n"
+        "@tool\n"
+        "def spellcheck(text: str, lang: str = 'en') -> str:\n"
+        "    return f'[{lang}] ' + text.replace('teh', 'the')\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "flow.db"
+    emitted: list[str] = []
+    llm_seen: list[list[dict[str, str]]] = []
+
+    def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
+        msgs = args["messages"]
+        llm_seen.append(msgs)
+        content = "teh quick draft" if len(llm_seen) == 1 else "polished: " + msgs[0]["content"]
+        return {"ok": True, "value": {"content": content, "usage": {"total_tokens": 4}}}
+
+    with closing(open_db(db_path)) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        _add_agent(conn, "pipeline", "sequential")
+        _add_agent(
+            conn, "drafter", "llm", model_id="gemini", instruction="Draft.", output_key="draft"
+        )
+        _add_agent(
+            conn,
+            "spellcheck",
+            "call",
+            config={
+                "tool": "spellcheck",
+                "arguments": {"text": {"$ref": "$.draft"}, "lang": "en"},
+            },
+            output_key="checked",
+        )
+        _add_agent(
+            conn,
+            "editor",
+            "llm",
+            model_id="gemini",
+            instruction="Edit: {checked}",
+            output_key="final",
+        )
+        _add_agent(
+            conn,
+            "emit_final",
+            "call",
+            config={"op": "io.emit"},
+            instruction="Final: {final}",
+        )
+        for pos, cid in enumerate(("drafter", "spellcheck", "editor", "emit_final")):
+            _add_child(conn, "pipeline", pos, cid)
+        conn.commit()
+
+    # Load Python tool into DB via CLI before checking definitions.
+    assert cli_main(["--db", str(db_path), "sql", "--tools", str(tools_file)]) == 0
+    assert cli_main(["--db", str(db_path), "check", "--no-color"]) == 0
+    assert "ok (5 agents, 1 models, 1 tools)" in capsys.readouterr().out
+
+    from agent_sql.host.cli import _load_tool_files
+
+    registry = _load_tool_files([str(tools_file)])
+    outcome = run_agent(
+        db_path,
+        agent_id="pipeline",
+        input_data={"prompt": "go"},
+        handlers={
+            "llm.chat": fake_llm,
+            "py.call": registry,
+            "io.emit": IoEmitHandler(output_fn=emitted.append),
+        },
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+    assert outcome.usage == {"tokens": 8}
+    assert llm_seen[1][0] == {"role": "system", "content": "Edit: [en] teh quick draft"
+                              .replace("teh", "the")}
+    assert emitted == ["Final: polished: Edit: [en] the quick draft"]
+    assert outcome.result == {
+        "prompt": "go",
+        "draft": "teh quick draft",
+        "checked": "[en] the quick draft",
+        "final": "polished: Edit: [en] the quick draft",
+    }
+
+    assert cli_main(["--db", str(db_path), "trace", "--no-color"]) == 0
+    trace_out = capsys.readouterr().out
+    assert "py.call(spellcheck) -> ok" in trace_out
+    assert "io.emit -> ok" in trace_out
+    with closing(connect_db(db_path)) as conn:
+        assert conn.execute("SELECT effect_count FROM run_summary").fetchone()[0] == 4
+
+
+def test_map_call_ref_router_loop_and_query_plan() -> None:
+    """render() and $ref compose across map, router, and loop while keeping CO-ROUTINE + JSONB."""
+    base_sql = load_kernel_sql()
+    outer = (
+        "SELECT tick, seq, status, phase, active_task, tasks,"
+        " json(contexts) AS contexts, pending, completions, usage\nFROM world;"
+    )
+    probe = base_sql.replace(outer, "SELECT typeof(contexts) AS ctx_type, status FROM world;")
+    emitted: list[str] = []
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for eff in effects:
+            if eff["op"] == "py.call":
+                val = eff["args"]["arguments"]["x"]
+                out[eff["id"]] = {"ok": True, "value": f"up:{val.upper()}"}
+            elif eff["op"] == "io.emit":
+                emitted.append(eff["args"]["text"])
+                out[eff["id"]] = {"ok": True, "value": None}
+        return out
+
+    with closing(open_db()) as conn:
+        _add_tool(conn, "fmt")
+        _add_agent(conn, "root", "sequential")
+        _add_agent(conn, "mapper", "map", config={"over": "$.words"}, output_key="formatted")
+        _add_agent(
+            conn,
+            "call_fmt",
+            "call",
+            config={"tool": "fmt", "arguments": {"x": {"$ref": "$.item"}}},
+        )
+        _add_child(conn, "mapper", 0, "call_fmt")
+
+        _add_agent(
+            conn,
+            "check_loop",
+            "loop",
+            config={"max_iterations": 2, "until": {"path": "$.done", "op": "=", "value": True}},
+        )
+        _add_agent(
+            conn,
+            "mark",
+            "call",
+            config={"tool": "fmt", "arguments": {"x": {"$ref": "$.tag"}}},
+            output_key="done",
+        )
+        _add_agent(conn, "gate", "router")
+        _add_agent(
+            conn, "emit_hi", "call", config={"op": "io.emit"}, instruction="Hi {formatted[0]}"
+        )
+        _add_agent(conn, "emit_lo", "call", config={"op": "io.emit"}, instruction="Fallback")
+        _add_child(
+            conn,
+            "gate",
+            0,
+            "emit_hi",
+            condition={"path": "$.formatted[0]", "op": "=", "value": "up:A"},
+        )
+        _add_child(conn, "gate", 1, "emit_lo")
+        _add_child(conn, "check_loop", 0, "mark")
+        _add_child(conn, "root", 0, "mapper")
+        _add_child(conn, "root", 1, "gate")
+        _add_child(conn, "root", 2, "check_loop")
+
+        payload = json.dumps({"words": ["a", "b"], "tag": "ok"})
+        ticks = list(
+            run_kernel(conn, agent_id="root", input_data=json.loads(payload), sys_fn=fake_sys)
+        )
+        assert ticks[-1].status == "done"
+        assert ticks[-1].tasks["t1"]["result"]["formatted"] == ["up:A", "up:B"]
+        assert emitted == ["Hi up:A"]
+
+        conn.create_function(
+            "sys",
+            1,
+            lambda p: json.dumps(
+                {e["id"]: {"ok": True, "value": "up:A"} for e in json.loads(p)}
+            ),
+        )
+        plan = conn.execute(
+            "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
+            {"agent_id": "root", "input": payload},
+        ).fetchall()
+        top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
+        assert "CO-ROUTINE" in top_level
+        assert "USE TEMP B-TREE" not in top_level
+        assert "MATERIALIZE" not in top_level
+        rows = conn.execute(probe, {"agent_id": "root", "input": payload}).fetchall()
+        assert all(r["ctx_type"] == "blob" for r in rows)
+        assert rows[-1]["status"] == "done"

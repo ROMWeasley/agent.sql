@@ -13,7 +13,7 @@ The control flow of an agent run is a single SQL statement, namely one `WITH REC
 For those, Python registers exactly one impure function (UDF), `sys()`.
 Agents, tools, models and policies are rows in tables. They are defined with `INSERT` statements; the kernel query itself never changes.
 
-**Goal:** a small but usable agent runtime: a handful of agents with real tools, a CLI, and runs you can inspect, replay and fork.
+**Goal:** a small but usable SQL-first agent runtime: a handful of agents with real tools, a CLI, and runs you can inspect and replay.
 **Non-goals:** hundreds of concurrent agents, high throughput, competing with production frameworks.
 
 ---
@@ -91,11 +91,11 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 
 **Getting a fresh value** (time, random, a second LLM sample). Every effect carries a run-local id (`e<seq>`, scoped by `(run_id, effect_id)` in `effects` so `:run_id` stays out of `kernel.sql` and forks can copy prefix rows directly; v0 used `r<run>_e<seq>`), and `sys()` is idempotent per `(run_id, effect_id)`: same id returns the cached result, new id makes a new call. `sys()` also remembers `(op, args)` per id and returns an error completion if the same id reappears with different arguments (catching kernel non-determinism). Any key interpolated into SQLite JSON paths (`effect_id`, `task_id`, `agents.id`, `output_key`) must match `[a-zA-Z0-9_-]+`; untrusted strings from models or tools (like `tool_call.id`) are never used as JSON path keys.
 
-**Pure helpers.** Deterministic functions without I/O (such as `{key}` template rendering, which is awkward and prone to nested-placeholder bugs in SQL) may be registered as `deterministic=True` UDFs. Calling them twice is harmless. Each one is listed here (planned: `render()`), and the goal is to keep that list short.
+**Pure helpers.** Deterministic functions without I/O (such as `{key}` template rendering, which is awkward and prone to nested-placeholder bugs in SQL) may be registered as `deterministic=True` UDFs. Calling them twice is harmless. Registered pure UDFs: `render(template, scope_json)` (implemented in `host/render.py`, registered via `connect_db()` and `run_kernel()`), which resolves nested safe paths matching `condition.path`/`$ref` rules in a single pass, supports `{{path}}` escaping, leaves unresolved placeholders and non-path braces untouched, and formats non-string JSON values compactly. Keep this list short.
 
 ### 2.5 Failures
 
-- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls are retried with a new effect id up to `max_retries`, then the task fails. Per-model pacing (`max_concurrency`, optional `min_interval_s`) and `Retry-After` backoff keep parallel sub-agents within single-key rate limits.
+- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls are retried with a new effect id up to `max_retries`, then the task fails. Per-model concurrency (`max_concurrency`) and `Retry-After` backoff keep parallel sub-agents within rate limits (optional `min_interval_s` pacing is deferred, see [ideas.md](ideas.md)).
 - **A failed task fails its parent** (fail-fast). Siblings and their descendants are cancelled (via ancestor status checks in `sched`, so grandchildren stop immediately). In-flight effects still finish and their completions are dropped.
 - **Run-level stops** end the run with a status instead of an error: `stuck` (deadlock, see §2.2) and `limit` (`max_ticks` or a budget, see §8).
 - **`sys()` never raises.** Anything unexpected becomes an error completion, because an exception escaping a UDF aborts the whole statement.
@@ -105,7 +105,7 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 - **Journal.** Because $\delta$ is deterministic, the initial world plus the `effects` log (every completed `sys()` call) are enough to reconstruct a run. `trace` separately records ticks and periodic world checkpoints depending on `trace_level`.
 - **Replay** runs the kernel with `sys()` served from the journal. It requires the same definitions: `start.sql` stores a JSON snapshot of the rows a run uses in `runs`, and replay refuses to run if they changed. Exact replay also assumes the same SQLite version, since JSON formatting can differ between versions.
 - **Crash recovery** restarts from the last checkpoint and feeds the journaled completions back in. Effects that were in flight during the crash run again (at-least-once), so tools with external side effects should be idempotent.
-- **Fork** starts a new run from any checkpoint, for example with a different human answer. Both recovery and fork seed an optional checkpoint world into `kernel.sql`'s anchor, so fresh runs, resumes, forks, and fixture tests all run the same query.
+- **Fork** (post-v1, optional; see [ideas.md](ideas.md)) would start a new run from any checkpoint, for example with a different human answer, by seeding an optional `:seed_world` checkpoint into `kernel.sql`'s anchor and copying prefix rows in `effects`. While v1 focuses on the `effects` journal and snapshot-verified replay, the same anchor mechanism keeps fresh runs, replays, and fixture tests on the same query.
 
 ---
 
@@ -187,8 +187,8 @@ Any agent can also be used as a tool by an `llm` agent (using its `description` 
 
 **`call` and `human` configuration (`agents.config`).** Both lower to `phase = 'call_step'` and accept an optional positive numeric `timeout_s`:
 
-- `call` requires **either** `tool` (plus optional `server` and JSON-object `arguments`; omitting `arguments` forwards the task's `input`, while `"arguments": {}` passes `{}`) **or** `op: "io.emit"` (no `tools` row needed; args resolve from `config.arguments`, else `{"text": instruction}` when non-empty, else `input`). Without `config.server`, tool resolution prefers exact `agent_tools`, then wildcard `agent_tools`, then unique catalog match, and fails on ambiguity.
-- `human` emits `human.ask` with `prompt` resolved in order: non-empty `instruction`, text `config.prompt`, text `input.prompt`, or `""`.
+- `call` requires **either** `tool` (plus optional `server` and JSON-object `arguments`; omitting `arguments` forwards the task's `input`, while `"arguments": {}` passes `{}`; top-level `{"$ref": "$.path"}` descriptors resolve against `input`, see §5.2) **or** `op: "io.emit"` (no `tools` row needed; args resolve from `config.arguments` with top-level `$ref` support, else `{"text": render(instruction, input)}` when non-empty, else `input`). Without `config.server`, tool resolution prefers exact `agent_tools`, then wildcard `agent_tools`, then unique catalog match, and fails on ambiguity.
+- `human` emits `human.ask` with `prompt` resolved in order: `render(instruction, input)` when non-empty, `render(config.prompt, input)` when text, raw text `input.prompt` (never rendered — untrusted user input), or `""`.
 
 **`sequential`, `router`, and `loop` configuration and runtime (`phase = 'step'`).** All three require at least one row in `agent_children` (checked in `definition_errors` and `kernel.sql`), initialize `contexts[task].scope` from `:input` (root) or their parent's `scope` (nested), spawn each chosen child with a snapshot of the current `scope` as its `input` (or initial `scope` if nested), write the finished child's `result` into `scope[output_key]` with strict JSON types when `output_key IS NOT NULL`, prune finished child `contexts` (retaining `tasks[child]` status/result for `trace`), propagate child failure fail-fast, and write their final `scope` into `result`:
 
@@ -208,8 +208,8 @@ Free-form graphs (arbitrary nodes and edges, LangGraph style) are not in scope f
 
 Each step's result is stored under its `output_key` in the enclosing composite's scope (§2.3); `map` collects its results into an array under that key. There are two ways to read it:
 
-- **Instructions** use placeholders rendered via `render()`: `"Summarize this: {research}"`.
-- **Tool arguments** in `call` steps resolve top-level JSON-path references via `json_extract`: `{"text": {"$ref": "$.research"}, "lang": "en"}` (top-level only, to avoid recursive JSON tree rewriting in SQL).
+- **Instructions & prompts** use placeholders rendered via `render()` (`deterministic=True`, `host/render.py`): `"Summarize this: {research}"` or nested `"{review.notes}"` / `"{items[0]}"`. Unresolved placeholders and non-path braces (such as JSON examples) stay literal, `{{path}}` escapes to `{path}`, substitution is single-pass (values containing `{other}` are never re-expanded), and non-string values render as compact JSON (`true`, `null`, etc.). Applied to `llm` `instruction` (root, composite child, and dynamic sub-agent), `human` `instruction`/`config.prompt`, and `call` `op = "io.emit"` `instruction`; untrusted `input.prompt` is never rendered.
+- **Tool arguments** in `call` steps (both `py.call` and built-in `op = "io.emit"`) resolve top-level `{"$ref": "$.path"}` descriptors in pure SQL via `json_extract` against `contexts[task].input`: `{"text": {"$ref": "$.research"}, "lang": "en"}` (top-level only, so nested objects containing `"$ref"` pass through untouched). Allowed keys on a `$ref` object are `"$ref"` (safe JSON path starting with `$.`, matching `condition.path`/`map.config.over` rules) and optional `"default"` (any JSON value, including `null`); invalid syntax or extra keys are rejected in `definition_errors` and `kernel.sql`. Present paths (even when `null`) win over `"default"`, strict JSON types are preserved, and a missing path without `"default"` fails the task cleanly with zero `sys()` calls.
 
 A typical deterministic chain: the LLM `drafter` writes `draft`, then the `call` step runs `spellcheck(text={"$ref": "$.draft"})` and writes `checked`, then the LLM `editor` reads `{checked}`. The tool can be plain Python. The user writes the function and adds two rows; the kernel is not touched.
 
@@ -222,7 +222,7 @@ Tools are always *declared* in SQL (rows in `tools`). Their *implementation* can
 | Server kind | Implementation | Executed by |
 |---|---|---|
 | `python` | a function decorated with `@tool`; the schema comes from type hints | `py.call` |
-| `mcp` | an external MCP server registered by command or URL | `mcp.call` (the host is the MCP client) |
+| `mcp` | an external MCP server registered by command or URL | `mcp.call` (minimal stdlib stdio JSON-RPC client; zero runtime dependencies) |
 | `sql` | an SQL query stored in `tools.body` | `sql.query` |
 | agent | any row in `agents` | the kernel itself, as a child task |
 
@@ -248,8 +248,8 @@ Passive progress (ticks, thinking notes, tool calls, final answers) is observed 
 
 `human.ask` has two modes:
 
-- **blocking** (CLI): the handler waits for input.
-- **suspending** (later, for web or chat): the handler returns `pending`, and the kernel finishes with `status = 'suspended'`. Resuming starts a new kernel statement (a new run segment), anchored on the last checkpoint plus the answer. A run can wait for days without holding a transaction open.
+- **blocking** (v1, CLI): the handler waits for input.
+- **suspending** (post-v1, for web or chat; see [ideas.md](ideas.md)): the handler returns `pending`, and the kernel finishes with `status = 'suspended'`. Resuming starts a new kernel statement (a new run segment), anchored on the last checkpoint plus the answer. A run can wait for days without holding a transaction open.
 
 A run segment consists of three statements, all of them SQL: `start.sql` (create the run row and snapshot the definitions it uses), `kernel.sql` (the one recursive query), and `finish.sql` (write the final result into `runs`). Multi-turn sessions use `runs.session_id`, with `start.sql` seeding messages from the previous finished run.
 
@@ -257,7 +257,7 @@ A run segment consists of three statements, all of them SQL: `start.sql` (create
 
 ## 7. Embeddings and retrieval (after v1)
 
-Embedding is never part of the kernel's logic. From the kernel's point of view it is an effect (`embed`) like any other, and the backend behind it is chosen in `settings`:
+Embedding is never part of the kernel's logic (and SQL embedding/RAG experiments may live in a separate sibling repo or optional module rather than core `agent.sql`; see [ideas.md](ideas.md)). From the kernel's point of view it is an effect (`embed`) like any other, and the backend behind it is chosen in `settings`:
 
 | Backend | How | Speed |
 |---|---|---|
@@ -340,9 +340,9 @@ Ways to extend the system, from most to least common:
 
 **v0, walking skeleton.** It should be runnable from the first day: host, `sys()`, `llm.chat` (OpenAI-compatible), `py.call`, `io.emit` and a blocking `human.ask`, one kind (`llm`) with a tool loop, `trace`, and a CLI that runs an agent and prints what happens. The world already uses the task map, even with a single task, so the full version can grow from here instead of replacing it.
 
-**v1, usable.** In this order: composite kinds and parallel batches, `call` steps and scoped data flow, replay and fork, MCP and SQL tools, budgets and limits, suspend/resume.
+**v1, usable.** In this order: composite kinds and parallel batches, `call` steps and scoped data flow (`render()`, `$ref`), read-only SQL tools (`sql.query`), pure-SQL LLM retries, budgets/caps and message window, multi-turn sessions (`session_id`), minimal stdlib MCP tools, lightweight replay, and runnable SQL workflow examples.
 
-After that: embeddings (§7). Further ideas live in [ideas.md](ideas.md) and are not commitments.
+After that: checkpoint forking, suspending `human.ask`, embeddings/RAG (§7), and sibling "X in SQL" experiments. All deferred items live in [ideas.md](ideas.md) and are not commitments.
 
 ---
 

@@ -34,6 +34,10 @@ CTE intermediates across 48+ matmul `GROUP BY`s are unindexed, so this probably 
 
 ## Smaller ideas
 
+- Checkpoint forking (`agent-sql fork`): seed `:seed_world` in `kernel.sql` from a saved `trace` checkpoint, copy prefix rows in `effects` via `INSERT ... SELECT`, and optionally override a completion.
+- Suspending `human.ask` (`status = 'suspended'`, `agent-sql resume`): pause runs cleanly across multi-day waits for web/chat interfaces without holding a transaction open.
+- Per-model `min_interval_s` pacing: client-side request spacing beyond `max_concurrency` and `Retry-After` backoff.
+- Sibling "X in SQL" repos: standalone repos that interoperate with `agent.sql` over standard protocols (e.g., an MCP server written in SQL, a SQL-backed RAG/embedding pipeline, an OpenAI-compatible agent gateway in SQL, or SQL-in-SQL), keeping `agent.sql` small, focused, and zero-dependency.
 - Completion-based I/O: `sys()` returns whatever has finished instead of waiting for the whole batch (architecture §3).
 - A `graph` agent kind with its own edges table, for LangGraph-style workflows.
 - `inbox.poll` and A2A, so agents can receive messages from other systems while running.

@@ -7,7 +7,7 @@ Most "X in SQL" projects use SQL as a compute step driven by an outer Python or 
 ## Why?
 
 - **Why not?**
-- Building yet another Python agent framework would be boring. So since SQLite's `WITH RECURSIVE` is Turing-complete, pushing an entire agent runtime into one query seems like a reasonable thing to do. Especially now that AI assistants make it realistic to actually build and maintain gnarly recursive SQL.
+- Building yet another Python agent framework would be boring. So since SQLite's `WITH RECURSIVE` is Turing-complete, pushing an entire agent runtime into one query seems like a reasonable thing to do. Especially now that coding agents make it realistic to actually build, test, and maintain gnarly recursive SQL.
 
 ## How it works
 
@@ -143,4 +143,4 @@ uv run agent-sql trace
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
 - [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, `agent_subagents` sub-agents as tools, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, and fail-fast cancellation) done; next: `render()`/`$ref` scoped data flow, replay/fork, MCP & read-only SQL tools, and budgets
+- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, `agent_subagents` sub-agents as tools, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, fail-fast cancellation, and `render()`/`$ref` scoped data flow) done; next: read-only SQL tools (`sql.query`), pure-SQL retries/budgets/message window, multi-turn sessions, minimal stdlib MCP tools, lightweight replay, and runnable SQL workflow examples
