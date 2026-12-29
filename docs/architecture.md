@@ -95,7 +95,7 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 
 ### 2.5 Failures
 
-- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls are retried with a new effect id up to `max_retries`, then the task fails. Per-model concurrency (`max_concurrency`) and `Retry-After` backoff keep parallel sub-agents within rate limits (optional `min_interval_s` pacing is deferred, see [ideas.md](ideas.md)).
+- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls (except `error = "cancelled"`) are retried in pure SQL with a new `e<seq>` effect id up to `max_retries` (configured via `agents.config.max_retries`, falling back to `settings.llm_max_retries`, default `0`; reset per turn on success), then the task fails. Per-model concurrency (`max_concurrency`) and `Retry-After` backoff keep parallel sub-agents within rate limits (optional `min_interval_s` pacing is deferred, see [ideas.md](ideas.md)).
 - **A failed task fails its parent** (fail-fast). Siblings and their descendants are cancelled (via ancestor status checks in `sched`, so grandchildren stop immediately). In-flight effects still finish and their completions are dropped.
 - **Run-level stops** end the run with a status instead of an error: `stuck` (deadlock, see §2.2) and `limit` (`max_ticks` or a budget, see §8).
 - **`sys()` never raises.** Anything unexpected becomes an error completion, because an exception escaping a UDF aborts the whole statement.
@@ -141,7 +141,7 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 
 | Table | Purpose |
 |---|---|
-| `settings` | key/value: `max_ticks`, `trace_level`, default model, timeouts, limits |
+| `settings` | key/value: `max_ticks`, `trace_level`, default model, `effect_timeout_s`, `llm_max_retries`, limits |
 | `models` | provider, model name, base URL, `api_key_env` (the *name* of an env var; secrets never go into the DB) |
 | `tool_servers` | where tools come from: `python`, `mcp`, `sql` |
 | `tools` | tool catalog, one row per tool: name, description, JSON schema, optional SQL body |
@@ -150,7 +150,7 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, duplicate `output_key`s among parallel children, tool/sub-agent name collisions, invalid `sql` server configs `sql_server_invalid_config`, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `llm` `max_retries` (`llm_invalid_config`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, invalid `sql` server configs `sql_server_invalid_config`, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty.
 
 **Runtime:**
 
@@ -184,6 +184,8 @@ Agents are built from a small set of building blocks, borrowed from Google ADK:
 | `map` | run one child per element of an array and collect the results |
 
 Any agent can also be used as a tool by an `llm` agent (using its `description` and optional `input_schema`). The tool arguments become the child's input, and its result goes back to the model as the tool result. When the model calls three sub-agents in one turn, three tasks run in parallel. So 0, 1 or *n* sub-agents can come either from the model (dynamic) or from `parallel` / `map` (static). Internally, the 8 kinds lower to 4 kernel engines so `kernel.sql` stays compact: `llm`, `call` (also handles `human` via `human.ask` and deliberate outputs via the built-in `io.emit` op), `step` (`sequential`/`router`/`loop` via `pc`, `iter`, `condition`, `max_iterations` and all vs first-match), and `fanout` (`parallel`/`map` sharing one-by-one spawning and join).
+
+**`llm` retry configuration (`agents.config.max_retries`).** Optional non-negative integer overriding `settings.llm_max_retries` (default `0`, including explicit `0`). On any `llm.chat` completion with `ok != true` and `error != "cancelled"`, if the task's `retries` count is below `max_retries`, `kernel.sql` increments `retries`, leaves `contexts` and `usage` untouched, and resets the task to `ready` so the next dispatch allocates a fresh `e<seq>` effect id with the same `messages` and `tools`. A successful `llm.chat` turn (either `done` or entering `tool_dispatch`) clears `retries` so the cap applies per turn inside multi-turn ReAct loops. Invalid values are rejected by `definition_errors` (`llm_invalid_config` / `invalid_setting`) and fail cleanly in `llm_step` with zero `sys()` calls.
 
 **`call` and `human` configuration (`agents.config`).** Both lower to `phase = 'call_step'` and accept an optional positive numeric `timeout_s`:
 
