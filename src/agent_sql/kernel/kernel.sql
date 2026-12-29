@@ -187,37 +187,63 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     -- Includes OpenAI `tools` only when the agent has at least one bound tool.
     SELECT
         w.tick + 1,
-        w.seq + 1,
+        CASE WHEN cfg_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
         'running',
         'sched',
         NULL,
-        json_set(
-            w.tasks,
-            '$.' || w.active_task || '.status', 'waiting',
-            '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
-        ),
+        CASE
+            WHEN cfg_err.value IS NOT NULL THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object('error', cfg_err.value)
+                )
+            ELSE
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'waiting',
+                    '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
+                )
+        END,
         w.contexts,
-        json_insert(
-            w.pending,
-            '$[#]',
-            CASE
-                WHEN m.id IS NOT NULL AND json_type(m.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
-                    'id', 'e' || (w.seq + 1),
-                    'op', 'llm.chat',
-                    'timeout_s', json(m.config -> '$.timeout_s'),
-                    'args', json(llm_args.value)
+        CASE
+            WHEN cfg_err.value IS NULL THEN
+                json_insert(
+                    w.pending,
+                    '$[#]',
+                    CASE
+                        WHEN m.id IS NOT NULL AND json_type(m.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
+                            'id', 'e' || (w.seq + 1),
+                            'op', 'llm.chat',
+                            'timeout_s', json(m.config -> '$.timeout_s'),
+                            'args', json(llm_args.value)
+                        )
+                        ELSE json_object(
+                            'id', 'e' || (w.seq + 1),
+                            'op', 'llm.chat',
+                            'args', json(llm_args.value)
+                        )
+                    END
                 )
-                ELSE json_object(
-                    'id', 'e' || (w.seq + 1),
-                    'op', 'llm.chat',
-                    'args', json(llm_args.value)
-                )
-            END
-        ),
+            ELSE w.pending
+        END,
         w.completions,
         w.usage
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    JOIN json_each(json_array(
+        CASE
+            WHEN json_type(a.config) != 'object'
+                THEN 'agent config must be a JSON object'
+            WHEN json_type(a.config, '$.max_retries') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.max_retries') != 'integer'
+                 OR CAST(a.config ->> '$.max_retries' AS INTEGER) < 0
+             )
+                THEN 'llm config.max_retries must be a non-negative integer'
+        END
+    )) AS cfg_err
     LEFT JOIN models AS m
       ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
     JOIN json_each(json_array(COALESCE((
@@ -321,7 +347,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (llm_step, chat waiting): consume llm.chat completion.
-    -- Final text settles the task as `done`; `tool_calls` enters `tool_dispatch` mode.
+    -- Non-cancelled errors retry with a fresh e<seq> up to max_retries; final text settles `done`.
     SELECT
         w.tick + 1,
         w.seq,
@@ -329,6 +355,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         'sched',
         NULL,
         CASE
+            WHEN should_retry.value = 1 THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'ready',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.retries',
+                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.retries') AS INTEGER), 0) + 1
+                )
             -- json_type(...) = 'true' checks JSON booleans strictly without SQLite 1/0 coercion.
             WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
                 json_set(
@@ -340,18 +374,24 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     )
                 )
             WHEN json_array_length(norm_calls.value) > 0 THEN
-                json_set(
-                    w.tasks,
-                    '$.' || w.active_task || '.status', 'ready',
-                    '$.' || w.active_task || '.mode', 'tool_dispatch',
-                    '$.' || w.active_task || '.waiting_on', json('[]')
+                json_remove(
+                    json_set(
+                        w.tasks,
+                        '$.' || w.active_task || '.status', 'ready',
+                        '$.' || w.active_task || '.mode', 'tool_dispatch',
+                        '$.' || w.active_task || '.waiting_on', json('[]')
+                    ),
+                    '$.' || w.active_task || '.retries'
                 )
             ELSE
-                json_set(
-                    w.tasks,
-                    '$.' || w.active_task || '.status', 'done',
-                    '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', w.completions ->> ('$.' || eff.value || '.value.content')
+                json_remove(
+                    json_set(
+                        w.tasks,
+                        '$.' || w.active_task || '.status', 'done',
+                        '$.' || w.active_task || '.waiting_on', json('[]'),
+                        '$.' || w.active_task || '.result', w.completions ->> ('$.' || eff.value || '.value.content')
+                    ),
+                    '$.' || w.active_task || '.retries'
                 )
         END,
         CASE
@@ -395,8 +435,37 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             ELSE w.usage
         END
     FROM world AS w
-    -- Bind waiting_on[0] and normalized tool_calls once across CASE branches and json_remove.
+    JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    -- Bind waiting_on[0], retry policy, and normalized tool_calls once across CASE branches.
     JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS eff
+    JOIN json_each(json_array(
+        COALESCE(
+            CASE
+                WHEN json_type(a.config) = 'object'
+                 AND json_type(a.config, '$.max_retries') = 'integer'
+                 AND CAST(a.config ->> '$.max_retries' AS INTEGER) >= 0
+                    THEN CAST(a.config ->> '$.max_retries' AS INTEGER)
+            END,
+            (
+                SELECT CAST(s.value AS INTEGER)
+                FROM settings AS s
+                WHERE s.key = 'llm_max_retries'
+                  AND s.value != ''
+                  AND s.value NOT GLOB '*[^0-9]*'
+            ),
+            0
+        )
+    )) AS max_retries
+    JOIN json_each(json_array(
+        CASE
+            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true'
+             AND COALESCE(w.completions ->> ('$.' || eff.value || '.error'), '') != 'cancelled'
+             AND COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.retries') AS INTEGER), 0)
+                 < CAST(max_retries.value AS INTEGER)
+                THEN 1
+            ELSE 0
+        END
+    )) AS should_retry
     JOIN json_each(json_array(
         CASE
             WHEN json_type(w.completions, '$.' || eff.value || '.ok') = 'true'

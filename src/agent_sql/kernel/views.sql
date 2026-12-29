@@ -684,6 +684,21 @@ WHERE json_type(a.config) != 'object'
 UNION ALL
 
 SELECT
+    'llm_invalid_config' AS kind,
+    a.id AS entity_id,
+    'llm config.max_retries must be a non-negative integer' AS message
+FROM agents AS a
+WHERE a.kind = 'llm'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.max_retries') IS NOT NULL
+  AND (
+      json_type(a.config, '$.max_retries') != 'integer'
+      OR CAST(a.config ->> '$.max_retries' AS INTEGER) < 0
+  )
+
+UNION ALL
+
+SELECT
     'sql_tool_missing_body' AS kind,
     t.server_id || '.' || t.name AS entity_id,
     'sql tool requires a non-empty SQL body' AS message
@@ -844,6 +859,20 @@ WHERE s.key = 'effect_timeout_s'
       OR s.value GLOB '*[^0-9.]*'
       OR s.value LIKE '%.%.%'
       OR NOT (CAST(s.value AS REAL) > 0.0)
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.llm_max_retries must be a non-negative integer' AS message
+FROM settings AS s
+WHERE s.key = 'llm_max_retries'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9]*'
+      OR CAST(s.value AS INTEGER) < 0
   )
 
 UNION ALL
