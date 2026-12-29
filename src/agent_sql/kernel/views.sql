@@ -634,7 +634,7 @@ WHERE a.kind = 'call'
           END,
           ts.id ASC
       LIMIT 1
-  ) != 'python'
+  ) NOT IN ('python', 'sql')
 
 UNION ALL
 
@@ -691,6 +691,79 @@ FROM tools AS t
 JOIN tool_servers AS ts ON ts.id = t.server_id
 WHERE ts.kind = 'sql'
   AND (t.body IS NULL OR TRIM(t.body) = '')
+
+UNION ALL
+
+SELECT
+    'sql_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'sql tool_server config.allowed_tables must be an array of safe non-sqlite_ identifiers' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'sql'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.allowed_tables') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.allowed_tables') != 'array'
+      OR EXISTS (
+          SELECT 1
+          FROM json_each(
+              CASE
+                  WHEN json_type(ts.config, '$.allowed_tables') = 'array'
+                      THEN ts.config -> '$.allowed_tables'
+                  ELSE '[]'
+              END
+          ) AS elem
+          WHERE elem.type != 'text'
+             OR elem.value = ''
+             OR elem.value GLOB '*[^a-zA-Z0-9_-]*'
+             OR LOWER(elem.value) GLOB 'sqlite_*'
+      )
+  )
+
+UNION ALL
+
+SELECT
+    'sql_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'sql tool_server config.max_rows must be a positive integer' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'sql'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.max_rows') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.max_rows') != 'integer'
+      OR CAST(ts.config ->> '$.max_rows' AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'sql_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'sql tool_server config.max_bytes must be a positive integer' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'sql'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.max_bytes') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.max_bytes') != 'integer'
+      OR CAST(ts.config ->> '$.max_bytes' AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'sql_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'sql tool_server config.timeout_s must be a positive number' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'sql'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.timeout_s') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
+      OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
+  )
 
 UNION ALL
 
@@ -820,7 +893,12 @@ JOIN definition_errors AS de
       )
   )
   OR (
-      de.kind != 'invalid_setting'
+      de.kind NOT IN (
+          'invalid_setting',
+          'empty_tool_server_binding',
+          'sql_tool_missing_body',
+          'sql_server_invalid_config'
+      )
       AND EXISTS (
           SELECT 1
           FROM reachable AS r
@@ -839,15 +917,63 @@ JOIN definition_errors AS de
   )
   OR (
       de.kind = 'sql_tool_missing_body'
-      AND EXISTS (
-          SELECT 1
-          FROM reachable AS r
-          JOIN agent_tools AS at ON at.agent_id = r.agent_id
-          JOIN tools AS t
-            ON t.server_id = at.server_id
-           AND (at.tool_name IS NULL OR at.tool_name = t.name)
-          WHERE r.root_agent_id = root.id
-            AND (t.server_id || '.' || t.name) = de.entity_id
+      AND (
+          EXISTS (
+              SELECT 1
+              FROM reachable AS r
+              JOIN agent_tools AS at ON at.agent_id = r.agent_id
+              JOIN tools AS t
+                ON t.server_id = at.server_id
+               AND (at.tool_name IS NULL OR at.tool_name = t.name)
+              WHERE r.root_agent_id = root.id
+                AND (t.server_id || '.' || t.name) = de.entity_id
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM reachable AS r
+              JOIN agents AS a ON a.id = r.agent_id
+              JOIN tools AS t
+                ON a.kind = 'call'
+               AND json_type(a.config) = 'object'
+               AND json_type(a.config, '$.op') IS NULL
+               AND json_type(a.config, '$.tool') = 'text'
+               AND t.name = (a.config ->> '$.tool')
+               AND (
+                   json_type(a.config, '$.server') IS NULL
+                   OR t.server_id = (a.config ->> '$.server')
+               )
+              WHERE r.root_agent_id = root.id
+                AND (t.server_id || '.' || t.name) = de.entity_id
+          )
+      )
+  )
+  OR (
+      de.kind = 'sql_server_invalid_config'
+      AND (
+          EXISTS (
+              SELECT 1
+              FROM reachable AS r
+              JOIN agent_tools AS at ON at.agent_id = r.agent_id
+              WHERE r.root_agent_id = root.id
+                AND at.server_id = de.entity_id
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM reachable AS r
+              JOIN agents AS a ON a.id = r.agent_id
+              JOIN tools AS t
+                ON a.kind = 'call'
+               AND json_type(a.config) = 'object'
+               AND json_type(a.config, '$.op') IS NULL
+               AND json_type(a.config, '$.tool') = 'text'
+               AND t.name = (a.config ->> '$.tool')
+               AND (
+                   json_type(a.config, '$.server') IS NULL
+                   OR t.server_id = (a.config ->> '$.server')
+               )
+              WHERE r.root_agent_id = root.id
+                AND t.server_id = de.entity_id
+          )
       )
   );
 
@@ -867,7 +993,7 @@ SELECT
                 || ' '
                 || (p.value ->> '$.op')
                 || CASE
-                    WHEN (p.value ->> '$.op') = 'py.call'
+                    WHEN (p.value ->> '$.op') IN ('py.call', 'sql.query', 'mcp.call')
                          AND (p.value ->> '$.args.name') IS NOT NULL
                         THEN '(' || (p.value ->> '$.args.name') || ')'
                     ELSE ''

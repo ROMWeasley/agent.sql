@@ -39,7 +39,8 @@ SELECT
                     'server_kind', bt.server_kind,
                     'name', bt.name,
                     'description', bt.description,
-                    'input_schema', json(bt.input_schema)
+                    'input_schema', json(bt.input_schema),
+                    'body', bt.body
                 )
                 ORDER BY bt.name ASC, bt.server_id ASC
             )
@@ -50,6 +51,7 @@ SELECT
                     t.name,
                     t.description,
                     t.input_schema,
+                    t.body,
                     ROW_NUMBER() OVER (
                         PARTITION BY t.name
                         ORDER BY CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END, t.server_id ASC

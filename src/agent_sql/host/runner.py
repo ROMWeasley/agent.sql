@@ -12,6 +12,7 @@ from typing import Any
 
 from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.llm import OpenAIChatHandler
+from agent_sql.handlers.sql_tool import DEFAULT_TIMEOUT_S, SqlToolHandler
 from agent_sql.host.batch import AsyncBatchExecutor
 from agent_sql.host.db import KERNEL_DIR, checkpoint_wal, connect_db, open_db
 from agent_sql.host.render import register_pure_udfs
@@ -142,12 +143,18 @@ def run_kernel(
 def _build_handlers(
     overrides: Mapping[str, EffectHandler] | None,
     *,
+    db_path: Path | str,
     timeout_s: float,
     cancel_event: threading.Event,
 ) -> dict[str, EffectHandler]:
-    """Combine default live handlers (`llm.chat`, `io.emit`, `human.ask`) with caller overrides."""
+    """Combine default live handlers (`llm.chat`, `sql.query`, `io.emit`, `human.ask`)."""
     merged: dict[str, EffectHandler] = {
         "llm.chat": OpenAIChatHandler(timeout_s=timeout_s, cancel_event=cancel_event),
+        "sql.query": SqlToolHandler(
+            db_path,
+            timeout_s=min(timeout_s, DEFAULT_TIMEOUT_S),
+            cancel_event=cancel_event,
+        ),
         "io.emit": IoEmitHandler(),
         "human.ask": HumanAskHandler(cancel_event=cancel_event),
     }
@@ -244,6 +251,7 @@ def run_agent(
 
             active_handlers = _build_handlers(
                 handlers,
+                db_path=db_path,
                 timeout_s=timeout_s,
                 cancel_event=executor.cancel_event,
             )

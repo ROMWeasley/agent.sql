@@ -580,8 +580,13 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             THEN 'Ambiguous tool name (matches both tool and sub-agent): ' || COALESCE(tc.value ->> '$.function.name', '')
                         WHEN resolved.value IS NULL AND sub.id IS NULL
                             THEN 'Tool is not bound to this agent: ' || COALESCE(tc.value ->> '$.function.name', '')
-                        WHEN resolved.value IS NOT NULL AND (resolved.value ->> '$.server_kind') != 'python'
+                        WHEN resolved.value IS NOT NULL AND (resolved.value ->> '$.server_kind') NOT IN ('python', 'sql')
                             THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
+                        WHEN resolved.value IS NOT NULL
+                         AND (resolved.value ->> '$.server_kind') = 'sql'
+                         AND TRIM(COALESCE(resolved.value ->> '$.body', '')) = ''
+                            THEN 'SQL tool requires a non-empty SQL body: '
+                                || (resolved.value ->> '$.server_id') || '.' || (resolved.value ->> '$.name')
                         ELSE 'Tool arguments must be a JSON object'
                     END
                 )
@@ -596,15 +601,46 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 json_insert(
                     w.pending,
                     '$[#]',
-                    json_object(
-                        'id', dep_id.value,
-                        'op', 'py.call',
-                        'args', json_object(
-                            'server', resolved.value ->> '$.server_id',
-                            'name', resolved.value ->> '$.name',
-                            'arguments', json(parsed_args.value)
-                        )
-                    )
+                    CASE
+                        WHEN (resolved.value ->> '$.server_kind') = 'sql'
+                         AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real') THEN
+                            json_object(
+                                'id', dep_id.value,
+                                'op', 'sql.query',
+                                'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
+                                'args', json_object(
+                                    'server', resolved.value ->> '$.server_id',
+                                    'name', resolved.value ->> '$.name',
+                                    'sql', resolved.value ->> '$.body',
+                                    'config', json(resolved.value -> '$.server_config'),
+                                    'input_schema', json(resolved.value -> '$.input_schema'),
+                                    'arguments', json(parsed_args.value)
+                                )
+                            )
+                        WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN
+                            json_object(
+                                'id', dep_id.value,
+                                'op', 'sql.query',
+                                'args', json_object(
+                                    'server', resolved.value ->> '$.server_id',
+                                    'name', resolved.value ->> '$.name',
+                                    'sql', resolved.value ->> '$.body',
+                                    'config', json(resolved.value -> '$.server_config'),
+                                    'input_schema', json(resolved.value -> '$.input_schema'),
+                                    'arguments', json(parsed_args.value)
+                                )
+                            )
+                        ELSE
+                            json_object(
+                                'id', dep_id.value,
+                                'op', 'py.call',
+                                'args', json_object(
+                                    'server', resolved.value ->> '$.server_id',
+                                    'name', resolved.value ->> '$.name',
+                                    'arguments', json(parsed_args.value)
+                                )
+                            )
+                    END
                 )
             ELSE w.pending
         END,
@@ -616,7 +652,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         SELECT json_object(
             'server_id', ts.id,
             'server_kind', ts.kind,
-            'name', t.name
+            'name', t.name,
+            'body', t.body,
+            'input_schema', json(t.input_schema),
+            'server_config', json(ts.config)
         )
         FROM agent_tools AS at
         JOIN tools AS t
@@ -647,7 +686,13 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHEN sub.id IS NOT NULL AND parsed_args.value IS NOT NULL
                 THEN 't' || (w.seq + 1)
             WHEN resolved.value IS NOT NULL
-             AND (resolved.value ->> '$.server_kind') = 'python'
+             AND (
+                 (resolved.value ->> '$.server_kind') = 'python'
+                 OR (
+                     (resolved.value ->> '$.server_kind') = 'sql'
+                     AND TRIM(COALESCE(resolved.value ->> '$.body', '')) != ''
+                 )
+             )
              AND parsed_args.value IS NOT NULL
                 THEN 'e' || (w.seq + 1)
         END
@@ -805,6 +850,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     'server_id', ts.id,
                     'server_kind', ts.kind,
                     'name', t.name,
+                    'body', t.body,
+                    'input_schema', json(t.input_schema),
+                    'server_config', json(ts.config),
                     'ambiguous', CASE
                         WHEN json_type(a.config, '$.server') IS NULL AND (
                             (
@@ -997,8 +1045,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN 'Ambiguous tool (specify config.server): ' || (a.config ->> '$.tool')
             WHEN a.kind = 'call'
              AND json_type(a.config, '$.tool') IS NOT NULL
-             AND (resolved.value ->> '$.server_kind') != 'python'
+             AND (resolved.value ->> '$.server_kind') NOT IN ('python', 'sql')
                 THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
+            WHEN a.kind = 'call'
+             AND json_type(a.config, '$.tool') IS NOT NULL
+             AND (resolved.value ->> '$.server_kind') = 'sql'
+             AND TRIM(COALESCE(resolved.value ->> '$.body', '')) = ''
+                THEN 'SQL tool requires a non-empty SQL body: '
+                    || (resolved.value ->> '$.server_id') || '.' || (resolved.value ->> '$.name')
             ELSE NULL
         END
     )) AS call_err
@@ -1075,6 +1129,18 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     THEN json_object('text', render(a.instruction, json(w.contexts -> ('$.' || w.active_task || '.input'))))
                 ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
             END
+            WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN json_object(
+                'server', resolved.value ->> '$.server_id',
+                'name', resolved.value ->> '$.name',
+                'sql', resolved.value ->> '$.body',
+                'config', json(resolved.value -> '$.server_config'),
+                'input_schema', json(resolved.value -> '$.input_schema'),
+                'arguments', CASE
+                    WHEN json_type(a.config, '$.arguments') = 'object'
+                        THEN json(resolved_args.value)
+                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                END
+            )
             ELSE json_object(
                 'server', resolved.value ->> '$.server_id',
                 'name', resolved.value ->> '$.name',
@@ -1094,9 +1160,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'op', CASE
                     WHEN a.kind = 'human' THEN 'human.ask'
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
+                    WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN 'sql.query'
                     ELSE 'py.call'
                 END,
                 'timeout_s', json(a.config -> '$.timeout_s'),
+                'args', json(eff_args.value)
+            )
+            WHEN (resolved.value ->> '$.server_kind') = 'sql'
+             AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real') THEN json_object(
+                'id', 'e' || (w.seq + 1),
+                'op', 'sql.query',
+                'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
                 'args', json(eff_args.value)
             )
             ELSE json_object(
@@ -1104,6 +1178,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'op', CASE
                     WHEN a.kind = 'human' THEN 'human.ask'
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
+                    WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN 'sql.query'
                     ELSE 'py.call'
                 END,
                 'args', json(eff_args.value)

@@ -98,7 +98,8 @@ def format_stream_tick(t: Tick, style: Style) -> str | None:
     if t.phase == "effect" and t.pending:
         ops = ", ".join(
             f"{e.get('op')}({e['args'].get('name')})"
-            if e.get("op") == "py.call" and isinstance(e.get("args"), dict)
+            if e.get("op") in ("py.call", "sql.query", "mcp.call")
+            and isinstance(e.get("args"), dict)
             else str(e.get("op"))
             for e in t.pending
         )
