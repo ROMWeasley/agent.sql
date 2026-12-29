@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_cli_views import _local_openai_server
 
-from agent_sql.handlers import make_py_call_handler, tool
+from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, make_py_call_handler, tool
+from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import Tick, load_kernel_sql, run_agent, run_kernel
 from agent_sql.host.sys import SysDispatcher
@@ -376,3 +378,59 @@ def test_session_composes_with_max_turns_and_replays_deterministically(tmp_path:
             )
         )
     assert replayed == recorded[r2_id]
+
+
+def test_cli_multiturn_session_and_runs_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI --session persists turns, filters `runs --session`, and displays session in `trace`."""
+    monkeypatch.setenv("GEMINI_API_KEY", "cli-session-secret")
+    db_path = tmp_path / "cli_sess.db"
+    seen_payloads: list[list[dict[str, Any]]] = []
+
+    def api_responder(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        seen_payloads.append(payload["messages"])
+        reply = f"reply-{len(seen_payloads)}"
+        return 200, {"choices": [{"message": {"role": "assistant", "content": reply}}]}
+
+    with _local_openai_server(api_responder) as base_url:
+        with closing(open_db(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO models (id, provider, model_name, base_url, api_key_env)"
+                " VALUES ('gemini', 'google', ?, ?, 'GEMINI_API_KEY')",
+                (GEMINI_HYDROGEN_MODEL, base_url),
+            )
+            conn.execute(
+                "INSERT INTO agents (id, kind, model_id, instruction)"
+                " VALUES ('assistant', 'llm', 'gemini', 'SYS')"
+            )
+            conn.commit()
+
+        assert (
+            cli_main(["--db", str(db_path), "run", "assistant", "turn 1", "--session", "chat-1"])
+            == 0
+        )
+        assert (
+            cli_main(["--db", str(db_path), "run", "assistant", "turn 2", "--session", "chat-1"])
+            == 0
+        )
+        assert (
+            cli_main(["--db", str(db_path), "run", "assistant", "solo", "--session", "other"]) == 0
+        )
+        assert cli_main(["--db", str(db_path), "run", "assistant", "hi", "--session", ""]) == 1
+        capsys.readouterr()
+
+    assert _pairs(seen_payloads[1]) == [
+        ("system", "SYS"), ("user", "turn 1"), ("assistant", "reply-1"), ("user", "turn 2")
+    ]
+    assert _pairs(seen_payloads[2]) == [("system", "SYS"), ("user", "solo")]
+
+    assert cli_main(["--db", str(db_path), "runs", "--session", "chat-1", "--no-color"]) == 0
+    runs_out = capsys.readouterr().out
+    assert "session" in runs_out and "chat-1" in runs_out and "other" not in runs_out
+
+    assert cli_main(["--db", str(db_path), "trace", "2", "--no-color"]) == 0
+    trace_out = capsys.readouterr().out
+    assert "session=chat-1" in trace_out

@@ -211,10 +211,16 @@ def _cmd_trace(args: argparse.Namespace, style: Style) -> int:
 
 def _cmd_runs(args: argparse.Namespace, style: Style) -> int:
     with closing(connect_readonly_db(args.db)) as conn:
-        rows = conn.execute(
-            "SELECT * FROM run_summary ORDER BY run_id DESC LIMIT ?",
-            (args.limit,),
-        ).fetchall()
+        if args.session is not None:
+            rows = conn.execute(
+                "SELECT * FROM run_summary WHERE session_id = ? ORDER BY run_id DESC LIMIT ?",
+                (args.session, args.limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM run_summary ORDER BY run_id DESC LIMIT ?",
+                (args.limit,),
+            ).fetchall()
 
     if args.json:
         print(json.dumps([dict(r) for r in rows]))
@@ -258,7 +264,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("input", nargs="?", help="Prompt string or JSON object")
     p_run.add_argument("--tools", action="append", default=[], help="Python @tool module path")
     p_run.add_argument("--bind-tools", action="store_true", help="Bind --tools to the agent")
-    p_run.add_argument("--session", help="Optional session_id")
+    p_run.add_argument(
+        "--session", help="Session id to continue multi-turn conversation history"
+    )
     p_run.add_argument("--stream", action="store_true", help="Stream effect progress to stderr")
     p_run.add_argument("--json", action="store_true", help="Print structured JSON result")
 
@@ -268,6 +276,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--json", action="store_true", help="Print structured JSON trace")
 
     p_runs = sub.add_parser("runs", parents=[shared], help="List recent runs")
+    p_runs.add_argument("--session", help="Filter runs to a specific session_id")
     p_runs.add_argument("--limit", type=int, default=20, help="Max runs to show (default: 20)")
     p_runs.add_argument("--json", action="store_true", help="Print structured JSON list")
 

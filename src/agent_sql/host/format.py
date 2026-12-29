@@ -135,9 +135,10 @@ def print_trace(
     wall = int(summary_map.get("wall_ms") or 0)
     cost_part = f"  cost=${cost:.6f}" if cost > 0 else ""
     wall_part = f"  wall={wall}ms" if wall > 0 else ""
+    session_part = f"  session={summary_map['session_id']}" if summary_map.get("session_id") else ""
     header = (
         f"{run_label}  "
-        f"agent={summary['agent_id']}  model={model_label}  "
+        f"agent={summary['agent_id']}{session_part}  model={model_label}  "
         f"status={style.status(summary['status'])}  "
         f"tokens={summary['tokens']}{cost_part}  "
         f"effects={summary['effect_count']} ({summary['effect_ms']}ms){wall_part}"
@@ -182,6 +183,7 @@ def print_runs(rows: Sequence[Mapping[str, Any]], *, stream: TextIO, style: Styl
         (
             r["run_id"],
             r["agent_id"],
+            r["session_id"] or "-",
             r["model_name"] or "-",
             r["status"],
             r["ticks"],
@@ -193,9 +195,20 @@ def print_runs(rows: Sequence[Mapping[str, Any]], *, stream: TextIO, style: Styl
         for r in rows
     ]
     print_table(
-        ("run", "agent", "model", "status", "ticks", "effects", "tokens", "ms", "started_at"),
+        (
+            "run",
+            "agent",
+            "session",
+            "model",
+            "status",
+            "ticks",
+            "effects",
+            "tokens",
+            "ms",
+            "started_at",
+        ),
         table_rows,
         stream=stream,
         style=style,
-        right_align={0, 4, 5, 6, 7},
+        right_align={0, 5, 6, 7, 8},
     )
