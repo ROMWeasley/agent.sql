@@ -1,6 +1,7 @@
 """Unit and security sandbox tests for the read-only `sql.query` handler."""
 
 import base64
+import json
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -8,8 +9,11 @@ from typing import Any
 
 import pytest
 
-from agent_sql.handlers import SqlToolHandler
-from agent_sql.host.db import open_db
+from agent_sql.handlers import SqlToolHandler, make_py_call_handler, tool
+from agent_sql.host.cli import main as cli_main
+from agent_sql.host.db import connect_db, open_db
+from agent_sql.host.runner import Tick, load_kernel_sql, run_agent, run_kernel
+from agent_sql.host.sys import SysDispatcher
 
 
 @pytest.fixture
@@ -256,3 +260,320 @@ def test_limits_timeout_cancel_and_invalid_config(sample_db: Path) -> None:
 def test_invalid_config_returns_error(sample_db: Path, bad_config: Any) -> None:
     res = SqlToolHandler(sample_db)({"sql": "SELECT 1", "config": bad_config})
     assert res["ok"] is False
+
+
+def test_self_inspecting_llm_sql_tools_and_deterministic_replay(tmp_path: Path) -> None:
+    """An llm agent inspects past runs via sql.query (no Python tools) and replays identically."""
+    db_path = tmp_path / "inspect.db"
+    with closing(open_db(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO agents (id, kind, instruction, config)"
+            " VALUES ('seed_emit', 'call', 'seeded', '{\"op\":\"io.emit\"}')"
+        )
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('obs', 'sql')")
+        conn.execute(
+            "INSERT INTO tools (server_id, name, description, input_schema, body) VALUES"
+            " ('obs', 'list_runs', 'Recent runs.', '{\"type\":\"object\",\"properties\":{}}',"
+            "  'SELECT run_id, agent_id, status FROM run_summary ORDER BY run_id'),"
+            " ('obs', 'run_timeline', 'Timeline for a run.',"
+            "  '{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"integer\"}},"
+            "    \"required\":[\"run_id\"]}',"
+            "  'SELECT tick, phase, effect_summary FROM trace_timeline"
+            "   WHERE run_id = :run_id AND phase = ''effect'' ORDER BY tick')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id, instruction)"
+            " VALUES ('inspector', 'llm', 'demo', 'Inspect runs with SQL tools.')"
+        )
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('inspector', 'obs', NULL)"
+        )
+        conn.commit()
+
+    seed = run_agent(
+        db_path,
+        agent_id="seed_emit",
+        handlers={"io.emit": lambda _a: {"ok": True, "value": None}},
+        install_sigint=False,
+    )
+    assert seed.status == "done"
+
+    def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
+        last_role = args["messages"][-1]["role"]
+        if last_role == "system":
+            return {
+                "ok": True,
+                "value": {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "list_runs", "arguments": "{}"},
+                        },
+                        {
+                            "id": "c2",
+                            "type": "function",
+                            "function": {
+                                "name": "run_timeline",
+                                "arguments": json.dumps({"run_id": seed.run_id}),
+                            },
+                        },
+                    ],
+                },
+            }
+        tool_rows = [json.loads(m["content"]) for m in args["messages"] if m["role"] == "tool"]
+        first_agent = tool_rows[0]["rows"][0]["agent_id"]
+        first_eff = tool_rows[1]["rows"][0]["effect_summary"]
+        return {"ok": True, "value": {"content": f"{first_agent}:{first_eff}"}}
+
+    recorded: list[Tick] = []
+    outcome = run_agent(
+        db_path,
+        agent_id="inspector",
+        handlers={"llm.chat": fake_llm},
+        on_tick=recorded.append,
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+    assert outcome.result == "seed_emit:e2 io.emit -> ok"
+    assert [len(t.pending) for t in recorded if t.phase == "effect"] == [1, 2, 1]
+
+    with closing(connect_db(db_path)) as conn:
+        defs = json.loads(
+            conn.execute("SELECT definitions FROM runs WHERE id = ?", (outcome.run_id,)).fetchone()[
+                0
+            ]
+        )
+        assert {t["name"]: bool(t["body"]) for t in defs["tools"]} == {
+            "list_runs": True,
+            "run_timeline": True,
+        }
+        summaries = [
+            r["effect_summary"]
+            for r in conn.execute(
+                "SELECT effect_summary FROM trace_timeline"
+                " WHERE run_id = ? AND phase = 'effect' ORDER BY tick",
+                (outcome.run_id,),
+            ).fetchall()
+        ]
+        assert summaries[1] == "e3 sql.query(list_runs) -> ok, e4 sql.query(run_timeline) -> ok"
+
+        replay_sys = SysDispatcher({}, writer=conn, run_id=outcome.run_id)
+        replayed = list(
+            run_kernel(conn, agent_id="inspector", input_data={}, sys_fn=replay_sys)
+        )
+    assert replayed == recorded
+
+
+def test_parallel_sql_and_py_batch_with_error_recovery(tmp_path: Path) -> None:
+    """Mixed sql.query + py.call batch runs together and SQL errors return as tool messages."""
+    db_path = tmp_path / "mix.db"
+
+    @tool
+    def add_one(n: int) -> int:
+        return n + 1
+
+    py_reg = make_py_call_handler([add_one])
+    with closing(open_db(db_path)) as conn:
+        py_reg.sync_to_db(conn)
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('obs', 'sql')")
+        conn.execute(
+            "INSERT INTO tools (server_id, name, body) VALUES"
+            " ('obs', 'good_sql', 'SELECT 41 AS val'),"
+            " ('obs', 'bad_sql', 'SELECT id FROM agents')"
+        )
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a', 'llm', 'demo')")
+        conn.execute(
+            "INSERT INTO agent_tools VALUES ('a', 'obs', NULL), ('a', 'python', 'add_one')"
+        )
+        conn.commit()
+
+    def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
+        if args["messages"][-1]["role"] == "user":
+            return {
+                "ok": True,
+                "value": {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "good_sql", "arguments": "{}"},
+                        },
+                        {
+                            "id": "c2",
+                            "type": "function",
+                            "function": {"name": "bad_sql", "arguments": "{}"},
+                        },
+                        {
+                            "id": "c3",
+                            "type": "function",
+                            "function": {"name": "add_one", "arguments": '{"n":41}'},
+                        },
+                    ],
+                },
+            }
+        msgs = {
+            m["tool_call_id"]: json.loads(m["content"])
+            for m in args["messages"]
+            if m["role"] == "tool"
+        }
+        assert msgs["c1"]["rows"] == [{"val": 41}]
+        assert "error" in msgs["c2"]
+        assert msgs["c3"] == 42
+        return {"ok": True, "value": {"content": "recovered"}}
+
+    outcome = run_agent(
+        db_path,
+        agent_id="a",
+        input_data={"prompt": "go"},
+        handlers={"llm.chat": fake_llm, "py.call": py_reg},
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+    assert outcome.result == "recovered"
+
+
+def test_sequential_call_sql_map_over_custom_table(tmp_path: Path) -> None:
+    """call step queries a custom allowed table with $ref, then map iterates $.found.rows."""
+    db_path = tmp_path / "pipeline.db"
+    emitted: list[str] = []
+    with closing(open_db(db_path)) as conn:
+        conn.execute("CREATE TABLE catalog (id INTEGER PRIMARY KEY, category TEXT, title TEXT)")
+        conn.executemany(
+            "INSERT INTO catalog (category, title) VALUES (?, ?)",
+            [("sql", "CTE"), ("sql", "WAL"), ("other", "Skip")],
+        )
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config) VALUES"
+            " ('cat', 'sql', '{\"allowed_tables\":[\"catalog\"],\"timeout_s\":3}')"
+        )
+        conn.execute(
+            "INSERT INTO tools (server_id, name, body) VALUES"
+            " ('cat', 'by_cat', 'SELECT title FROM catalog WHERE category = :cat ORDER BY id')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, output_key, config) VALUES"
+            " ('fetch', 'call', 'found',"
+            "  '{\"tool\":\"by_cat\",\"arguments\":{\"cat\":{\"$ref\":\"$.cat\"}}}'),"
+            " ('emit_item', 'call', NULL,"
+            "  '{\"op\":\"io.emit\",\"arguments\":{\"text\":{\"$ref\":\"$.item.title\"}}}'),"
+            " ('emit_all', 'map', 'emitted',"
+            "  '{\"over\":\"$.found.rows\",\"item_key\":\"item\"}'),"
+            " ('pipe', 'sequential', NULL, '{}')"
+        )
+        conn.execute("INSERT INTO agent_children VALUES ('emit_all', 0, 'emit_item', NULL)")
+        conn.execute(
+            "INSERT INTO agent_children VALUES"
+            " ('pipe', 0, 'fetch', NULL), ('pipe', 1, 'emit_all', NULL)"
+        )
+        conn.commit()
+
+    def _emit(a: dict[str, Any]) -> dict[str, Any]:
+        emitted.append(a["text"])
+        return {"ok": True, "value": a["text"]}
+
+    outcome = run_agent(
+        db_path,
+        agent_id="pipe",
+        input_data={"cat": "sql"},
+        handlers={"io.emit": _emit},
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+    # Map children execute concurrently in one thread-pool batch; only the joined result is ordered.
+    assert sorted(emitted) == ["CTE", "WAL"]
+    assert outcome.result["found"]["row_count"] == 2
+    assert outcome.result["emitted"] == ["CTE", "WAL"]
+
+
+def test_validation_views_and_coroutine_plan_for_sql_tools() -> None:
+    """definition_errors flags invalid sql server/tool configs; kernel stays CO-ROUTINE."""
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config) VALUES"
+            " ('bad_tbl', 'sql', '{\"allowed_tables\":[\"sqlite_master\"]}'),"
+            " ('bad_lim', 'sql', '{\"max_rows\":0,\"max_bytes\":-1,\"timeout_s\":\"fast\"}'),"
+            " ('ok_sql', 'sql', '{}')"
+        )
+        conn.execute(
+            "INSERT INTO tools (server_id, name, body) VALUES"
+            " ('bad_tbl', 't1', 'SELECT 1'),"
+            " ('bad_lim', 't2', 'SELECT 1'),"
+            " ('ok_sql', 'empty_body', '  '),"
+            " ('ok_sql', 'good', 'SELECT 1')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id, config) VALUES"
+            " ('c_bad_tbl', 'call', NULL, '{\"tool\":\"t1\"}'),"
+            " ('c_empty', 'call', NULL, '{\"tool\":\"empty_body\"}'),"
+            " ('l_ok', 'llm', 'm', '{}')"
+        )
+        conn.execute("INSERT INTO agent_tools VALUES ('l_ok', 'ok_sql', 'good')")
+        conn.execute("INSERT INTO agent_tools VALUES ('l_ok', 'bad_lim', 't2')")
+
+        all_errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute("SELECT kind, entity_id FROM definition_errors").fetchall()
+        }
+        assert ("sql_server_invalid_config", "bad_tbl") in all_errs
+        assert ("sql_server_invalid_config", "bad_lim") in all_errs
+        assert ("sql_tool_missing_body", "ok_sql.empty_body") in all_errs
+
+        c_tbl_errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute(
+                "SELECT kind, entity_id FROM agent_definition_errors"
+                " WHERE root_agent_id = 'c_bad_tbl'"
+            ).fetchall()
+        }
+        assert ("sql_server_invalid_config", "bad_tbl") in c_tbl_errs
+
+        c_empty_errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute(
+                "SELECT kind, entity_id FROM agent_definition_errors"
+                " WHERE root_agent_id = 'c_empty'"
+            ).fetchall()
+        }
+        assert ("sql_tool_missing_body", "ok_sql.empty_body") in c_empty_errs
+
+        conn.create_function("sys", 1, lambda _p: "{}")
+        plan = conn.execute(
+            "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
+            {"agent_id": "l_ok", "input": "{}"},
+        ).fetchall()
+        top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
+        assert "CO-ROUTINE" in top_level
+        assert "USE TEMP B-TREE" not in top_level
+        assert "MATERIALIZE" not in top_level
+
+
+def test_cli_sql_tool_end_to_end_without_tools_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """agent-sql runs and traces a SQL tool call agent with zero Python --tools modules."""
+    db_path = tmp_path / "cli_sql.db"
+    setup_sql = (
+        "INSERT INTO tool_servers (id, kind) VALUES ('obs', 'sql');"
+        "INSERT INTO tools (server_id, name, body)"
+        " VALUES ('obs', 'count_runs', 'SELECT COUNT(*) AS n FROM runs');"
+        "INSERT INTO agents (id, kind, config)"
+        " VALUES ('counter', 'call', '{\"tool\":\"count_runs\"}');"
+    )
+    assert cli_main(["--db", str(db_path), "sql", setup_sql]) == 0
+    assert cli_main(["--db", str(db_path), "check", "--no-color"]) == 0
+    assert "ok (1 agents, 0 models, 1 tools)" in capsys.readouterr().out
+
+    rc = cli_main(["--db", str(db_path), "run", "counter", "--stream", "--no-color"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["rows"] == [{"n": 1}]
+    assert "effect  sql.query(count_runs)" in captured.err
+
+    assert cli_main(["--db", str(db_path), "trace", "--no-color"]) == 0
+    trace_out = capsys.readouterr().out
+    assert "sql.query(count_runs) -> ok" in trace_out

@@ -150,7 +150,7 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, duplicate `output_key`s among parallel children, tool/sub-agent name collisions, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, duplicate `output_key`s among parallel children, tool/sub-agent name collisions, invalid `sql` server configs `sql_server_invalid_config`, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty.
 
 **Runtime:**
 
@@ -226,7 +226,7 @@ Tools are always *declared* in SQL (rows in `tools`). Their *implementation* can
 | `sql` | an SQL query stored in `tools.body` | `sql.query` |
 | agent | any row in `agents` | the kernel itself, as a child task |
 
-`sql.query` exists because SQLite has no `eval`: the kernel cannot execute SQL text stored in a table. The handler runs that text on a **separate read-only connection** (`mode=ro`, `PRAGMA query_only`). No impure UDFs are registered on that connection, `sys()` in particular. A `sqlite3.set_authorizer()` callback restricts it to allowlisted tables and views and denies `ATTACH` and `PRAGMA`, with row/byte limits and a `set_progress_handler` timeout. The handler binds the tool arguments as named parameters and returns the rows as JSON. This lets anyone write tools in SQL without touching the kernel. It is *not* a way to run the kernel recursively.
+`sql.query` exists because SQLite has no `eval`: the kernel cannot execute SQL text stored in a table. The handler runs that text on a **separate read-only connection** (`mode=ro`, `PRAGMA query_only`). No impure UDFs are registered on that connection, `sys()` in particular. A `sqlite3.set_authorizer()` callback restricts it to allowlisted tables and views (never trusting the spoofable `source` parameter, so CTEs shadowing view names cannot bypass the check), denies `ATTACH`, `PRAGMA`, writes, and `sqlite_*` tables, and enforces `set_progress_handler` timeout/cancellation plus `max_rows`/`max_bytes` caps. When `tool_servers.config.allowed_tables` is omitted, the default allowlist permits built-in observability tables/views only (`runs`, `trace`, `effects`, `run_summary`, `trace_timeline`, plus `json_each`/`json_tree`). Custom `allowed_tables` replaces that default and must list underlying tables when querying views. Optional `tool_servers.config` keys: `max_rows` (default `100`), `max_bytes` (default `65536`), and `timeout_s` (default `5.0`). The handler binds tool arguments as named parameters (JSON-serializing dict/list values) and returns `{"columns": [...], "rows": [{...}, ...], "row_count": N, "truncated": bool}`; hitting `max_rows` or `max_bytes` stops cleanly with `truncated: true` (erroring only if the first row alone exceeds `max_bytes`). This lets anyone write tools in SQL (including self-inspecting agents) without touching the kernel. It is *not* a way to run the kernel recursively.
 
 MCP discovery can be written in SQL as a separate statement outside the kernel, because `sys()` is just a function. `tools.list` uses a fresh discovery id and is not part of any run's journal:
 
