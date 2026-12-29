@@ -41,6 +41,21 @@ def _add_child(
     )
 
 
+def _strict_equal(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _add_tool(conn: sqlite3.Connection, name: str = "echo") -> None:
+    conn.execute("INSERT OR IGNORE INTO tool_servers (id, kind) VALUES ('python', 'python')")
+    conn.execute("INSERT OR IGNORE INTO tools (server_id, name) VALUES ('python', ?)", (name,))
+
+
 @pytest.mark.parametrize(
     ("template", "scope", "expected"),
     [
@@ -244,3 +259,170 @@ def test_render_keeps_coroutine_plan_and_jsonb_contexts() -> None:
         rows = conn.execute(probe, {"agent_id": "pipe", "input": '{"topic":"sql"}'}).fetchall()
         assert all(r["ctx_type"] == "blob" for r in rows)
         assert rows[-1]["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        True,
+        False,
+        0,
+        42,
+        3.14,
+        "hello",
+        '{"a":1}',
+        [1, None, True, False],
+        {"k": None, "b": True, "f": False},
+    ],
+)
+def test_call_ref_and_literal_preserve_strict_json_types(payload: Any) -> None:
+    """Both $ref lookups and literal arguments preserve strict JSON types in call steps."""
+    seen: list[dict[str, Any]] = []
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        seen.append(effects[0]["args"]["arguments"])
+        return {effects[0]["id"]: {"ok": True, "value": "ok"}}
+
+    with closing(open_db()) as conn:
+        _add_tool(conn, "echo")
+        _add_agent(
+            conn,
+            "c",
+            "call",
+            config={"tool": "echo", "arguments": {"from_ref": {"$ref": "$.v"}, "lit": payload}},
+        )
+        ticks = list(run_kernel(conn, agent_id="c", input_data={"v": payload}, sys_fn=fake_sys))
+
+    assert ticks[-1].status == "done"
+    assert len(seen) == 1
+    assert _strict_equal(seen[0]["from_ref"], payload)
+    assert _strict_equal(seen[0]["lit"], payload)
+
+
+def test_call_ref_nested_mix_defaults_missing_and_io_emit() -> None:
+    """Top-level $ref supports nested paths, defaults, null override, io.emit, and fails missing."""
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        eff = effects[0]
+        body = eff["args"]["arguments"] if eff["op"] == "py.call" else eff["args"]
+        seen.append((eff["op"], body))
+        return {eff["id"]: {"ok": True, "value": "ok"}}
+
+    with closing(open_db()) as conn:
+        _add_tool(conn, "echo")
+        _add_agent(
+            conn,
+            "mixed",
+            "call",
+            config={
+                "tool": "echo",
+                "arguments": {
+                    "text": {"$ref": "$.payload.items[1].text"},
+                    "present_null": {"$ref": "$.n", "default": "fallback"},
+                    "def_null": {"$ref": "$.missing_a", "default": None},
+                    "def_false": {"$ref": "$.missing_b", "default": False},
+                    "def_obj": {"$ref": "$.missing_c", "default": {"k": 1}},
+                    "lang": "en",
+                    "nested": {"inner": {"$ref": "$.nope"}},
+                },
+            },
+        )
+        _add_agent(
+            conn,
+            "emit_ref",
+            "call",
+            config={"op": "io.emit", "arguments": {"text": {"$ref": "$.msg"}, "tag": "t"}},
+        )
+        _add_agent(conn, "empty_args", "call", config={"tool": "echo", "arguments": {}})
+        _add_agent(
+            conn,
+            "missing_ref",
+            "call",
+            config={"tool": "echo", "arguments": {"x": {"$ref": "$.nope.here"}}},
+        )
+
+        data = {"payload": {"items": [{"text": "zero"}, {"text": "one"}]}, "n": None, "msg": "hi"}
+        for aid in ("mixed", "emit_ref", "empty_args"):
+            assert list(run_kernel(conn, agent_id=aid, input_data=data, sys_fn=fake_sys))[
+                -1
+            ].status == "done"
+
+        miss_calls = 0
+
+        def no_sys(_effects: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal miss_calls
+            miss_calls += 1
+            return {}
+
+        miss = list(run_kernel(conn, agent_id="missing_ref", input_data=data, sys_fn=no_sys))
+
+    assert seen[0] == (
+        "py.call",
+        {
+            "text": "one",
+            "present_null": None,
+            "def_null": None,
+            "def_false": False,
+            "def_obj": {"k": 1},
+            "lang": "en",
+            "nested": {"inner": {"$ref": "$.nope"}},
+        },
+    )
+    assert seen[0][1]["def_false"] is False
+    assert seen[1] == ("io.emit", {"text": "hi", "tag": "t"})
+    assert seen[2] == ("py.call", {})
+    assert miss_calls == 0
+    assert miss[-1].status == "failed"
+    assert '"x"' in miss[-1].tasks["t1"]["result"]["error"]
+    assert "$.nope.here" in miss[-1].tasks["t1"]["result"]["error"]
+
+
+@pytest.mark.parametrize(
+    "bad_arg",
+    [
+        {"$ref": None},
+        {"$ref": 123},
+        {"$ref": "draft"},
+        {"$ref": '$.a"b'},
+        {"$ref": "$.a\\b"},
+        {"$ref": "$."},
+        {"$ref": "$.a..b"},
+        {"$ref": "$.a[0"},
+        {"$ref": "$.a[]"},
+        {"$ref": "$.a[x]"},
+        {"$ref": "$.x", "extra": 1},
+    ],
+)
+def test_call_invalid_ref_caught_in_view_and_kernel(bad_arg: dict[str, Any]) -> None:
+    """definition_errors, agent_definition_errors, and bypassed run_kernel reject invalid $ref."""
+    calls: list[Any] = []
+    with closing(open_db()) as conn:
+        _add_tool(conn, "echo")
+        _add_agent(conn, "bad_call", "call", config={"tool": "echo", "arguments": {"a": bad_arg}})
+        _add_agent(conn, "wrap", "sequential")
+        _add_child(conn, "wrap", 0, "bad_call")
+
+        errs = conn.execute(
+            "SELECT kind, message FROM definition_errors WHERE entity_id = 'bad_call'"
+        ).fetchall()
+        assert [r["kind"] for r in errs] == ["call_invalid_config"]
+        scoped = conn.execute(
+            "SELECT kind, entity_id FROM agent_definition_errors WHERE root_agent_id = 'wrap'"
+        ).fetchall()
+        assert [(r["kind"], r["entity_id"]) for r in scoped] == [
+            ("call_invalid_config", "bad_call")
+        ]
+
+        ticks = list(
+            run_kernel(
+                conn,
+                agent_id="bad_call",
+                input_data={"x": 1},
+                sys_fn=lambda e: (calls.append(e), {})[1],
+            )
+        )
+    assert calls == []
+    assert ticks[-1].status == "failed"
+    assert "$ref" in ticks[-1].tasks["t1"]["result"]["error"]

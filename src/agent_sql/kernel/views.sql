@@ -367,6 +367,59 @@ UNION ALL
 
 SELECT
     'call_invalid_config' AS kind,
+    checked.agent_id AS entity_id,
+    checked.err AS message
+FROM (
+    SELECT
+        a.id AS agent_id,
+        CASE
+            WHEN EXISTS (
+                SELECT 1
+                FROM json_each(arg.value) AS rk
+                WHERE rk.key NOT IN ('$ref', 'default')
+            )
+                THEN 'call config.arguments.' || arg.key || ' $ref object only allows "$ref" and optional "default" keys'
+            -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+            WHEN COALESCE(json_type(arg.value, '$."$ref"'), '') != 'text'
+              OR (arg.value ->> '$."$ref"') NOT GLOB '$.*'
+              OR SUBSTR(arg.value ->> '$."$ref"', 3) = ''
+              OR SUBSTR(arg.value ->> '$."$ref"', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+                THEN 'call config.arguments.' || arg.key || ' $ref must be a safe JSON path starting with $.'
+            WHEN EXISTS (
+                SELECT 1
+                FROM json_each('["' || REPLACE(SUBSTR(arg.value ->> '$."$ref"', 3), '.', '","') || '"]') AS seg
+                WHERE seg.value = ''
+                   OR EXISTS (
+                       SELECT 1
+                       FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                       WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                          OR (part.key > 0 AND (
+                              LENGTH(part.value) < 2
+                              OR SUBSTR(part.value, -1) != ']'
+                              OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                          ))
+                   )
+            )
+                THEN 'call config.arguments.' || arg.key || ' $ref must be a safe JSON path starting with $.'
+        END AS err
+    FROM agents AS a
+    JOIN json_each(
+        CASE
+            WHEN a.kind = 'call'
+             AND json_type(a.config) = 'object'
+             AND json_type(a.config, '$.arguments') = 'object'
+                THEN a.config -> '$.arguments'
+        END
+    ) AS arg
+    WHERE arg.type = 'object'
+      AND json_type(arg.value, '$."$ref"') IS NOT NULL
+) AS checked
+WHERE checked.err IS NOT NULL
+
+UNION ALL
+
+SELECT
+    'call_invalid_config' AS kind,
     a.id AS entity_id,
     'unsupported call op: ' || COALESCE(a.config ->> '$.op', '') AS message
 FROM agents AS a

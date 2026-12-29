@@ -866,6 +866,77 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS resolved
     JOIN json_each(json_array(
         CASE
+            WHEN a.kind = 'call'
+             AND json_type(a.config) = 'object'
+             AND json_type(a.config, '$.arguments') = 'object'
+            THEN (
+                SELECT checked.err
+                FROM (
+                    SELECT
+                        arg.key AS arg_key,
+                        CASE
+                            WHEN EXISTS (
+                                SELECT 1
+                                FROM json_each(arg.value) AS rk
+                                WHERE rk.key NOT IN ('$ref', 'default')
+                            )
+                                THEN 'call config.arguments.' || arg.key || ' $ref object only allows "$ref" and optional "default" keys'
+                            -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                            WHEN COALESCE(json_type(arg.value, '$."$ref"'), '') != 'text'
+                              OR (arg.value ->> '$."$ref"') NOT GLOB '$.*'
+                              OR SUBSTR(arg.value ->> '$."$ref"', 3) = ''
+                              OR SUBSTR(arg.value ->> '$."$ref"', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
+                                THEN 'call config.arguments.' || arg.key || ' $ref must be a safe JSON path starting with $.'
+                            WHEN EXISTS (
+                                SELECT 1
+                                FROM json_each('["' || REPLACE(SUBSTR(arg.value ->> '$."$ref"', 3), '.', '","') || '"]') AS seg
+                                WHERE seg.value = ''
+                                   OR EXISTS (
+                                       SELECT 1
+                                       FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                       WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                          OR (part.key > 0 AND (
+                                              LENGTH(part.value) < 2
+                                              OR SUBSTR(part.value, -1) != ']'
+                                              OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                          ))
+                                   )
+                            )
+                                THEN 'call config.arguments.' || arg.key || ' $ref must be a safe JSON path starting with $.'
+                        END AS err
+                    FROM json_each(a.config -> '$.arguments') AS arg
+                    WHERE arg.type = 'object'
+                      AND json_type(arg.value, '$."$ref"') IS NOT NULL
+                ) AS checked
+                WHERE checked.err IS NOT NULL
+                ORDER BY checked.arg_key ASC
+                LIMIT 1
+            )
+        END
+    )) AS ref_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind = 'call'
+             AND json_type(a.config) = 'object'
+             AND json_type(a.config, '$.arguments') = 'object'
+             AND ref_err.value IS NULL
+            THEN (
+                SELECT 'call argument "' || arg.key || '" $ref path not found in input: ' || (arg.value ->> '$."$ref"')
+                FROM json_each(a.config -> '$.arguments') AS arg
+                WHERE arg.type = 'object'
+                  AND json_type(arg.value, '$."$ref"') IS NOT NULL
+                  AND json_type(
+                      w.contexts,
+                      '$.' || w.active_task || '.input' || SUBSTR(arg.value ->> '$."$ref"', 2)
+                  ) IS NULL
+                  AND json_type(arg.value, '$.default') IS NULL
+                ORDER BY arg.key ASC
+                LIMIT 1
+            )
+        END
+    )) AS ref_missing
+    JOIN json_each(json_array(
+        CASE
             WHEN json_type(a.config) != 'object'
                 THEN 'agent config must be a JSON object'
             WHEN json_type(a.config, '$.timeout_s') IS NOT NULL
@@ -890,6 +961,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
              AND json_type(a.config, '$.arguments') IS NOT NULL
              AND json_type(a.config, '$.arguments') != 'object'
                 THEN 'call config.arguments must be a JSON object'
+            WHEN ref_err.value IS NOT NULL
+                THEN ref_err.value
+            WHEN ref_missing.value IS NOT NULL
+                THEN ref_missing.value
             WHEN a.kind = 'call'
              AND json_type(a.config, '$.op') IS NOT NULL
              AND (
@@ -929,6 +1004,58 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS call_err
     JOIN json_each(json_array(
         CASE
+            WHEN call_err.value IS NULL
+             AND a.kind = 'call'
+             AND json_type(a.config, '$.arguments') = 'object'
+            THEN COALESCE((
+                SELECT json_group_object(
+                    arg.key,
+                    CASE
+                        WHEN arg.type = 'object' AND json_type(arg.value, '$."$ref"') IS NOT NULL THEN
+                            CASE
+                                WHEN json_type(
+                                    w.contexts,
+                                    '$.' || w.active_task || '.input' || SUBSTR(arg.value ->> '$."$ref"', 2)
+                                ) IS NOT NULL THEN
+                                    CASE json_type(
+                                        w.contexts,
+                                        '$.' || w.active_task || '.input' || SUBSTR(arg.value ->> '$."$ref"', 2)
+                                    )
+                                        WHEN 'object' THEN json(
+                                            w.contexts -> ('$.' || w.active_task || '.input' || SUBSTR(arg.value ->> '$."$ref"', 2))
+                                        )
+                                        WHEN 'array' THEN json(
+                                            w.contexts -> ('$.' || w.active_task || '.input' || SUBSTR(arg.value ->> '$."$ref"', 2))
+                                        )
+                                        WHEN 'true' THEN json('true')
+                                        WHEN 'false' THEN json('false')
+                                        ELSE w.contexts ->> ('$.' || w.active_task || '.input' || SUBSTR(arg.value ->> '$."$ref"', 2))
+                                    END
+                                ELSE
+                                    CASE json_type(arg.value, '$.default')
+                                        WHEN 'object' THEN json(arg.value -> '$.default')
+                                        WHEN 'array' THEN json(arg.value -> '$.default')
+                                        WHEN 'true' THEN json('true')
+                                        WHEN 'false' THEN json('false')
+                                        ELSE arg.value ->> '$.default'
+                                    END
+                            END
+                        ELSE
+                            CASE arg.type
+                                WHEN 'object' THEN json(arg.value)
+                                WHEN 'array' THEN json(arg.value)
+                                WHEN 'true' THEN json('true')
+                                WHEN 'false' THEN json('false')
+                                ELSE arg.value
+                            END
+                    END
+                )
+                FROM json_each(a.config -> '$.arguments') AS arg
+            ), '{}')
+        END
+    )) AS resolved_args
+    JOIN json_each(json_array(
+        CASE
             WHEN call_err.value IS NOT NULL THEN NULL
             WHEN a.kind = 'human' THEN json_object(
                 'prompt', CASE
@@ -943,7 +1070,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             )
             WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
                 WHEN json_type(a.config, '$.arguments') = 'object'
-                    THEN json(a.config -> '$.arguments')
+                    THEN json(resolved_args.value)
                 WHEN a.instruction != ''
                     THEN json_object('text', render(a.instruction, json(w.contexts -> ('$.' || w.active_task || '.input'))))
                 ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
@@ -953,7 +1080,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'name', resolved.value ->> '$.name',
                 'arguments', CASE
                     WHEN json_type(a.config, '$.arguments') = 'object'
-                        THEN json(a.config -> '$.arguments')
+                        THEN json(resolved_args.value)
                     ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
                 END
             )
