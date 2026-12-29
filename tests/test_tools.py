@@ -554,3 +554,44 @@ def test_run_agent_with_tools_persists_definitions_and_replays_identically(tmp_p
         )
 
     assert replayed == recorded
+
+
+@pytest.mark.parametrize("max_ticks", [10, 30])
+def test_tool_micro_steps_respect_max_ticks(max_ticks: int) -> None:
+    """tool_dispatch (max_ticks=10) and tool_collect (max_ticks=30) halt at limit."""
+
+    @tool
+    def echo(n: int) -> int:
+        return n
+
+    registry = make_py_call_handler([echo])
+    tool_calls = [
+        {
+            "id": f"c{i}",
+            "type": "function",
+            "function": {"name": "echo", "arguments": f'{{"n":{i}}}'},
+        }
+        for i in range(20)
+    ]
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for eff in effects:
+            if eff["op"] == "llm.chat":
+                out[eff["id"]] = {"ok": True, "value": {"content": None, "tool_calls": tool_calls}}
+            else:
+                out[eff["id"]] = registry(eff["args"])
+        return out
+
+    with closing(open_db()) as conn:
+        _seed_agent(conn)
+        registry.sync_to_db(conn, agent_id="assistant")
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', ?)",
+            (str(max_ticks),),
+        )
+        ticks = list(run_kernel(conn, agent_id="assistant", input_data={}, sys_fn=fake_sys))
+
+    assert ticks[-1].status == "limit"
+    # Matches sched semantics (test_max_ticks_stops_run_with_limit: max_ticks=3 -> tick=5).
+    assert ticks[-1].tick <= max_ticks + 2

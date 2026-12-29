@@ -542,8 +542,18 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         w.tick + 1,
         CASE WHEN dep_id.value IS NOT NULL THEN w.seq + 1 ELSE w.seq END,
         'running',
-        CASE WHEN more.value = 1 THEN 'llm_step' ELSE 'sched' END,
-        CASE WHEN more.value = 1 THEN w.active_task ELSE NULL END,
+        CASE
+            WHEN more.value = 1
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+                THEN 'llm_step'
+            ELSE 'sched'
+        END,
+        CASE
+            WHEN more.value = 1
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+                THEN w.active_task
+            ELSE NULL
+        END,
         CASE
             WHEN dep_id.value GLOB 't*' THEN json_set(
                 w.tasks,
@@ -780,15 +790,38 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (llm_step, tool_collect): micro-step inflight_calls[0] into a `tool` message.
-    -- Tool and sub-agent errors become tool messages so the LLM can recover; sub-agent contexts are pruned.
+    -- Tool and sub-agent errors become tool messages so the LLM can recover; sub-agent contexts
+    -- and consumed results are pruned (keeping task status for trace).
     SELECT
         w.tick + 1,
         w.seq,
         'running',
-        CASE WHEN more.value = 1 THEN 'llm_step' ELSE 'sched' END,
-        CASE WHEN more.value = 1 THEN w.active_task ELSE NULL END,
         CASE
+            WHEN more.value = 1
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+                THEN 'llm_step'
+            ELSE 'sched'
+        END,
+        CASE
+            WHEN more.value = 1
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+                THEN w.active_task
+            ELSE NULL
+        END,
+        CASE
+            WHEN more.value = 1 AND (item.value ->> '$.dep_id') GLOB 't*' THEN
+                json_set(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result', NULL)
             WHEN more.value = 1 THEN w.tasks
+            WHEN (item.value ->> '$.dep_id') GLOB 't*' THEN
+                json_remove(
+                    json_set(
+                        w.tasks,
+                        '$.' || w.active_task || '.status', 'ready',
+                        '$.' || w.active_task || '.waiting_on', json('[]'),
+                        '$.' || (item.value ->> '$.dep_id') || '.result', NULL
+                    ),
+                    '$.' || w.active_task || '.mode'
+                )
             ELSE
                 json_remove(
                     json_set(
@@ -1416,7 +1449,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             WHEN json_type(src.cond) != 'object'
                                 THEN 'condition must be a JSON object'
                             -- Separate WHEN short-circuits quotes/backslashes before json_each split.
-                            WHEN json_type(src.cond, '$.path') != 'text'
+                            WHEN COALESCE(json_type(src.cond, '$.path'), '') != 'text'
                               OR (src.cond ->> '$.path') NOT GLOB '$.*'
                               OR SUBSTR(src.cond ->> '$.path', 3) = ''
                               OR SUBSTR(src.cond ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
@@ -1437,7 +1470,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                    )
                             )
                                 THEN 'condition.path must be a safe JSON path starting with $.'
-                            WHEN json_type(src.cond, '$.op') != 'text'
+                            WHEN COALESCE(json_type(src.cond, '$.op'), '') != 'text'
                               OR (src.cond ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
                                 THEN 'unsupported condition.op: ' || COALESCE(src.cond ->> '$.op', '')
                             WHEN (src.cond ->> '$.op') IN ('=', '!=')
@@ -1654,7 +1687,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (step, waiting): capture finished child result into parent scope[output_key],
-    -- prune cold child contexts (keeping tasks.<child> for trace), and advance or halt.
+    -- prune cold child contexts and consumed child result (keeping task status for trace), and advance or halt.
     SELECT
         w.tick + 1,
         w.seq,
@@ -1674,7 +1707,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         WHEN 'true'   THEN json('true')
                         WHEN 'false'  THEN json('false')
                         ELSE w.tasks ->> ('$.' || child_tid.value || '.result')
-                    END
+                    END,
+                    '$.' || child_tid.value || '.result', NULL
                 )
             WHEN has_next.value = 1 THEN
                 json_set(
@@ -1682,7 +1716,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.status', 'ready',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
                     '$.' || w.active_task || '.pc',
-                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1
+                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.pc') AS INTEGER), 0) + 1,
+                    '$.' || child_tid.value || '.result', NULL
                 )
             WHEN loop_continue.value = 1 THEN
                 json_set(
@@ -1691,14 +1726,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.waiting_on', json('[]'),
                     '$.' || w.active_task || '.pc', 0,
                     '$.' || w.active_task || '.iter',
-                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.iter') AS INTEGER), 1) + 1
+                    COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.iter') AS INTEGER), 1) + 1,
+                    '$.' || child_tid.value || '.result', NULL
                 )
             ELSE
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'done',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', json(next_scope.value)
+                    '$.' || w.active_task || '.result', json(next_scope.value),
+                    '$.' || child_tid.value || '.result', NULL
                 )
         END,
         CASE
@@ -1835,11 +1872,19 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         CASE WHEN fanout_err.value IS NULL AND total_items.value > 0 THEN w.seq + 1 ELSE w.seq END,
         'running',
         CASE
-            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND has_more.value = 1 THEN 'fanout'
+            WHEN fanout_err.value IS NULL
+             AND total_items.value > 0
+             AND has_more.value = 1
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+                THEN 'fanout'
             ELSE 'sched'
         END,
         CASE
-            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND has_more.value = 1 THEN w.active_task
+            WHEN fanout_err.value IS NULL
+             AND total_items.value > 0
+             AND has_more.value = 1
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+                THEN w.active_task
             ELSE NULL
         END,
         CASE
@@ -2105,9 +2150,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (fanout, waiting): fail-fast cancel descendants on any failed child,
-    -- or ordered-join finished child results (array for map, scope merge for parallel)
-    -- and prune descendant contexts.
+    -- REDUCE (fanout, waiting): fail-fast cancel descendants on any failed child (stripping
+    -- their pending/completed effects), or ordered-join finished child results (array for map,
+    -- scope merge for parallel), and prune descendant contexts and consumed child results.
     SELECT
         w.tick + 1,
         w.seq,
@@ -2132,31 +2177,44 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                 ELSE w.tasks ->> ('$.' || failed_child.value || '.result')
                             END
                         )
-                        WHEN (t.value ->> '$.status') NOT IN ('done', 'failed', 'cancelled')
-                         AND EXISTS (
-                             WITH RECURSIVE anc(tid) AS (
-                                 SELECT t.value ->> '$.parent'
-                                 UNION ALL
-                                 SELECT w.tasks ->> ('$.' || anc.tid || '.parent')
-                                 FROM anc
-                                 WHERE anc.tid IS NOT NULL
-                                   AND (w.tasks ->> ('$.' || anc.tid || '.parent')) IS NOT NULL
-                             )
-                             SELECT 1 FROM anc WHERE anc.tid = w.active_task
-                         )
-                            THEN json_set(t.value, '$.status', 'cancelled', '$.waiting_on', json('[]'))
+                        WHEN EXISTS (
+                            WITH RECURSIVE anc(tid) AS (
+                                SELECT t.value ->> '$.parent'
+                                UNION ALL
+                                SELECT w.tasks ->> ('$.' || anc.tid || '.parent')
+                                FROM anc
+                                WHERE anc.tid IS NOT NULL
+                                  AND (w.tasks ->> ('$.' || anc.tid || '.parent')) IS NOT NULL
+                            )
+                            SELECT 1 FROM anc WHERE anc.tid = w.active_task
+                        ) THEN
+                            CASE
+                                WHEN (t.value ->> '$.status') NOT IN ('done', 'failed', 'cancelled')
+                                    THEN json_set(t.value, '$.status', 'cancelled', '$.waiting_on', json('[]'), '$.result', NULL)
+                                ELSE json_set(t.value, '$.result', NULL)
+                            END
                         ELSE json(t.value)
                     END
                 )
                 FROM json_each(w.tasks) AS t
             )
-            ELSE
-                json_set(
-                    w.tasks,
-                    '$.' || w.active_task || '.status', 'done',
-                    '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', json(next_result.value)
+            ELSE (
+                SELECT json_group_object(
+                    t.key,
+                    CASE
+                        WHEN t.key = w.active_task THEN json_set(
+                            t.value,
+                            '$.status', 'done',
+                            '$.waiting_on', json('[]'),
+                            '$.result', json(next_result.value)
+                        )
+                        WHEN (t.value ->> '$.parent') = w.active_task
+                            THEN json_set(t.value, '$.result', NULL)
+                        ELSE json(t.value)
+                    END
                 )
+                FROM json_each(w.tasks) AS t
+            )
         END,
         (
             SELECT jsonb_group_object(
@@ -2180,8 +2238,35 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 SELECT 1 FROM anc WHERE anc.tid = w.active_task
             )
         ),
-        w.pending,
-        w.completions,
+        CASE
+            WHEN failed_child.value IS NOT NULL AND json_array_length(cancelled_eids.value) > 0 THEN COALESCE((
+                SELECT json_group_array(json(p.value) ORDER BY p.key ASC)
+                FROM json_each(w.pending) AS p
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM json_each(cancelled_eids.value) AS ce WHERE ce.value = (p.value ->> '$.id')
+                )
+            ), '[]')
+            ELSE w.pending
+        END,
+        CASE
+            WHEN failed_child.value IS NOT NULL AND json_array_length(cancelled_eids.value) > 0 THEN COALESCE((
+                SELECT json_group_object(
+                    c_entry.key,
+                    CASE c_entry.type
+                        WHEN 'object' THEN json(c_entry.value)
+                        WHEN 'array'  THEN json(c_entry.value)
+                        WHEN 'true'   THEN json('true')
+                        WHEN 'false'  THEN json('false')
+                        ELSE c_entry.value
+                    END
+                )
+                FROM json_each(w.completions) AS c_entry
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM json_each(cancelled_eids.value) AS ce WHERE ce.value = c_entry.key
+                )
+            ), '{}')
+            ELSE w.completions
+        END,
         w.usage
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
@@ -2193,6 +2278,30 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         ORDER BY dep.key ASC
         LIMIT 1
     ))) AS failed_child
+    -- Collect effect ids owned by descendants being cancelled so they never execute or leak.
+    JOIN json_each(json_array(
+        CASE
+            WHEN failed_child.value IS NOT NULL THEN COALESCE((
+                SELECT json_group_array(DISTINCT dep.value)
+                FROM json_each(w.tasks) AS t
+                JOIN json_each(t.value -> '$.waiting_on') AS dep
+                WHERE (t.value ->> '$.status') NOT IN ('done', 'failed', 'cancelled')
+                  AND dep.value GLOB 'e*'
+                  AND EXISTS (
+                      WITH RECURSIVE anc(tid) AS (
+                          SELECT t.value ->> '$.parent'
+                          UNION ALL
+                          SELECT w.tasks ->> ('$.' || anc.tid || '.parent')
+                          FROM anc
+                          WHERE anc.tid IS NOT NULL
+                            AND (w.tasks ->> ('$.' || anc.tid || '.parent')) IS NOT NULL
+                      )
+                      SELECT 1 FROM anc WHERE anc.tid = w.active_task
+                  )
+            ), '[]')
+            ELSE '[]'
+        END
+    )) AS cancelled_eids
     JOIN json_each(json_array(
         CASE
             WHEN failed_child.value IS NOT NULL THEN '{}'

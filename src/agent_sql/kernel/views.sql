@@ -227,7 +227,7 @@ FROM (
             WHEN json_type(src.cond) != 'object'
                 THEN 'condition must be a JSON object'
             -- Separate WHEN short-circuits quotes/backslashes before json_each split.
-            WHEN json_type(src.cond, '$.path') != 'text'
+            WHEN COALESCE(json_type(src.cond, '$.path'), '') != 'text'
               OR (src.cond ->> '$.path') NOT GLOB '$.*'
               OR SUBSTR(src.cond ->> '$.path', 3) = ''
               OR SUBSTR(src.cond ->> '$.path', 3) GLOB '*[^]a-zA-Z0-9_.[-]*'
@@ -248,7 +248,7 @@ FROM (
                    )
             )
                 THEN 'condition.path must be a safe JSON path starting with $.'
-            WHEN json_type(src.cond, '$.op') != 'text'
+            WHEN COALESCE(json_type(src.cond, '$.op'), '') != 'text'
               OR (src.cond ->> '$.op') NOT IN ('=', '!=', '<', '<=', '>', '>=', 'exists', 'not_exists', 'in')
                 THEN 'unsupported condition.op: ' || COALESCE(src.cond ->> '$.op', '')
             WHEN (src.cond ->> '$.op') IN ('=', '!=')

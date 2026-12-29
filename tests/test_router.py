@@ -182,6 +182,10 @@ def test_router_nested_scope_pruning_and_fail_fast() -> None:
     [
         [],
         None,
+        {},
+        {"op": "=", "value": 1},
+        {"path": "$.x"},
+        {"op": "="},
         {"path": "$", "op": "exists"},
         {"path": "$.", "op": "exists"},
         {"path": "$.a[0", "op": "exists"},

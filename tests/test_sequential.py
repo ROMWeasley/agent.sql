@@ -166,10 +166,10 @@ def test_sequential_mixed_children_positions_scope_and_pruning() -> None:
     }
     assert last.tasks["t1"]["result"] == expected_scope
     assert last.contexts == {"t1": {"scope": expected_scope}}
-    # Child task rows remain in `tasks` with statuses/results intact for trace inspection.
+    # Child task rows remain in `tasks` with statuses intact; consumed results are cleared.
     child_statuses = {tid: t["status"] for tid, t in last.tasks.items() if tid != "t1"}
     assert list(child_statuses.values()) == ["done", "done", "done", "done"]
-    assert any(t["result"] == "final" for tid, t in last.tasks.items() if tid != "t1")
+    assert all(t["result"] is None for tid, t in last.tasks.items() if tid != "t1")
 
 
 @pytest.mark.parametrize(

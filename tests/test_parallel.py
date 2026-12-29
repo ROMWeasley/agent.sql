@@ -113,7 +113,13 @@ def test_parallel_single_batch_types_isolation_and_pruning() -> None:
     }
     assert len(child_statuses) == 5
     assert set(child_statuses.values()) == {"done"}
-    assert any(info["result"] == "ignored" for tid, info in last.tasks.items() if tid != "t1")
+    assert all(info["result"] is None for tid, info in last.tasks.items() if tid != "t1")
+    assert any(
+        info["result"] == "ignored"
+        for tick in ticks
+        for tid, info in tick.tasks.items()
+        if tid != "t1"
+    )
 
 
 def test_parallel_nested_multiturn_llm_and_sequential_composition() -> None:
@@ -434,3 +440,107 @@ def test_parallel_query_plan_jsonb_and_run_agent_persistence(tmp_path: Path) -> 
             (outcome.run_id,),
         ).fetchone()
         assert (row["status"], row["effect_count"]) == ("done", 2)
+
+
+def test_parallel_fail_fast_strips_cancelled_pending_and_completions() -> None:
+    """Fail-fast strips cancelled siblings' pending/completed effects, keeping outer ones."""
+    executed: list[tuple[str, str]] = []
+    llm_turn = 0
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal llm_turn
+        out: dict[str, Any] = {}
+        for eff in effects:
+            op = eff["op"]
+            if op == "llm.chat":
+                llm_turn += 1
+                if llm_turn == 1:
+                    out[eff["id"]] = {
+                        "ok": True,
+                        "value": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_par",
+                                    "type": "function",
+                                    "function": {"name": "par", "arguments": "{}"},
+                                },
+                                {
+                                    "id": "call_outer",
+                                    "type": "function",
+                                    "function": {"name": "io_outer", "arguments": "{}"},
+                                },
+                            ],
+                        },
+                    }
+                else:
+                    out[eff["id"]] = {"ok": True, "value": {"content": "parent recovered"}}
+            else:
+                name = eff["args"].get("name") or eff["args"].get("text", "")
+                executed.append((op, name))
+                if name == "fail_now":
+                    out[eff["id"]] = {"ok": False, "error": "sibling boom"}
+                else:
+                    out[eff["id"]] = {"ok": True, "value": f"ok:{name}"}
+        return out
+
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('py', 'python')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'slow_tool')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'io_outer')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'fail_now')")
+        _add_agent(conn, "root", "llm")
+        _add_agent(conn, "par", "parallel")
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('root', 'py', 'io_outer')"
+        )
+        conn.execute("INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('root', 'par')")
+
+        # Scenario 1: sibling queues py.call(slow_tool) while bad_child fails in pure SQL ($ref).
+        _add_agent(
+            conn, "ok_child", "call", config={"server": "py", "tool": "slow_tool"}, output_key="a"
+        )
+        _add_agent(
+            conn,
+            "bad_child",
+            "call",
+            config={"server": "py", "tool": "slow_tool", "arguments": {"x": {"$ref": "$.miss"}}},
+            output_key="b",
+        )
+        _add_child(conn, "par", 0, "ok_child")
+        _add_child(conn, "par", 1, "bad_child")
+        ticks = list(run_kernel(conn, agent_id="root", input_data={}, sys_fn=fake_sys))
+
+    assert ("py.call", "slow_tool") not in executed
+    assert ("py.call", "io_outer") in executed
+    assert ticks[-1].status == "done"
+    assert ticks[-1].completions == {}
+
+    # Scenario 2: sibling seq_a already has a settled completion while child_b fails via effect.
+    executed.clear()
+    llm_turn = 0
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('py', 'python')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'side_a')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'io_outer')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'fail_now')")
+        _add_agent(conn, "root", "llm")
+        _add_agent(conn, "par", "parallel")
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('root', 'py', 'io_outer')"
+        )
+        conn.execute("INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('root', 'par')")
+        _add_agent(conn, "seq_a", "sequential", output_key="a")
+        _add_agent(conn, "step_a", "call", config={"server": "py", "tool": "side_a"})
+        _add_agent(
+            conn, "child_b", "call", config={"server": "py", "tool": "fail_now"}, output_key="b"
+        )
+        _add_child(conn, "seq_a", 0, "step_a")
+        _add_child(conn, "par", 0, "seq_a")
+        _add_child(conn, "par", 1, "child_b")
+        ticks2 = list(run_kernel(conn, agent_id="root", input_data={}, sys_fn=fake_sys))
+
+    assert ticks2[-1].status == "done"
+    assert ticks2[-1].completions == {}

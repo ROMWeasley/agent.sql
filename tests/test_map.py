@@ -82,10 +82,7 @@ def test_map_single_batch_nested_paths_types_and_pruning() -> None:
     child_tasks = {tid: info for tid, info in last.tasks.items() if tid != "t1"}
     assert len(child_tasks) == len(items)
     assert {info["status"] for info in child_tasks.values()} == {"done"}
-    assert [
-        child_tasks[tid]["result"]
-        for tid in sorted(child_tasks, key=lambda k: child_tasks[k]["seq"])
-    ] == items
+    assert all(info["result"] is None for info in child_tasks.values())
 
 
 def test_map_custom_item_key_llm_and_nested_sequential() -> None:
@@ -395,3 +392,42 @@ def test_map_structure_errors_query_plan_and_run_agent(tmp_path: Path) -> None:
             (outcome.run_id,),
         ).fetchone()
         assert (row["status"], row["effect_count"]) == ("done", 2)
+
+
+def test_map_fanout_respects_max_ticks_and_prunes_child_results() -> None:
+    """Fanout micro-steps stop cleanly at max_ticks, and completed maps clear child results."""
+    with closing(open_db()) as conn:
+        _add_agent(conn, "m", "map", config={"over": "$.items"})
+        _add_agent(conn, "w", "call", config={"op": "io.emit"}, instruction="hi")
+        _add_child(conn, "m", 0, "w")
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', '5')")
+        ticks = list(
+            run_kernel(
+                conn,
+                agent_id="m",
+                input_data={"items": list(range(30))},
+                sys_fn=lambda _e: {},
+            )
+        )
+    assert ticks[-1].status == "limit"
+    assert ticks[-1].tick <= 6
+
+    big = "x" * 2000
+    with closing(open_db()) as conn:
+        _add_agent(conn, "m", "map", config={"over": "$.items"})
+        _add_agent(conn, "w", "call", config={"op": "io.emit"}, instruction="hi")
+        _add_child(conn, "m", 0, "w")
+        ticks = list(
+            run_kernel(
+                conn,
+                agent_id="m",
+                input_data={"items": list(range(5))},
+                sys_fn=lambda e: {eff["id"]: {"ok": True, "value": big} for eff in e},
+            )
+        )
+    last = ticks[-1]
+    assert last.status == "done"
+    assert last.tasks["t1"]["result"] == [big] * 5
+    assert all(info["result"] is None for tid, info in last.tasks.items() if tid != "t1")
+    # Only root t1 holds the 5 * 2 KB array; children do not duplicate it in hot `tasks`.
+    assert len(json.dumps(last.tasks)) < 12_000
