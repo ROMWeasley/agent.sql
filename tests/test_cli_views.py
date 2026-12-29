@@ -364,6 +364,7 @@ def test_public_package_exports() -> None:
         "Tick",
         "ToolRegistry",
         "connect_db",
+        "connect_readonly_db",
         "open_db",
         "register_google_model",
         "register_model",
@@ -582,3 +583,48 @@ def test_trace_timeline_isolates_run_local_effect_ids(tmp_path: Path) -> None:
         ).fetchone()
         assert t1["effect_summary"] == "e2 llm.chat -> ok"
         assert t2["effect_summary"] == "e2 llm.chat -> err"
+
+
+def test_readonly_cli_inspection_and_missing_db_guard(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """check/trace/runs open DBs read-only and fail without creating missing files."""
+    import sqlite3
+
+    from agent_sql.host.db import connect_readonly_db
+
+    missing = tmp_path / "does_not_exist.db"
+    for cmd in (["check"], ["trace"], ["runs"]):
+        rc = cli_main(["--db", str(missing), *cmd, "--no-color"])
+        assert rc == 1
+        assert "not found" in capsys.readouterr().err
+        assert not missing.exists()
+
+    uninit = tmp_path / "uninit.db"
+    with closing(sqlite3.connect(uninit)) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.commit()
+    with pytest.raises(RuntimeError, match="Unsupported schema version 0"):
+        connect_readonly_db(uninit)
+
+    ro_db = tmp_path / "readonly.db"
+    with closing(open_db(ro_db)) as conn:
+        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a', 'llm', 'gemini')")
+        conn.commit()
+    run_agent(
+        ro_db,
+        agent_id="a",
+        input_data={"prompt": "hi"},
+        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+        install_sigint=False,
+    )
+
+    ro_db.chmod(0o444)
+    try:
+        assert cli_main(["--db", str(ro_db), "check", "--no-color"]) == 0
+        assert cli_main(["--db", str(ro_db), "runs", "--no-color"]) == 0
+        assert cli_main(["--db", str(ro_db), "trace", "--no-color"]) == 0
+    finally:
+        ro_db.chmod(0o644)

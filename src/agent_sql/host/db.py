@@ -31,6 +31,33 @@ def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
     return conn
 
 
+def connect_readonly_db(path: str | Path) -> sqlite3.Connection:
+    """Open an existing file-backed DB in read-only mode without running DDL or creating files."""
+    if str(path) == ":memory:":
+        raise ValueError("connect_readonly_db requires a file-backed database path")
+    db_path = Path(path)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Database file not found: {path}")
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA temp_store = FILE")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version != SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Unsupported schema version {version} (expected {SCHEMA_VERSION})"
+            )
+        register_pure_udfs(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Apply pragmas and idempotently ensure the v2 schema and default settings exist."""
     _apply_pragmas(conn)

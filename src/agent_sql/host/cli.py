@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
-from agent_sql.host.db import open_db
+from agent_sql.host.db import connect_readonly_db, open_db
 from agent_sql.host.format import Style, format_stream_tick, print_runs, print_table, print_trace
 from agent_sql.host.runner import Tick, run_agent
 
@@ -96,7 +96,7 @@ def _cmd_sql(args: argparse.Namespace, style: Style) -> int:
 
 
 def _cmd_check(args: argparse.Namespace, style: Style) -> int:
-    with closing(open_db(args.db)) as conn:
+    with closing(connect_readonly_db(args.db)) as conn:
         errors = conn.execute(
             "SELECT kind, entity_id, message FROM definition_errors ORDER BY kind, entity_id"
         ).fetchall()
@@ -141,7 +141,7 @@ def _cmd_run(args: argparse.Namespace, err_style: Style) -> int:
     except KeyboardInterrupt:
         print(err_style.yellow("cancelled"), file=sys.stderr)
         return 130
-    except (ValueError, sqlite3.Error) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"{err_style.red('error')}: {exc}", file=sys.stderr)
         return 1
 
@@ -167,7 +167,7 @@ def _cmd_run(args: argparse.Namespace, err_style: Style) -> int:
 
 
 def _cmd_trace(args: argparse.Namespace, style: Style) -> int:
-    with closing(open_db(args.db)) as conn:
+    with closing(connect_readonly_db(args.db)) as conn:
         run_id = args.run_id
         if run_id is None:
             row = conn.execute("SELECT MAX(id) FROM runs").fetchone()
@@ -210,7 +210,7 @@ def _cmd_trace(args: argparse.Namespace, style: Style) -> int:
 
 
 def _cmd_runs(args: argparse.Namespace, style: Style) -> int:
-    with closing(open_db(args.db)) as conn:
+    with closing(connect_readonly_db(args.db)) as conn:
         rows = conn.execute(
             "SELECT * FROM run_summary ORDER BY run_id DESC LIMIT ?",
             (args.limit,),
@@ -292,7 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_trace(args, out_style)
         if args.command == "runs":
             return _cmd_runs(args, out_style)
-    except (ValueError, sqlite3.Error) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"{err_style.red('error')}: {exc}", file=sys.stderr)
         return 1
     return 2
