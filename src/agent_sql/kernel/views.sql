@@ -634,7 +634,7 @@ WHERE a.kind = 'call'
           END,
           ts.id ASC
       LIMIT 1
-  ) NOT IN ('python', 'sql')
+  ) NOT IN ('python', 'sql', 'mcp')
 
 UNION ALL
 
@@ -836,6 +836,99 @@ WHERE ts.kind = 'sql'
       json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
       OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
   )
+
+UNION ALL
+
+SELECT
+    'mcp_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'mcp tool_server config.command must be a non-empty array of non-empty strings' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'mcp'
+  AND (
+      json_type(ts.config) != 'object'
+      OR COALESCE(json_type(ts.config, '$.command'), '') != 'array'
+      OR json_array_length(
+          CASE WHEN json_type(ts.config, '$.command') = 'array' THEN ts.config -> '$.command' ELSE '[]' END
+      ) = 0
+      OR EXISTS (
+          SELECT 1
+          FROM json_each(
+              CASE WHEN json_type(ts.config, '$.command') = 'array' THEN ts.config -> '$.command' ELSE '[]' END
+          ) AS elem
+          WHERE elem.type != 'text'
+             OR elem.value = ''
+      )
+  )
+
+UNION ALL
+
+SELECT
+    'mcp_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'mcp tool_server config.cwd must be a non-empty string' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'mcp'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.cwd') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.cwd') != 'text'
+      OR (ts.config ->> '$.cwd') = ''
+  )
+
+UNION ALL
+
+SELECT
+    'mcp_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'mcp tool_server config.env_vars must be an array of uppercase env var names' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'mcp'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.env_vars') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.env_vars') != 'array'
+      OR EXISTS (
+          SELECT 1
+          FROM json_each(
+              CASE WHEN json_type(ts.config, '$.env_vars') = 'array' THEN ts.config -> '$.env_vars' ELSE '[]' END
+          ) AS elem
+          WHERE elem.type != 'text'
+             OR elem.value = ''
+             OR elem.value NOT GLOB '[A-Z_]*'
+             OR elem.value GLOB '*[^A-Z0-9_]*'
+      )
+  )
+
+UNION ALL
+
+SELECT
+    'mcp_server_invalid_config' AS kind,
+    ts.id AS entity_id,
+    'mcp tool_server config.timeout_s must be a positive number' AS message
+FROM tool_servers AS ts
+WHERE ts.kind = 'mcp'
+  AND json_type(ts.config) = 'object'
+  AND json_type(ts.config, '$.timeout_s') IS NOT NULL
+  AND (
+      json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
+      OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
+  )
+
+UNION ALL
+
+SELECT
+    'llm_duplicate_tool_name' AS kind,
+    a.id AS entity_id,
+    'llm agent binds duplicate tool name across multiple servers: ' || t.name AS message
+FROM agents AS a
+JOIN agent_tools AS at ON at.agent_id = a.id
+JOIN tools AS t
+  ON t.server_id = at.server_id
+ AND (at.tool_name IS NULL OR at.tool_name = t.name)
+WHERE a.kind = 'llm'
+GROUP BY a.id, t.name
+HAVING COUNT(DISTINCT t.server_id) > 1
 
 UNION ALL
 
@@ -1069,6 +1162,7 @@ JOIN definition_errors AS de
           'empty_tool_server_binding',
           'sql_tool_missing_body',
           'sql_server_invalid_config',
+          'mcp_server_invalid_config',
           'model_invalid_config'
       )
       AND EXISTS (
@@ -1134,7 +1228,7 @@ JOIN definition_errors AS de
       )
   )
   OR (
-      de.kind = 'sql_server_invalid_config'
+      de.kind IN ('sql_server_invalid_config', 'mcp_server_invalid_config')
       AND (
           EXISTS (
               SELECT 1

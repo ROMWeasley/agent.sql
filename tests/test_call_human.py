@@ -369,8 +369,6 @@ def test_call_and_human_errors_become_failed_without_spurious_sys_calls() -> Non
         return {effects[0]["id"]: {"ok": False, "error": "handler boom"}}
 
     with closing(open_db()) as conn:
-        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('mcp_srv', 'mcp')")
-        conn.execute("INSERT INTO tools (server_id, name) VALUES ('mcp_srv', 'q')")
         conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('python', 'python')")
         conn.execute("INSERT INTO tools (server_id, name) VALUES ('python', 'ok_tool')")
         _add_call_agent(conn, "bad_empty", {})
@@ -378,7 +376,6 @@ def test_call_and_human_errors_become_failed_without_spurious_sys_calls() -> Non
         _add_call_agent(conn, "bad_op", {"op": "evil.op"})
         _add_call_agent(conn, "bad_args", {"op": "io.emit", "arguments": [1, 2]})
         _add_call_agent(conn, "bad_tool", {"tool": "missing"})
-        _add_call_agent(conn, "bad_mcp", {"tool": "q"})
         _add_call_agent(conn, "bad_timeout", {"op": "io.emit", "timeout_s": 0})
         _add_human_agent(conn, "bad_human", config={"prompt": 123})
         _add_call_agent(conn, "handler_fail", {"tool": "ok_tool"})
@@ -389,7 +386,6 @@ def test_call_and_human_errors_become_failed_without_spurious_sys_calls() -> Non
             ("bad_op", "Unsupported call op"),
             ("bad_args", "must be a JSON object"),
             ("bad_tool", "Unknown tool"),
-            ("bad_mcp", "Unsupported tool server kind: mcp"),
             ("bad_timeout", "timeout_s must be a positive number"),
             ("bad_human", "prompt must be a string"),
         ):
@@ -463,7 +459,7 @@ def test_definition_errors_and_view_upgrade(tmp_path: Path) -> None:
         assert ("call_invalid_config", "c_timeout") in found
         assert ("call_unknown_tool", "c_unknown") in found
         assert ("call_ambiguous_tool", "c_ambig") in found
-        assert ("call_unsupported_tool_server", "c_mcp") in found
+        assert ("mcp_server_invalid_config", "mcp1") in found
         assert ("human_invalid_config", "h_prompt") in found
         assert ("human_invalid_config", "h_timeout") in found
 

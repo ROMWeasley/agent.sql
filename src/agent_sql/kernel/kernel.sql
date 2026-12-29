@@ -955,7 +955,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             THEN 'Ambiguous tool name (matches both tool and sub-agent): ' || COALESCE(tc.value ->> '$.function.name', '')
                         WHEN resolved.value IS NULL AND sub.id IS NULL
                             THEN 'Tool is not bound to this agent: ' || COALESCE(tc.value ->> '$.function.name', '')
-                        WHEN resolved.value IS NOT NULL AND (resolved.value ->> '$.server_kind') NOT IN ('python', 'sql')
+                        WHEN resolved.value IS NOT NULL AND (resolved.value ->> '$.server_kind') NOT IN ('python', 'sql', 'mcp')
                             THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
                         WHEN resolved.value IS NOT NULL
                          AND (resolved.value ->> '$.server_kind') = 'sql'
@@ -1003,6 +1003,31 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                     'sql', resolved.value ->> '$.body',
                                     'config', json(resolved.value -> '$.server_config'),
                                     'input_schema', json(resolved.value -> '$.input_schema'),
+                                    'arguments', json(parsed_args.value)
+                                )
+                            )
+                        WHEN (resolved.value ->> '$.server_kind') = 'mcp'
+                         AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
+                         AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN
+                            json_object(
+                                'id', dep_id.value,
+                                'op', 'mcp.call',
+                                'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
+                                'args', json_object(
+                                    'server', resolved.value ->> '$.server_id',
+                                    'name', resolved.value ->> '$.name',
+                                    'config', json(resolved.value -> '$.server_config'),
+                                    'arguments', json(parsed_args.value)
+                                )
+                            )
+                        WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN
+                            json_object(
+                                'id', dep_id.value,
+                                'op', 'mcp.call',
+                                'args', json_object(
+                                    'server', resolved.value ->> '$.server_id',
+                                    'name', resolved.value ->> '$.name',
+                                    'config', json(resolved.value -> '$.server_config'),
                                     'arguments', json(parsed_args.value)
                                 )
                             )
@@ -1063,7 +1088,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN 't' || (w.seq + 1)
             WHEN resolved.value IS NOT NULL
              AND (
-                 (resolved.value ->> '$.server_kind') = 'python'
+                 (resolved.value ->> '$.server_kind') IN ('python', 'mcp')
                  OR (
                      (resolved.value ->> '$.server_kind') = 'sql'
                      AND TRIM(COALESCE(resolved.value ->> '$.body', '')) != ''
@@ -1467,7 +1492,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN 'Ambiguous tool (specify config.server): ' || (a.config ->> '$.tool')
             WHEN a.kind = 'call'
              AND json_type(a.config, '$.tool') IS NOT NULL
-             AND (resolved.value ->> '$.server_kind') NOT IN ('python', 'sql')
+             AND (resolved.value ->> '$.server_kind') NOT IN ('python', 'sql', 'mcp')
                 THEN 'Unsupported tool server kind: ' || (resolved.value ->> '$.server_kind')
             WHEN a.kind = 'call'
              AND json_type(a.config, '$.tool') IS NOT NULL
@@ -1563,6 +1588,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
                 END
             )
+            WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN json_object(
+                'server', resolved.value ->> '$.server_id',
+                'name', resolved.value ->> '$.name',
+                'config', json(resolved.value -> '$.server_config'),
+                'arguments', CASE
+                    WHEN json_type(a.config, '$.arguments') = 'object'
+                        THEN json(resolved_args.value)
+                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                END
+            )
             ELSE json_object(
                 'server', resolved.value ->> '$.server_id',
                 'name', resolved.value ->> '$.name',
@@ -1583,16 +1618,20 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     WHEN a.kind = 'human' THEN 'human.ask'
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
                     WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN 'sql.query'
+                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'mcp.call'
                     ELSE 'py.call'
                 END,
                 'timeout_s', json(a.config -> '$.timeout_s'),
                 'args', json(eff_args.value)
             )
-            WHEN (resolved.value ->> '$.server_kind') = 'sql'
+            WHEN (resolved.value ->> '$.server_kind') IN ('sql', 'mcp')
              AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
              AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN json_object(
                 'id', 'e' || (w.seq + 1),
-                'op', 'sql.query',
+                'op', CASE
+                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'mcp.call'
+                    ELSE 'sql.query'
+                END,
                 'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
                 'args', json(eff_args.value)
             )
@@ -1602,6 +1641,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     WHEN a.kind = 'human' THEN 'human.ask'
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
                     WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN 'sql.query'
+                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'mcp.call'
                     ELSE 'py.call'
                 END,
                 'args', json(eff_args.value)
