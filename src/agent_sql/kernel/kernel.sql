@@ -316,7 +316,15 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
                 )
         END,
-        w.contexts,
+        CASE
+            WHEN cfg_err.value IS NULL AND max_turns.value IS NOT NULL THEN
+                jsonb_set(
+                    w.contexts,
+                    '$.' || w.active_task || '.messages',
+                    jsonb(windowed_msgs.value)
+                )
+            ELSE w.contexts
+        END,
         CASE
             WHEN cfg_err.value IS NULL THEN
                 json_insert(
@@ -354,8 +362,87 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                  OR CAST(a.config ->> '$.max_retries' AS INTEGER) < 0
              )
                 THEN 'llm config.max_retries must be a non-negative integer'
+            WHEN json_type(a.config, '$.max_turns') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.max_turns') != 'integer'
+                 OR CAST(a.config ->> '$.max_turns' AS INTEGER) <= 0
+             )
+                THEN 'llm config.max_turns must be a positive integer'
         END
     )) AS cfg_err
+    JOIN json_each(json_array(
+        COALESCE(
+            CASE
+                WHEN json_type(a.config) = 'object'
+                 AND json_type(a.config, '$.max_turns') = 'integer'
+                 AND CAST(a.config ->> '$.max_turns' AS INTEGER) > 0
+                    THEN CAST(a.config ->> '$.max_turns' AS INTEGER)
+            END,
+            (
+                SELECT CAST(s.value AS INTEGER)
+                FROM settings AS s
+                WHERE s.key = 'max_turns'
+                  AND s.value != ''
+                  AND s.value NOT GLOB '*[^0-9]*'
+                  AND CAST(s.value AS INTEGER) > 0
+            )
+        )
+    )) AS max_turns
+    -- Turn-aligned window: keep leading system messages, last max_turns atomic groups
+    -- (user+assistant pairs and assistant+tool* bundles), and pin the preceding user
+    -- message whenever the cut lands on assistant to avoid system->assistant sequences.
+    JOIN json_each(json_array(
+        CASE
+            WHEN cfg_err.value IS NOT NULL OR max_turns.value IS NULL
+                THEN json(w.contexts -> ('$.' || w.active_task || '.messages'))
+            ELSE COALESCE((
+                SELECT json_group_array(json(elem_val) ORDER BY idx ASC)
+                FROM (
+                    SELECT
+                        idx, elem_val, first_non_sys, grp, max_grp,
+                        CASE
+                            WHEN first_kept_role = 'assistant'
+                                THEN MAX(CASE WHEN role = 'user' AND idx < first_kept_idx THEN idx END) OVER ()
+                        END AS pinned_user_idx
+                    FROM (
+                        SELECT
+                            idx, elem_val, role, first_non_sys, grp, max_grp,
+                            MIN(CASE WHEN idx >= first_non_sys AND grp > max_grp - CAST(max_turns.value AS INTEGER) THEN idx END) OVER () AS first_kept_idx,
+                            FIRST_VALUE(role) OVER (
+                                ORDER BY CASE WHEN idx >= first_non_sys AND grp > max_grp - CAST(max_turns.value AS INTEGER) THEN 0 ELSE 1 END, idx
+                            ) AS first_kept_role
+                        FROM (
+                            SELECT
+                                idx, elem_val, role, first_non_sys, grp,
+                                MAX(CASE WHEN idx >= first_non_sys THEN grp END) OVER () AS max_grp
+                            FROM (
+                                SELECT
+                                    idx, elem_val, role, first_non_sys,
+                                    SUM(starts_turn) OVER (ORDER BY idx) AS grp
+                                FROM (
+                                    SELECT
+                                        CAST(e.key AS INTEGER) AS idx,
+                                        e.value AS elem_val,
+                                        e.value ->> '$.role' AS role,
+                                        MIN(CASE WHEN (e.value ->> '$.role') != 'system' THEN CAST(e.key AS INTEGER) END) OVER () AS first_non_sys,
+                                        CASE
+                                            WHEN (e.value ->> '$.role') = 'tool' THEN 0
+                                            WHEN (e.value ->> '$.role') = 'assistant'
+                                             AND LAG(e.value ->> '$.role') OVER (ORDER BY CAST(e.key AS INTEGER)) = 'user' THEN 0
+                                            ELSE 1
+                                        END AS starts_turn
+                                    FROM json_each(w.contexts -> ('$.' || w.active_task || '.messages')) AS e
+                                )
+                            )
+                        )
+                    )
+                )
+                WHERE (first_non_sys IS NULL OR idx < first_non_sys)
+                   OR grp > max_grp - CAST(max_turns.value AS INTEGER)
+                   OR (pinned_user_idx IS NOT NULL AND idx = pinned_user_idx)
+            ), '[]')
+        END
+    )) AS windowed_msgs
     LEFT JOIN models AS m
       ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
     JOIN json_each(json_array(COALESCE((
@@ -423,9 +510,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     'api_key_env', m.api_key_env,
                     'config', json(m.config)
                 ),
-                -- Wrap `contexts -> ...` in json() so SQLite embeds the array rather than
+                -- Wrap `windowed_msgs.value` in json() so SQLite embeds the array rather than
                 -- double-encoding it as a JSON string.
-                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages')),
+                'messages', json(windowed_msgs.value),
                 'tools', json(bound_tools.value)
             )
             WHEN m.id IS NOT NULL THEN json_object(
@@ -438,16 +525,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     'api_key_env', m.api_key_env,
                     'config', json(m.config)
                 ),
-                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages'))
+                'messages', json(windowed_msgs.value)
             )
             WHEN json_array_length(bound_tools.value) > 0 THEN json_object(
                 'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
-                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages')),
+                'messages', json(windowed_msgs.value),
                 'tools', json(bound_tools.value)
             )
             ELSE json_object(
                 'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
-                'messages', json(w.contexts -> ('$.' || w.active_task || '.messages'))
+                'messages', json(windowed_msgs.value)
             )
         END
     )) AS llm_args
@@ -1058,39 +1145,58 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(w.contexts -> ('$.' || w.active_task || '.inflight_calls[0]'))) AS item
     JOIN json_each(json_array(json_array_length(w.contexts, '$.' || w.active_task || '.inflight_calls') > 1)) AS more
     JOIN json_each(json_array(
+        CASE
+            WHEN (item.value ->> '$.dep_id') IS NULL THEN
+                '' || json_object('error', COALESCE(item.value ->> '$.error', 'tool call rejected'))
+            WHEN (item.value ->> '$.dep_id') GLOB 't*' THEN
+                CASE
+                    WHEN (w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.status')) = 'done' THEN
+                        CASE
+                            WHEN json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result') = 'text'
+                                THEN w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result')
+                            ELSE '' || COALESCE(w.tasks -> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'null')
+                        END
+                    WHEN json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result') = 'object'
+                     AND json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result.error') IS NOT NULL
+                        THEN '' || (w.tasks -> ('$.' || (item.value ->> '$.dep_id') || '.result'))
+                    ELSE '' || json_object(
+                        'error',
+                        COALESCE(w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'subagent failed')
+                    )
+                END
+            WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.ok') = 'true' THEN
+                CASE
+                    WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.value') = 'text'
+                        THEN w.completions ->> ('$.' || (item.value ->> '$.dep_id') || '.value')
+                    ELSE '' || COALESCE(w.completions -> ('$.' || (item.value ->> '$.dep_id') || '.value'), 'null')
+                END
+            ELSE
+                '' || json_object(
+                    'error',
+                    COALESCE(w.completions ->> ('$.' || (item.value ->> '$.dep_id') || '.error'), 'unknown tool error')
+                )
+        END
+    )) AS raw_content
+    JOIN json_each(json_array((
+        SELECT CAST(s.value AS INTEGER)
+        FROM settings AS s
+        WHERE s.key = 'max_tool_output_chars'
+          AND s.value != ''
+          AND s.value NOT GLOB '*[^0-9]*'
+          AND CAST(s.value AS INTEGER) > 0
+    ))) AS max_chars
+    JOIN json_each(json_array(
         json_object(
             'role', 'tool',
             'tool_call_id', item.value ->> '$.call_id',
             'content', CASE
-                WHEN (item.value ->> '$.dep_id') IS NULL THEN
-                    '' || json_object('error', COALESCE(item.value ->> '$.error', 'tool call rejected'))
-                WHEN (item.value ->> '$.dep_id') GLOB 't*' THEN
-                    CASE
-                        WHEN (w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.status')) = 'done' THEN
-                            CASE
-                                WHEN json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result') = 'text'
-                                    THEN w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result')
-                                ELSE '' || COALESCE(w.tasks -> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'null')
-                            END
-                        WHEN json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result') = 'object'
-                         AND json_type(w.tasks, '$.' || (item.value ->> '$.dep_id') || '.result.error') IS NOT NULL
-                            THEN '' || (w.tasks -> ('$.' || (item.value ->> '$.dep_id') || '.result'))
-                        ELSE '' || json_object(
-                            'error',
-                            COALESCE(w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'subagent failed')
-                        )
-                    END
-                WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.ok') = 'true' THEN
-                    CASE
-                        WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.value') = 'text'
-                            THEN w.completions ->> ('$.' || (item.value ->> '$.dep_id') || '.value')
-                        ELSE '' || COALESCE(w.completions -> ('$.' || (item.value ->> '$.dep_id') || '.value'), 'null')
-                    END
-                ELSE
-                    '' || json_object(
-                        'error',
-                        COALESCE(w.completions ->> ('$.' || (item.value ->> '$.dep_id') || '.error'), 'unknown tool error')
-                    )
+                WHEN max_chars.value IS NOT NULL
+                 AND LENGTH(raw_content.value) > CAST(max_chars.value AS INTEGER)
+                    THEN SUBSTR(raw_content.value, 1, CAST(max_chars.value AS INTEGER))
+                         || '... [truncated '
+                         || (LENGTH(raw_content.value) - CAST(max_chars.value AS INTEGER))
+                         || ' chars]'
+                ELSE raw_content.value
             END
         )
     )) AS tool_msg

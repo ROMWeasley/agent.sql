@@ -699,6 +699,21 @@ WHERE a.kind = 'llm'
 UNION ALL
 
 SELECT
+    'llm_invalid_config' AS kind,
+    a.id AS entity_id,
+    'llm config.max_turns must be a positive integer' AS message
+FROM agents AS a
+WHERE a.kind = 'llm'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.max_turns') IS NOT NULL
+  AND (
+      json_type(a.config, '$.max_turns') != 'integer'
+      OR CAST(a.config ->> '$.max_turns' AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
     'model_invalid_config' AS kind,
     m.id AS entity_id,
     'model config.timeout_s must be a positive number' AS message
@@ -939,6 +954,34 @@ SELECT
     'settings.max_world_bytes must be a positive integer' AS message
 FROM settings AS s
 WHERE s.key = 'max_world_bytes'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9]*'
+      OR CAST(s.value AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.max_tool_output_chars must be a positive integer' AS message
+FROM settings AS s
+WHERE s.key = 'max_tool_output_chars'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9]*'
+      OR CAST(s.value AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.max_turns must be a positive integer' AS message
+FROM settings AS s
+WHERE s.key = 'max_turns'
   AND (
       s.value = ''
       OR s.value GLOB '*[^0-9]*'
