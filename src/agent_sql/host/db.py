@@ -3,6 +3,8 @@
 import sqlite3
 from pathlib import Path
 
+from agent_sql.host.render import register_pure_udfs
+
 SCHEMA_VERSION = 2
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernel"
 
@@ -25,6 +27,7 @@ def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     _apply_pragmas(conn)
+    register_pure_udfs(conn)
     return conn
 
 

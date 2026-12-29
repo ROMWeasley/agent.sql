@@ -14,6 +14,7 @@ from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.llm import OpenAIChatHandler
 from agent_sql.host.batch import AsyncBatchExecutor
 from agent_sql.host.db import KERNEL_DIR, checkpoint_wal, connect_db, open_db
+from agent_sql.host.render import register_pure_udfs
 from agent_sql.host.sys import EffectHandler, SysDispatcher
 
 # Maps a batch of pending effect dicts to {effect_id: completion_dict}.
@@ -93,6 +94,7 @@ def run_kernel(
                     }
                 )
 
+        register_pure_udfs(conn)
         conn.create_function("sys", 1, _sys)
         cursor = conn.execute(
             load_kernel_sql(),

@@ -56,14 +56,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 't1', jsonb_object(
                     'input', jsonb(:input),
                     'messages', CASE
-                        WHEN a.instruction != ''
+                        WHEN instr.value != ''
                          AND json_type(:input, '$.prompt') = 'text'
                          AND (:input ->> '$.prompt') != '' THEN jsonb_array(
-                            jsonb_object('role', 'system', 'content', a.instruction),
+                            jsonb_object('role', 'system', 'content', instr.value),
                             jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
                         )
-                        WHEN a.instruction != '' THEN jsonb_array(
-                            jsonb_object('role', 'system', 'content', a.instruction)
+                        WHEN instr.value != '' THEN jsonb_array(
+                            jsonb_object('role', 'system', 'content', instr.value)
                         )
                         WHEN json_type(:input, '$.prompt') = 'text'
                          AND (:input ->> '$.prompt') != '' THEN jsonb_array(
@@ -88,6 +88,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         '{}',
         '{"tokens":0}'
     FROM agents AS a
+    JOIN json_each(json_array(
+        CASE WHEN a.kind = 'llm' AND a.instruction != '' THEN render(a.instruction, :input) ELSE '' END
+    )) AS instr
     WHERE a.id = :agent_id
 
     UNION ALL
@@ -541,14 +544,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             WHEN sub.kind = 'llm' THEN jsonb_object(
                                 'input', jsonb(parsed_args.value),
                                 'messages', CASE
-                                    WHEN sub.instruction != ''
+                                    WHEN sub_instr.value != ''
                                      AND json_type(parsed_args.value, '$.prompt') = 'text'
                                      AND (parsed_args.value ->> '$.prompt') != '' THEN jsonb_array(
-                                        jsonb_object('role', 'system', 'content', sub.instruction),
+                                        jsonb_object('role', 'system', 'content', sub_instr.value),
                                         jsonb_object('role', 'user', 'content', parsed_args.value ->> '$.prompt')
                                     )
-                                    WHEN sub.instruction != '' THEN jsonb_array(
-                                        jsonb_object('role', 'system', 'content', sub.instruction)
+                                    WHEN sub_instr.value != '' THEN jsonb_array(
+                                        jsonb_object('role', 'system', 'content', sub_instr.value)
                                     )
                                     WHEN json_type(parsed_args.value, '$.prompt') = 'text'
                                      AND (parsed_args.value ->> '$.prompt') != '' THEN jsonb_array(
@@ -649,6 +652,13 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN 'e' || (w.seq + 1)
         END
     )) AS dep_id
+    JOIN json_each(json_array(
+        CASE
+            WHEN dep_id.value GLOB 't*' AND sub.kind = 'llm' AND sub.instruction != ''
+                THEN render(sub.instruction, parsed_args.value)
+            ELSE ''
+        END
+    )) AS sub_instr
     WHERE w.status = 'running'
       AND w.phase = 'llm_step'
       AND (w.tasks ->> ('$.' || w.active_task || '.mode')) = 'tool_dispatch'
@@ -920,6 +930,38 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE
             WHEN call_err.value IS NOT NULL THEN NULL
+            WHEN a.kind = 'human' THEN json_object(
+                'prompt', CASE
+                    WHEN a.instruction != ''
+                        THEN render(a.instruction, json(w.contexts -> ('$.' || w.active_task || '.input')))
+                    WHEN json_type(a.config, '$.prompt') = 'text'
+                        THEN render(a.config ->> '$.prompt', json(w.contexts -> ('$.' || w.active_task || '.input')))
+                    WHEN json_type(w.contexts, '$.' || w.active_task || '.input.prompt') = 'text'
+                        THEN w.contexts ->> ('$.' || w.active_task || '.input.prompt')
+                    ELSE ''
+                END
+            )
+            WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
+                WHEN json_type(a.config, '$.arguments') = 'object'
+                    THEN json(a.config -> '$.arguments')
+                WHEN a.instruction != ''
+                    THEN json_object('text', render(a.instruction, json(w.contexts -> ('$.' || w.active_task || '.input'))))
+                ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+            END
+            ELSE json_object(
+                'server', resolved.value ->> '$.server_id',
+                'name', resolved.value ->> '$.name',
+                'arguments', CASE
+                    WHEN json_type(a.config, '$.arguments') = 'object'
+                        THEN json(a.config -> '$.arguments')
+                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                END
+            )
+        END
+    )) AS eff_args
+    JOIN json_each(json_array(
+        CASE
+            WHEN call_err.value IS NOT NULL THEN NULL
             WHEN json_type(a.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
                 'id', 'e' || (w.seq + 1),
                 'op', CASE
@@ -928,33 +970,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     ELSE 'py.call'
                 END,
                 'timeout_s', json(a.config -> '$.timeout_s'),
-                'args', CASE
-                    WHEN a.kind = 'human' THEN json_object(
-                        'prompt', CASE
-                            WHEN a.instruction != '' THEN a.instruction
-                            WHEN json_type(a.config, '$.prompt') = 'text' THEN a.config ->> '$.prompt'
-                            WHEN json_type(w.contexts, '$.' || w.active_task || '.input.prompt') = 'text'
-                                THEN w.contexts ->> ('$.' || w.active_task || '.input.prompt')
-                            ELSE ''
-                        END
-                    )
-                    WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
-                        WHEN json_type(a.config, '$.arguments') = 'object'
-                            THEN json(a.config -> '$.arguments')
-                        WHEN a.instruction != ''
-                            THEN json_object('text', a.instruction)
-                        ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                    END
-                    ELSE json_object(
-                        'server', resolved.value ->> '$.server_id',
-                        'name', resolved.value ->> '$.name',
-                        'arguments', CASE
-                            WHEN json_type(a.config, '$.arguments') = 'object'
-                                THEN json(a.config -> '$.arguments')
-                            ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                        END
-                    )
-                END
+                'args', json(eff_args.value)
             )
             ELSE json_object(
                 'id', 'e' || (w.seq + 1),
@@ -963,33 +979,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
                     ELSE 'py.call'
                 END,
-                'args', CASE
-                    WHEN a.kind = 'human' THEN json_object(
-                        'prompt', CASE
-                            WHEN a.instruction != '' THEN a.instruction
-                            WHEN json_type(a.config, '$.prompt') = 'text' THEN a.config ->> '$.prompt'
-                            WHEN json_type(w.contexts, '$.' || w.active_task || '.input.prompt') = 'text'
-                                THEN w.contexts ->> ('$.' || w.active_task || '.input.prompt')
-                            ELSE ''
-                        END
-                    )
-                    WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
-                        WHEN json_type(a.config, '$.arguments') = 'object'
-                            THEN json(a.config -> '$.arguments')
-                        WHEN a.instruction != ''
-                            THEN json_object('text', a.instruction)
-                        ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                    END
-                    ELSE json_object(
-                        'server', resolved.value ->> '$.server_id',
-                        'name', resolved.value ->> '$.name',
-                        'arguments', CASE
-                            WHEN json_type(a.config, '$.arguments') = 'object'
-                                THEN json(a.config -> '$.arguments')
-                            ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                        END
-                    )
-                END
+                'args', json(eff_args.value)
             )
         END
     )) AS eff_spec
@@ -1113,14 +1103,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         WHEN c.kind = 'llm' THEN jsonb_object(
                             'input', jsonb(w.contexts -> ('$.' || w.active_task || '.scope')),
                             'messages', CASE
-                                WHEN c.instruction != ''
+                                WHEN child_instr.value != ''
                                  AND json_type(w.contexts, '$.' || w.active_task || '.scope.prompt') = 'text'
                                  AND (w.contexts ->> ('$.' || w.active_task || '.scope.prompt')) != '' THEN jsonb_array(
-                                    jsonb_object('role', 'system', 'content', c.instruction),
+                                    jsonb_object('role', 'system', 'content', child_instr.value),
                                     jsonb_object('role', 'user', 'content', w.contexts ->> ('$.' || w.active_task || '.scope.prompt'))
                                 )
-                                WHEN c.instruction != '' THEN jsonb_array(
-                                    jsonb_object('role', 'system', 'content', c.instruction)
+                                WHEN child_instr.value != '' THEN jsonb_array(
+                                    jsonb_object('role', 'system', 'content', child_instr.value)
                                 )
                                 WHEN json_type(w.contexts, '$.' || w.active_task || '.scope.prompt') = 'text'
                                  AND (w.contexts ->> ('$.' || w.active_task || '.scope.prompt')) != '' THEN jsonb_array(
@@ -1379,6 +1369,13 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END
     )) AS next_edge
     LEFT JOIN agents AS c ON c.id = next_edge.value
+    JOIN json_each(json_array(
+        CASE
+            WHEN step_err.value IS NULL AND c.kind = 'llm' AND c.instruction != ''
+                THEN render(c.instruction, json(w.contexts -> ('$.' || w.active_task || '.scope')))
+            ELSE ''
+        END
+    )) AS child_instr
     WHERE w.status = 'running'
       AND w.phase = 'step'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
@@ -1643,14 +1640,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         WHEN c.kind = 'llm' THEN jsonb_object(
                             'input', jsonb(child_scope.value),
                             'messages', CASE
-                                WHEN c.instruction != ''
+                                WHEN child_instr.value != ''
                                  AND json_type(child_scope.value, '$.prompt') = 'text'
                                  AND (child_scope.value ->> '$.prompt') != '' THEN jsonb_array(
-                                    jsonb_object('role', 'system', 'content', c.instruction),
+                                    jsonb_object('role', 'system', 'content', child_instr.value),
                                     jsonb_object('role', 'user', 'content', child_scope.value ->> '$.prompt')
                                 )
-                                WHEN c.instruction != '' THEN jsonb_array(
-                                    jsonb_object('role', 'system', 'content', c.instruction)
+                                WHEN child_instr.value != '' THEN jsonb_array(
+                                    jsonb_object('role', 'system', 'content', child_instr.value)
                                 )
                                 WHEN json_type(child_scope.value, '$.prompt') = 'text'
                                  AND (child_scope.value ->> '$.prompt') != '' THEN jsonb_array(
@@ -1824,6 +1821,13 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             ELSE json(w.contexts -> ('$.' || w.active_task || '.scope'))
         END
     )) AS child_scope
+    JOIN json_each(json_array(
+        CASE
+            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND c.kind = 'llm' AND c.instruction != ''
+                THEN render(c.instruction, child_scope.value)
+            ELSE ''
+        END
+    )) AS child_instr
     WHERE w.status = 'running'
       AND w.phase = 'fanout'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
