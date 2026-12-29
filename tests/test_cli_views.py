@@ -444,12 +444,12 @@ def test_cli_entrypoints_help() -> None:
     assert "agent-sql" in proc_mod.stdout
 
 
-def test_schema_v2_tables_and_constraints() -> None:
-    """Schema v2 adds agent_children, agent_subagents, and trace.contexts with CHECK guards."""
+def test_schema_v3_tables_and_constraints() -> None:
+    """Schema v3 adds agent_children, agent_subagents, trace.contexts, and runs.messages guards."""
     import sqlite3
 
     with closing(open_db()) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         conn.execute("INSERT INTO agents (id, kind) VALUES ('parent', 'sequential')")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('child', 'llm')")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('sub', 'llm')")
@@ -485,6 +485,13 @@ def test_schema_v2_tables_and_constraints() -> None:
         run_id = int(
             conn.execute("INSERT INTO runs (agent_id) VALUES ('child') RETURNING id").fetchone()[0]
         )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO runs (agent_id, session_id) VALUES ('child', '')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO runs (agent_id, messages) VALUES ('child', '{}')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO runs (agent_id, messages) VALUES ('child', '{bad')")
+        conn.execute("INSERT INTO runs (agent_id, messages) VALUES ('child', '[]')")
         conn.execute(
             "INSERT INTO trace (run_id, tick, seq, status, phase, contexts)"
             " VALUES (?, 0, 1, 'running', 'sched', '{\"t1\":{}}')",

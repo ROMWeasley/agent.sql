@@ -1,4 +1,4 @@
--- Idempotent v2 schema applied on every open_db() call; safe against existing data
+-- Idempotent v3 schema applied on every open_db() call; safe against existing data
 -- because tables use IF NOT EXISTS and defaults use INSERT OR IGNORE.
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS agent_subagents (
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id    TEXT    NOT NULL REFERENCES agents(id),
-    session_id  TEXT,
+    session_id  TEXT    CHECK (session_id IS NULL OR session_id != ''),
     status      TEXT    NOT NULL DEFAULT 'running'
                 CHECK (status IN ('running', 'done', 'failed', 'limit', 'stuck', 'suspended', 'cancelled')),
     input       TEXT    NOT NULL DEFAULT '{}'
@@ -101,9 +101,14 @@ CREATE TABLE IF NOT EXISTS runs (
     result      TEXT    CHECK (result IS NULL OR json_valid(result)),
     usage       TEXT    NOT NULL DEFAULT '{"tokens":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"wall_ms":0}' CHECK (json_valid(usage)),
     definitions TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(definitions)),
+    messages    TEXT    CHECK (messages IS NULL OR (json_valid(messages) AND json_type(messages) = 'array')),
     started_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     finished_at TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_runs_session_agent
+    ON runs(session_id, agent_id, id DESC)
+    WHERE session_id IS NOT NULL;
 
 -- Durable effect journal written by sys() as each effect completes; powers idempotency and replay.
 CREATE TABLE IF NOT EXISTS effects (
@@ -141,4 +146,4 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('effect_timeout_s', '60');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('llm_max_retries', '0');
 
 -- Checked by host/db.py on open to fail fast on incompatible schema versions.
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

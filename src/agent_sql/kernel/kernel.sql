@@ -10,7 +10,7 @@
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
 --
--- Bound parameters: :agent_id (text), :input (JSON object text).
+-- Bound parameters: :agent_id (text), :input (JSON object text), :seed_messages (JSON array text).
 WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pending, completions, usage) AS (
     -- Tick 0: recursion anchor. Seed root task t1 from structured :input (prompt is optional).
     SELECT
@@ -55,22 +55,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHEN a.kind = 'llm' THEN jsonb_object(
                 't1', jsonb_object(
                     'input', jsonb(:input),
-                    'messages', CASE
-                        WHEN instr.value != ''
-                         AND json_type(:input, '$.prompt') = 'text'
-                         AND (:input ->> '$.prompt') != '' THEN jsonb_array(
-                            jsonb_object('role', 'system', 'content', instr.value),
-                            jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
-                        )
-                        WHEN instr.value != '' THEN jsonb_array(
-                            jsonb_object('role', 'system', 'content', instr.value)
-                        )
-                        WHEN json_type(:input, '$.prompt') = 'text'
-                         AND (:input ->> '$.prompt') != '' THEN jsonb_array(
-                            jsonb_object('role', 'user', 'content', :input ->> '$.prompt')
-                        )
-                        ELSE jsonb('[]')
-                    END
+                    'messages', jsonb(init_msgs.value)
                 )
             )
             WHEN a.kind IN ('sequential', 'router', 'loop', 'parallel', 'map') THEN jsonb_object(
@@ -91,6 +76,35 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE WHEN a.kind = 'llm' AND a.instruction != '' THEN render(a.instruction, :input) ELSE '' END
     )) AS instr
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind = 'llm' THEN COALESCE((
+                SELECT json_group_array(json(m.msg) ORDER BY m.grp ASC, m.ord ASC)
+                FROM (
+                    SELECT 0 AS grp, 0 AS ord, json_object('role', 'system', 'content', instr.value) AS msg
+                    WHERE instr.value != ''
+                    UNION ALL
+                    SELECT 1 AS grp, CAST(e.key AS INTEGER) AS ord, e.value AS msg
+                    FROM json_each(
+                        CASE
+                            WHEN :seed_messages IS NOT NULL
+                             AND json_valid(:seed_messages)
+                             AND json_type(:seed_messages) = 'array'
+                                THEN :seed_messages
+                            ELSE '[]'
+                        END
+                    ) AS e
+                    WHERE e.type = 'object'
+                      AND COALESCE(e.value ->> '$.role', '') != 'system'
+                    UNION ALL
+                    SELECT 2 AS grp, 0 AS ord, json_object('role', 'user', 'content', :input ->> '$.prompt') AS msg
+                    WHERE json_type(:input, '$.prompt') = 'text'
+                      AND (:input ->> '$.prompt') != ''
+                ) AS m
+            ), '[]')
+            ELSE '[]'
+        END
+    )) AS init_msgs
     WHERE a.id = :agent_id
 
     UNION ALL

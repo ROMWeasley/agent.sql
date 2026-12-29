@@ -54,11 +54,12 @@ def test_init_db_rejects_unsupported_user_version() -> None:
             init_db(conn)
 
 
-def test_init_db_rejects_v1_schema_version() -> None:
-    """init_db fails fast on schema v1 after bumping to v2."""
+@pytest.mark.parametrize("version", [1, 2])
+def test_init_db_rejects_old_schema_versions(version: int) -> None:
+    """init_db fails fast on older schema versions after bumping to v3."""
     with closing(sqlite3.connect(":memory:")) as conn:
-        conn.execute("PRAGMA user_version = 1")
-        with pytest.raises(RuntimeError, match="Unsupported schema version 1"):
+        conn.execute(f"PRAGMA user_version = {version}")
+        with pytest.raises(RuntimeError, match=f"Unsupported schema version {version}"):
             init_db(conn)
 
 
@@ -247,7 +248,7 @@ def test_kernel_streams_via_coroutine_without_temp_btree() -> None:
         explain_sql = "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql()))
         plan = conn.execute(
             explain_sql,
-            {"agent_id": "assistant", "input": '{"prompt":"hi"}'},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
         ).fetchall()
 
     top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
@@ -511,7 +512,11 @@ def test_contexts_stay_jsonb_blob_on_every_tick_across_tool_loop() -> None:
         conn.create_function("sys", 1, fake_sys)
         rows = conn.execute(
             probe_sql,
-            {"agent_id": "assistant", "input": json.dumps({"prompt": "go"})},
+            {
+                "agent_id": "assistant",
+                "input": json.dumps({"prompt": "go"}),
+                "seed_messages": "[]",
+            },
         ).fetchall()
 
     assert len(rows) > 8

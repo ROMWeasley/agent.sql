@@ -176,7 +176,7 @@ def test_kernel_resolves_default_model_keeps_coroutine_and_preserves_thought_sig
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "assistant", "input": '{"prompt":"hi"}'},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level

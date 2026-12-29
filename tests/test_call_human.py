@@ -502,14 +502,16 @@ def test_call_and_human_keep_coroutine_plan_and_jsonb_contexts() -> None:
         for agent_id in ("emitter", "asker"):
             plan = conn.execute(
                 "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-                {"agent_id": agent_id, "input": "{}"},
+                {"agent_id": agent_id, "input": "{}", "seed_messages": "[]"},
             ).fetchall()
             top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
             assert "CO-ROUTINE" in top_level
             assert "USE TEMP B-TREE" not in top_level
             assert "MATERIALIZE" not in top_level
 
-            rows = conn.execute(probe_sql, {"agent_id": agent_id, "input": "{}"}).fetchall()
+            rows = conn.execute(
+                probe_sql, {"agent_id": agent_id, "input": "{}", "seed_messages": "[]"}
+            ).fetchall()
             assert len(rows) == 8
             assert all(r["ctx_type"] == "blob" for r in rows)
             assert all("messages" not in json.loads(r["ctx"])["t1"] for r in rows)

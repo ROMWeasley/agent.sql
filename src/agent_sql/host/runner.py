@@ -4,7 +4,7 @@ import json
 import signal
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,16 +64,28 @@ def run_kernel(
     *,
     agent_id: str,
     input_data: dict[str, Any] | None = None,
+    seed_messages: Sequence[dict[str, Any]] | None = None,
     sys_fn: SysFn,
 ) -> Iterator[Tick]:
     """Low-level CTE streamer on one connection; writes no runs or trace rows.
 
-    Validates `input_data` eagerly and wraps `sys_fn` so exceptions become error completions.
+    Validates `input_data` and `seed_messages` eagerly and wraps `sys_fn` so exceptions
+    become error completions.
     """
     payload = {} if input_data is None else input_data
     if not isinstance(payload, dict):
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
     input_json = json.dumps(payload, allow_nan=False)
+    if seed_messages is None:
+        seed_messages_json = "[]"
+    else:
+        if (
+            isinstance(seed_messages, (str, bytes))
+            or not isinstance(seed_messages, Sequence)
+            or not all(isinstance(msg, dict) for msg in seed_messages)
+        ):
+            raise TypeError("seed_messages must be a sequence of message dicts")
+        seed_messages_json = json.dumps(list(seed_messages), allow_nan=False)
 
     def _stream() -> Iterator[Tick]:
         # An uncaught exception in a Python UDF aborts the SQLite query, so convert any
@@ -99,7 +111,11 @@ def run_kernel(
         conn.create_function("sys", 1, _sys)
         cursor = conn.execute(
             load_kernel_sql(),
-            {"agent_id": agent_id, "input": input_json},
+            {
+                "agent_id": agent_id,
+                "input": input_json,
+                "seed_messages": seed_messages_json,
+            },
         )
         yielded = False
         try:
@@ -185,6 +201,8 @@ def run_agent(
     payload = {} if input_data is None else input_data
     if not isinstance(payload, dict):
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
+    if session_id is not None and (not isinstance(session_id, str) or not session_id):
+        raise ValueError("session_id must be a non-empty string")
     input_json = json.dumps(payload, allow_nan=False)
 
     executor = AsyncBatchExecutor()
@@ -227,6 +245,10 @@ def run_agent(
                 writer.rollback()
                 raise ValueError(f"Unknown agent: {agent_id}")
             run_id = int(start_row["id"])
+            raw_session_msgs = start_row["session_messages"]
+            session_messages: list[dict[str, Any]] = (
+                json.loads(raw_session_msgs) if raw_session_msgs else []
+            )
             writer.commit()
 
             trace_row = writer.execute(
@@ -271,6 +293,7 @@ def run_agent(
                         kernel_conn,
                         agent_id=agent_id,
                         input_data=payload,
+                        seed_messages=session_messages,
                         sys_fn=dispatcher,
                     )
                 ) as stream:
@@ -332,6 +355,7 @@ def run_agent(
                                 "wall_ms": 0,
                             }
                         ),
+                        "messages": None,
                     },
                 )
                 writer.commit()
@@ -345,6 +369,13 @@ def run_agent(
                 raise RuntimeError(f"Kernel produced no ticks for run {run_id}")
 
             t1_result = last_tick.tasks.get("t1", {}).get("result")
+            t1_ctx = last_tick.contexts.get("t1", {})
+            t1_messages = t1_ctx.get("messages") if isinstance(t1_ctx, dict) else None
+            messages_json = (
+                json.dumps(t1_messages, allow_nan=False)
+                if isinstance(t1_messages, list)
+                else None
+            )
             writer.execute(
                 load_sql("finish.sql"),
                 {
@@ -352,6 +383,7 @@ def run_agent(
                     "status": last_tick.status,
                     "result": json.dumps(t1_result) if t1_result is not None else None,
                     "usage": json.dumps(last_tick.usage),
+                    "messages": messages_json,
                 },
             )
             writer.commit()

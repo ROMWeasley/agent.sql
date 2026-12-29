@@ -543,7 +543,7 @@ def test_validation_views_and_coroutine_plan_for_sql_tools() -> None:
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "l_ok", "input": "{}"},
+            {"agent_id": "l_ok", "input": "{}", "seed_messages": "[]"},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level

@@ -359,7 +359,11 @@ def test_map_structure_errors_query_plan_and_run_agent(tmp_path: Path) -> None:
         base_sql = load_kernel_sql()
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "m", "input": json.dumps({"items": ["a", "b"]})},
+            {
+                "agent_id": "m",
+                "input": json.dumps({"items": ["a", "b"]}),
+                "seed_messages": "[]",
+            },
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -373,7 +377,9 @@ def test_map_structure_errors_query_plan_and_run_agent(tmp_path: Path) -> None:
         for inp in [{"items": []}, {"items": ["a", "b"]}]:
             assert all(
                 r["ctx_type"] == "blob"
-                for r in conn.execute(probe, {"agent_id": "m", "input": json.dumps(inp)}).fetchall()
+                for r in conn.execute(
+                    probe, {"agent_id": "m", "input": json.dumps(inp), "seed_messages": "[]"}
+                ).fetchall()
             )
 
     outcome = run_agent(

@@ -283,7 +283,7 @@ def test_router_structure_errors_coroutine_and_run_agent(tmp_path: Path) -> None
         base_sql = load_kernel_sql()
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "r", "input": '{"flag":true}'},
+            {"agent_id": "r", "input": '{"flag":true}', "seed_messages": "[]"},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -296,7 +296,9 @@ def test_router_structure_errors_coroutine_and_run_agent(tmp_path: Path) -> None
         probe = base_sql.replace(outer, "SELECT typeof(contexts) AS ctx_type FROM world;")
         assert all(
             r["ctx_type"] == "blob"
-            for r in conn.execute(probe, {"agent_id": "r", "input": '{"flag":true}'}).fetchall()
+            for r in conn.execute(
+                probe, {"agent_id": "r", "input": '{"flag":true}', "seed_messages": "[]"}
+            ).fetchall()
         )
 
     outcome = run_agent(

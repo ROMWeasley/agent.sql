@@ -64,11 +64,32 @@ SELECT
                 WHERE at.agent_id = a.id
             ) AS bt
             WHERE bt.rn = 1
-        ), '[]'))
+        ), '[]')),
+        'session_messages', json(prior.value)
     )
 FROM agents AS a
 LEFT JOIN models AS m
   ON a.kind = 'llm'
  AND m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+JOIN json_each(json_array(
+    CASE
+        WHEN :session_id IS NOT NULL AND a.kind = 'llm' THEN COALESCE((
+            SELECT COALESCE((
+                SELECT json_group_array(json(e.value) ORDER BY CAST(e.key AS INTEGER) ASC)
+                FROM json_each(prev.messages) AS e
+                WHERE e.type = 'object'
+                  AND COALESCE(e.value ->> '$.role', '') != 'system'
+            ), '[]')
+            FROM runs AS prev
+            WHERE prev.session_id = :session_id
+              AND prev.agent_id = a.id
+              AND prev.status = 'done'
+              AND prev.messages IS NOT NULL
+            ORDER BY prev.id DESC
+            LIMIT 1
+        ), '[]')
+        ELSE '[]'
+    END
+)) AS prior
 WHERE a.id = :agent_id
-RETURNING id;
+RETURNING id, json(definitions -> '$.session_messages') AS session_messages;

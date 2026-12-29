@@ -254,14 +254,16 @@ def test_render_keeps_coroutine_plan_and_jsonb_contexts() -> None:
         )
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "pipe", "input": '{"topic":"sql"}'},
+            {"agent_id": "pipe", "input": '{"topic":"sql"}', "seed_messages": "[]"},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
         assert "USE TEMP B-TREE" not in top_level
         assert "MATERIALIZE" not in top_level
 
-        rows = conn.execute(probe, {"agent_id": "pipe", "input": '{"topic":"sql"}'}).fetchall()
+        rows = conn.execute(
+            probe, {"agent_id": "pipe", "input": '{"topic":"sql"}', "seed_messages": "[]"}
+        ).fetchall()
         assert all(r["ctx_type"] == "blob" for r in rows)
         assert rows[-1]["status"] == "done"
 
@@ -611,12 +613,14 @@ def test_map_call_ref_router_loop_and_query_plan() -> None:
         )
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "root", "input": payload},
+            {"agent_id": "root", "input": payload, "seed_messages": "[]"},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
         assert "USE TEMP B-TREE" not in top_level
         assert "MATERIALIZE" not in top_level
-        rows = conn.execute(probe, {"agent_id": "root", "input": payload}).fetchall()
+        rows = conn.execute(
+            probe, {"agent_id": "root", "input": payload, "seed_messages": "[]"}
+        ).fetchall()
         assert all(r["ctx_type"] == "blob" for r in rows)
         assert rows[-1]["status"] == "done"
