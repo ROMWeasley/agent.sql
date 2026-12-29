@@ -75,7 +75,7 @@ A call stack can only express one thread of execution, but parallel sub-agents n
   },
   "pending":     [],
   "completions": {},
-  "usage":       {"tokens": 5123}
+  "usage":       {"tokens": 5123, "input_tokens": 4100, "output_tokens": 1023, "cost_usd": 0.012, "wall_ms": 1840}
 }
 ```
 
@@ -141,8 +141,8 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 
 | Table | Purpose |
 |---|---|
-| `settings` | key/value: `max_ticks`, `trace_level`, default model, `effect_timeout_s`, `llm_max_retries`, limits |
-| `models` | provider, model name, base URL, `api_key_env` (the *name* of an env var; secrets never go into the DB) |
+| `settings` | key/value: `max_ticks`, `max_world_bytes`, `max_tool_output_chars`, `max_tokens`, `max_cost_usd`, `max_wall_ms`, `max_turns`, `trace_level`, default model, `effect_timeout_s`, `llm_max_retries` |
+| `models` | provider, model name, base URL, `api_key_env` (the *name* of an env var; secrets never go into the DB), `config` (incl. `timeout_s`, `input_cost_per_1m`, `output_cost_per_1m`) |
 | `tool_servers` | where tools come from: `python`, `mcp`, `sql` |
 | `tools` | tool catalog, one row per tool: name, description, JSON schema, optional SQL body |
 | `agents` | `id`, `kind`, `model_id`, `instruction`, `output_key`, `description`, `input_schema`, `config` (JSON) |
@@ -150,7 +150,7 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` (`model_invalid_config`), invalid `llm` `max_retries` (`llm_invalid_config`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, invalid `sql` server configs `sql_server_invalid_config`, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, invalid `sql` server configs `sql_server_invalid_config`, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
 
 **Runtime:**
 
@@ -185,7 +185,7 @@ Agents are built from a small set of building blocks, borrowed from Google ADK:
 
 Any agent can also be used as a tool by an `llm` agent (using its `description` and optional `input_schema`). The tool arguments become the child's input, and its result goes back to the model as the tool result. When the model calls three sub-agents in one turn, three tasks run in parallel. So 0, 1 or *n* sub-agents can come either from the model (dynamic) or from `parallel` / `map` (static). Internally, the 8 kinds lower to 4 kernel engines so `kernel.sql` stays compact: `llm`, `call` (also handles `human` via `human.ask` and deliberate outputs via the built-in `io.emit` op), `step` (`sequential`/`router`/`loop` via `pc`, `iter`, `condition`, `max_iterations` and all vs first-match), and `fanout` (`parallel`/`map` sharing one-by-one spawning and join).
 
-**`llm` retry configuration (`agents.config.max_retries`).** Optional non-negative integer overriding `settings.llm_max_retries` (default `0`, including explicit `0`). On any `llm.chat` completion with `ok != true` and `error != "cancelled"`, if the task's `retries` count is below `max_retries`, `kernel.sql` increments `retries`, leaves `contexts` and `usage` untouched, and resets the task to `ready` so the next dispatch allocates a fresh `e<seq>` effect id with the same `messages` and `tools`. A successful `llm.chat` turn (either `done` or entering `tool_dispatch`) clears `retries` so the cap applies per turn inside multi-turn ReAct loops. Invalid values are rejected by `definition_errors` (`llm_invalid_config` / `invalid_setting`) and fail cleanly in `llm_step` with zero `sys()` calls.
+**`llm` retry and window configuration (`agents.config.max_retries`, `agents.config.max_turns`).** Optional non-negative integer `max_retries` overrides `settings.llm_max_retries` (default `0`, including explicit `0`). On any `llm.chat` completion with `ok != true` and `error != "cancelled"`, if the task's `retries` count is below `max_retries`, `kernel.sql` increments `retries`, leaves `contexts` and `usage` untouched, and resets the task to `ready` so the next dispatch allocates a fresh `e<seq>` effect id with the same `messages` and `tools`. A successful `llm.chat` turn (either `done` or entering `tool_dispatch`) clears `retries` so the cap applies per turn inside multi-turn ReAct loops, and accumulates `tokens`, `input_tokens`, `output_tokens`, and `cost_usd` (from `models.config.input_cost_per_1m` / `output_cost_per_1m`, rounded to 10 decimals). Optional positive integer `max_turns` overrides `settings.max_turns` (unset by default) to trim `contexts[task].messages` in place before each `llm.chat` dispatch. Invalid values are rejected by `definition_errors` (`llm_invalid_config` / `invalid_setting`) and fail cleanly in `llm_step` with zero `sys()` calls.
 
 **`call` and `human` configuration (`agents.config`).** Both lower to `phase = 'call_step'` and accept an optional positive numeric `timeout_s`:
 
@@ -282,10 +282,9 @@ The main trap is large fan-out: with $n$ tasks, roughly $n$ ticks copy a world t
 
 Guards that keep the process from falling over:
 
-- `max_ticks` in the recursive `WHERE`, so a runaway loop ends cleanly with status `limit` instead of running forever.
-- Budgets (tokens, cost, wall time) checked in REDUCE.
-- A hard cap on the world size. If it is exceeded, the run fails with a clear error.
-- A turn-aligned message window per task (drops old turns without splitting an assistant `tool_calls` message from its `tool` results).
+- **Default safety caps** (seeded in `schema.sql`): `max_ticks` (`200`, ends `status = 'limit'`), `max_world_bytes` (`4194304`, ends `status = 'failed'` with `t1.result.error = 'World size limit exceeded (...)'`; checked in `sched` using O(1) `LENGTH(w.contexts)` on `JSONB` and guarding micro-steps in `tool_dispatch`, `tool_collect`, and `fanout`), and `max_tool_output_chars` (`16000`, truncates tool and sub-agent output in `tool_collect` with `... [truncated N chars]` before entering `messages`).
+- **Opt-in budget caps** (unset by default in `settings`, all end `status = 'limit'` with a structured `t1.result.limit` object): `max_tokens`, `max_cost_usd` (computed from `models.config.input_cost_per_1m` / `output_cost_per_1m` using OpenAI `prompt_tokens`/`completion_tokens` or `input_tokens`/`output_tokens`), and `max_wall_ms` (deterministic `wall_ms` accumulated in `effect` as the sum of `MAX(meta.ms)` per parallel batch). On `sched`, priority is `t1 failed` → `world_bytes` → `t1 done` → `max_ticks` → `max_tokens` → `max_cost_usd` → `max_wall_ms`.
+- **Turn-aligned message window** (opt-in via `agents.config.max_turns` overriding `settings.max_turns`): evaluated in pure SQL before each `llm.chat` dispatch and applied in place to `contexts[task].messages`. Keeps leading `system` messages and the last `max_turns` atomic groups (`user`+`assistant` pairs and `assistant`+`tool*` bundles, never splitting tool calls from their replies), and pins the preceding `user` message whenever the cut lands on `assistant` to preserve the active prompt inside multi-step ReAct loops and avoid `system -> assistant` sequences.
 - `PRAGMA temp_store = FILE`, so anything SQLite materializes spills to disk instead of RAM.
 - `conn.interrupt()` on Ctrl-C, plus cancelling active asyncio handler tasks and any blocking `human.ask` (since `conn.interrupt()` does not abort an in-flight Python UDF).
 
