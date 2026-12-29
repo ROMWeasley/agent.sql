@@ -12,6 +12,7 @@ from typing import Any
 
 from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.llm import OpenAIChatHandler
+from agent_sql.handlers.mcp import McpToolHandler
 from agent_sql.handlers.sql_tool import DEFAULT_TIMEOUT_S, SqlToolHandler
 from agent_sql.host.batch import AsyncBatchExecutor
 from agent_sql.host.db import KERNEL_DIR, checkpoint_wal, connect_db, open_db
@@ -162,8 +163,9 @@ def _build_handlers(
     db_path: Path | str,
     timeout_s: float,
     cancel_event: threading.Event,
-) -> dict[str, EffectHandler]:
-    """Combine default live handlers (`llm.chat`, `sql.query`, `io.emit`, `human.ask`)."""
+) -> tuple[dict[str, EffectHandler], McpToolHandler | None]:
+    """Combine default live handlers (`llm.chat`, `sql.query`, `mcp.call`, `io.emit`, `human`)."""
+    mcp_handler: McpToolHandler | None = None
     merged: dict[str, EffectHandler] = {
         "llm.chat": OpenAIChatHandler(timeout_s=timeout_s, cancel_event=cancel_event),
         "sql.query": SqlToolHandler(
@@ -174,9 +176,12 @@ def _build_handlers(
         "io.emit": IoEmitHandler(),
         "human.ask": HumanAskHandler(cancel_event=cancel_event),
     }
+    if overrides is None or "mcp.call" not in overrides:
+        mcp_handler = McpToolHandler(timeout_s=timeout_s, cancel_event=cancel_event)
+        merged["mcp.call"] = mcp_handler
     if overrides is not None:
         merged.update(overrides)
-    return merged
+    return merged, mcp_handler
 
 
 def run_agent(
@@ -213,6 +218,7 @@ def run_agent(
     def _worker() -> None:
         writer = open_db(db_path)
         kernel_conn: sqlite3.Connection | None = None
+        mcp_handler: McpToolHandler | None = None
         try:
             # 0. Fail fast on invalid definitions for this agent/settings before opening a run.
             # Unrelated broken rows in the DB must not block running a valid agent; skip model
@@ -272,7 +278,7 @@ def run_agent(
             if executor.cancel_event.is_set():
                 kernel_conn.interrupt()
 
-            active_handlers = _build_handlers(
+            active_handlers, mcp_handler = _build_handlers(
                 handlers,
                 db_path=db_path,
                 timeout_s=timeout_s,
@@ -398,6 +404,8 @@ def run_agent(
         except BaseException as exc:
             error_box[0] = exc
         finally:
+            if mcp_handler is not None:
+                mcp_handler.close()
             kernel_conn_box[0] = None
             if kernel_conn is not None:
                 kernel_conn.close()

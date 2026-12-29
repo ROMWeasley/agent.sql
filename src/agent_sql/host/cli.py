@@ -13,6 +13,7 @@ from typing import Any
 
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import connect_readonly_db, open_db
+from agent_sql.host.discover import discover_mcp_tools
 from agent_sql.host.format import Style, format_stream_tick, print_runs, print_table, print_trace
 from agent_sql.host.runner import Tick, run_agent
 
@@ -209,6 +210,32 @@ def _cmd_trace(args: argparse.Namespace, style: Style) -> int:
     return 0
 
 
+def _cmd_discover(args: argparse.Namespace, out_style: Style, err_style: Style) -> int:
+    with closing(open_db(args.db)) as conn:
+        result = discover_mcp_tools(conn, server_id=args.server_id, agent_id=args.agent)
+        conn.commit()
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "discovered": [
+                        {"server_id": srv, "name": name} for srv, name in result.discovered
+                    ],
+                    "errors": result.errors,
+                }
+            )
+        )
+    else:
+        if result.discovered:
+            print_table(("server", "tool"), result.discovered, stream=sys.stdout, style=out_style)
+        else:
+            print(out_style.dim("(0 tools discovered)"))
+        for srv, msg in result.errors.items():
+            print(f"{err_style.red('error')} [{srv}]: {msg}", file=sys.stderr)
+    return 1 if result.errors else 0
+
+
 def _cmd_runs(args: argparse.Namespace, style: Style) -> int:
     with closing(connect_readonly_db(args.db)) as conn:
         if args.session is not None:
@@ -275,6 +302,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--all-ticks", action="store_true", help="Include pure sched ticks")
     p_trace.add_argument("--json", action="store_true", help="Print structured JSON trace")
 
+    p_disc = sub.add_parser(
+        "discover", parents=[shared], help="Discover tools from registered MCP servers"
+    )
+    p_disc.add_argument("server_id", nargs="?", help="Specific MCP server id (default: all)")
+    p_disc.add_argument("--agent", help="Bind discovered tools to this agent id")
+    p_disc.add_argument("--json", action="store_true", help="Print structured JSON result")
+
     p_runs = sub.add_parser("runs", parents=[shared], help="List recent runs")
     p_runs.add_argument("--session", help="Filter runs to a specific session_id")
     p_runs.add_argument("--limit", type=int, default=20, help="Max runs to show (default: 20)")
@@ -299,6 +333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_run(args, err_style)
         if args.command == "trace":
             return _cmd_trace(args, out_style)
+        if args.command == "discover":
+            return _cmd_discover(args, out_style, err_style)
         if args.command == "runs":
             return _cmd_runs(args, out_style)
     except (FileNotFoundError, ValueError, RuntimeError, sqlite3.Error) as exc:
