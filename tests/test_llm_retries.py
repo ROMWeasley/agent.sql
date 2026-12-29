@@ -86,7 +86,7 @@ def test_llm_retry_recovers_with_fresh_effect_ids_and_clears_counter() -> None:
     last = ticks[-1]
     assert last.status == "done" and last.tasks["t1"]["result"] == "recovered"
     assert "retries" not in last.tasks["t1"] and last.completions == {}
-    assert last.usage == {"tokens": 9}
+    assert last.usage["tokens"] == 9
 
 
 def test_llm_retry_exhaustion_fails_with_last_error() -> None:
@@ -298,7 +298,7 @@ def test_run_agent_journal_views_and_preflight(tmp_path: Path) -> None:
         handlers={"llm.chat": flaky_llm},
         install_sigint=False,
     )
-    assert res.status == "done" and res.result == "ok" and res.usage == {"tokens": 5}
+    assert res.status == "done" and res.result == "ok" and res.usage["tokens"] == 5
 
     with closing(connect_db(db_path)) as conn:
         eff_ids = [

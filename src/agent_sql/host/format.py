@@ -107,7 +107,15 @@ def format_stream_tick(t: Tick, style: Style) -> str | None:
         return f"{tick_prefix}{style.cyan('effect  ')}{ops}"
     if t.phase == "halt":
         tokens = t.usage.get("tokens", 0)
-        return f"{style.dim(f'  tick {t.tick:<3d} ')}{style.status(t.status)}  tokens={tokens}"
+        cost = float(t.usage.get("cost_usd", 0.0) or 0.0)
+        wall = int(t.usage.get("wall_ms", 0) or 0)
+        extras = ""
+        if cost > 0:
+            extras += f"  cost=${cost:.6f}"
+        if wall > 0:
+            extras += f"  wall={wall}ms"
+        prefix = style.dim(f"  tick {t.tick:<3d} ")
+        return f"{prefix}{style.status(t.status)}  tokens={tokens}{extras}"
     return None
 
 
@@ -122,12 +130,17 @@ def print_trace(
     """Render a run summary header, execution timeline, and final result."""
     model_label = summary["model_name"] or "-"
     run_label = style.bold(f"run #{summary['run_id']}")
+    summary_map = dict(summary)
+    cost = float(summary_map.get("cost_usd") or 0.0)
+    wall = int(summary_map.get("wall_ms") or 0)
+    cost_part = f"  cost=${cost:.6f}" if cost > 0 else ""
+    wall_part = f"  wall={wall}ms" if wall > 0 else ""
     header = (
         f"{run_label}  "
         f"agent={summary['agent_id']}  model={model_label}  "
         f"status={style.status(summary['status'])}  "
-        f"tokens={summary['tokens']}  "
-        f"effects={summary['effect_count']} ({summary['effect_ms']}ms)"
+        f"tokens={summary['tokens']}{cost_part}  "
+        f"effects={summary['effect_count']} ({summary['effect_ms']}ms){wall_part}"
     )
     print(header, file=stream)
     print(style.dim("─" * 78), file=stream)

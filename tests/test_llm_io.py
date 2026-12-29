@@ -301,7 +301,7 @@ def test_live_http_gemini_react_tool_loop_with_default_handler(
     assert len(recorded_reqs) == 2
     assert outcome.status == "done"
     assert outcome.result == "Sum is 42"
-    assert outcome.usage == {"tokens": 18}
+    assert outcome.usage["tokens"] == 18
 
     with closing(connect_db(db_path)) as conn:
         defs = json.loads(

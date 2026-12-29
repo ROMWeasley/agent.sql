@@ -195,7 +195,7 @@ def test_parallel_nested_multiturn_llm_and_sequential_composition() -> None:
     assert [e["args"]["text"] for e in batches[3]] == ["end"]
     last = ticks[-1]
     assert last.status == "done"
-    assert last.usage == {"tokens": 15}
+    assert last.usage["tokens"] == 15
     assert "llm_res" not in last.tasks["t1"]["result"]
     assert "seq_res" not in last.tasks["t1"]["result"]
     assert last.tasks["t1"]["result"] == {

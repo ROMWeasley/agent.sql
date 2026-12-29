@@ -511,7 +511,7 @@ def test_scoped_data_flow_pipeline_run_agent_and_cli(
         install_sigint=False,
     )
     assert outcome.status == "done"
-    assert outcome.usage == {"tokens": 8}
+    assert outcome.usage["tokens"] == 8
     assert llm_seen[1][0] == {"role": "system", "content": "Edit: [en] teh quick draft"
                               .replace("teh", "the")}
     assert emitted == ["Final: polished: Edit: [en] the quick draft"]

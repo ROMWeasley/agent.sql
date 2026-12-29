@@ -293,7 +293,7 @@ def test_react_loop_handles_typed_tool_returns_and_openai_messages() -> None:
     last = ticks[-1]
     assert last.status == "done"
     assert last.completions == {}
-    assert last.usage == {"tokens": 30}
+    assert last.usage["tokens"] == 30
     assert all(
         "tool_queue" not in t.tasks["t1"] and "inflight_calls" not in t.tasks["t1"] for t in ticks
     )
@@ -523,7 +523,7 @@ def test_run_agent_with_tools_persists_definitions_and_replays_identically(tmp_p
 
     assert outcome.status == "done"
     assert outcome.result == "Result is 42"
-    assert outcome.usage == {"tokens": 14}
+    assert outcome.usage["tokens"] == 14
 
     wal_path = Path(f"{db_path}-wal")
     assert not wal_path.exists() or wal_path.stat().st_size == 0

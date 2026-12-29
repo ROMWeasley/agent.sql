@@ -138,7 +138,7 @@ def test_map_custom_item_key_llm_and_nested_sequential() -> None:
     assert [e["args"]["text"] for e in batches[1]] == ["done"]
     last = ticks[-1]
     assert last.status == "done"
-    assert last.usage == {"tokens": 6}
+    assert last.usage["tokens"] == 6
     assert last.tasks["t1"]["result"] == {
         "topics": ["wal", "cte"],
         "ctx": "shared",

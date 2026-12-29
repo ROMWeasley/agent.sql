@@ -157,7 +157,7 @@ def test_sequential_mixed_children_positions_scope_and_pruning() -> None:
     last = ticks[-1]
     assert last.status == "done"
     assert last.phase == "halt"
-    assert last.usage == {"tokens": 8}
+    assert last.usage["tokens"] == 8
     expected_scope = {
         "prompt": "start",
         "answer": "user-ans",

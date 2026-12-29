@@ -86,7 +86,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END,
         '[]',
         '{}',
-        '{"tokens":0}'
+        '{"tokens":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"wall_ms":0}'
     FROM agents AS a
     JOIN json_each(json_array(
         CASE WHEN a.kind = 'llm' AND a.instruction != '' THEN render(a.instruction, :input) ELSE '' END
@@ -96,14 +96,26 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (sched): evaluate stop conditions first, then dispatch lowest-seq runnable task.
-    -- Priority: root task terminal -> max_ticks limit -> runnable task -> flush pending -> stuck.
+    -- Priority: root failed -> world_bytes -> root done -> max_ticks -> max_tokens ->
+    -- max_cost_usd -> max_wall_ms -> runnable task -> flush pending -> stuck.
     SELECT
         w.tick + 1,
         w.seq,
         decision.value ->> '$.status',
         decision.value ->> '$.phase',
         decision.value ->> '$.active',
-        w.tasks,
+        CASE
+            WHEN json_type(decision.value, '$.world_err') = 'text' THEN
+                json_set(
+                    w.tasks,
+                    '$.t1.status', 'failed',
+                    '$.t1.waiting_on', json('[]'),
+                    '$.t1.result', json_object('error', decision.value ->> '$.world_err')
+                )
+            WHEN json_type(decision.value, '$.limit_result') = 'object' THEN
+                json_set(w.tasks, '$.t1.result', json(decision.value -> '$.limit_result'))
+            ELSE w.tasks
+        END,
         w.contexts,
         w.pending,
         w.completions,
@@ -158,12 +170,110 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         LIMIT 1
     ))) AS pick
     LEFT JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || pick.value || '.agent'))
+    JOIN json_each(json_array(json_object(
+        'world_bytes',
+        LENGTH(CAST(w.tasks AS BLOB))
+        + LENGTH(w.contexts)
+        + LENGTH(CAST(w.pending AS BLOB))
+        + LENGTH(CAST(w.completions AS BLOB))
+        + LENGTH(CAST(w.usage AS BLOB)),
+        'max_ticks', COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200),
+        'max_world_bytes', COALESCE((
+            SELECT CAST(value AS INTEGER)
+            FROM settings
+            WHERE key = 'max_world_bytes'
+              AND value != ''
+              AND value NOT GLOB '*[^0-9]*'
+              AND CAST(value AS INTEGER) > 0
+        ), 4194304),
+        'max_tokens', (
+            SELECT CAST(value AS INTEGER)
+            FROM settings
+            WHERE key = 'max_tokens'
+              AND value != ''
+              AND value NOT GLOB '*[^0-9]*'
+              AND CAST(value AS INTEGER) > 0
+        ),
+        'max_cost_usd', (
+            SELECT CAST(value AS REAL)
+            FROM settings
+            WHERE key = 'max_cost_usd'
+              AND value != ''
+              AND value NOT GLOB '*[^0-9.]*'
+              AND value NOT LIKE '%.%.%'
+              AND CAST(value AS REAL) > 0.0
+        ),
+        'max_wall_ms', (
+            SELECT CAST(value AS INTEGER)
+            FROM settings
+            WHERE key = 'max_wall_ms'
+              AND value != ''
+              AND value NOT GLOB '*[^0-9]*'
+              AND CAST(value AS INTEGER) > 0
+        )
+    ))) AS caps
     JOIN json_each(json_array(
         CASE
-            WHEN (w.tasks ->> '$.t1.status') IN ('done', 'failed')
-                THEN json_object('status', w.tasks ->> '$.t1.status', 'phase', 'halt', 'active', NULL)
-            WHEN w.tick >= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
-                THEN json_object('status', 'limit', 'phase', 'halt', 'active', NULL)
+            WHEN (w.tasks ->> '$.t1.status') = 'failed'
+                THEN json_object('status', 'failed', 'phase', 'halt', 'active', NULL)
+            WHEN CAST(caps.value ->> '$.world_bytes' AS INTEGER) > CAST(caps.value ->> '$.max_world_bytes' AS INTEGER)
+                THEN json_object(
+                    'status', 'failed',
+                    'phase', 'halt',
+                    'active', NULL,
+                    'world_err', 'World size limit exceeded ('
+                        || (caps.value ->> '$.world_bytes') || ' > '
+                        || (caps.value ->> '$.max_world_bytes') || ' bytes)'
+                )
+            WHEN (w.tasks ->> '$.t1.status') = 'done'
+                THEN json_object('status', 'done', 'phase', 'halt', 'active', NULL)
+            WHEN w.tick >= CAST(caps.value ->> '$.max_ticks' AS INTEGER)
+                THEN json_object(
+                    'status', 'limit',
+                    'phase', 'halt',
+                    'active', NULL,
+                    'limit_result', json_object(
+                        'limit', 'max_ticks',
+                        'ticks', w.tick,
+                        'max_ticks', CAST(caps.value ->> '$.max_ticks' AS INTEGER)
+                    )
+                )
+            WHEN json_type(caps.value, '$.max_tokens') = 'integer'
+             AND COALESCE(CAST(w.usage ->> '$.tokens' AS INTEGER), 0) >= CAST(caps.value ->> '$.max_tokens' AS INTEGER)
+                THEN json_object(
+                    'status', 'limit',
+                    'phase', 'halt',
+                    'active', NULL,
+                    'limit_result', json_object(
+                        'limit', 'max_tokens',
+                        'tokens', COALESCE(CAST(w.usage ->> '$.tokens' AS INTEGER), 0),
+                        'max_tokens', CAST(caps.value ->> '$.max_tokens' AS INTEGER)
+                    )
+                )
+            WHEN json_type(caps.value, '$.max_cost_usd') IN ('integer', 'real')
+             AND COALESCE(CAST(w.usage ->> '$.cost_usd' AS REAL), 0.0) >= CAST(caps.value ->> '$.max_cost_usd' AS REAL)
+                THEN json_object(
+                    'status', 'limit',
+                    'phase', 'halt',
+                    'active', NULL,
+                    'limit_result', json_object(
+                        'limit', 'max_cost_usd',
+                        'cost_usd', COALESCE(CAST(w.usage ->> '$.cost_usd' AS REAL), 0.0),
+                        'max_cost_usd', CAST(caps.value ->> '$.max_cost_usd' AS REAL)
+                    )
+                )
+            WHEN json_type(caps.value, '$.max_wall_ms') = 'integer'
+             AND COALESCE(CAST(w.usage ->> '$.wall_ms' AS INTEGER), 0) >= CAST(caps.value ->> '$.max_wall_ms' AS INTEGER)
+                THEN json_object(
+                    'status', 'limit',
+                    'phase', 'halt',
+                    'active', NULL,
+                    'limit_result', json_object(
+                        'limit', 'max_wall_ms',
+                        'wall_ms', COALESCE(CAST(w.usage ->> '$.wall_ms' AS INTEGER), 0),
+                        'max_wall_ms', CAST(caps.value ->> '$.max_wall_ms' AS INTEGER)
+                    )
+                )
             WHEN pick.value IS NOT NULL AND a.kind = 'llm'
                 THEN json_object('status', 'running', 'phase', 'llm_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind IN ('call', 'human')
@@ -427,19 +537,98 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         -- Drop the consumed completion so `completions` stays bounded across turns.
         json_remove(w.completions, '$.' || eff.value),
         CASE
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') = 'true' THEN
+            WHEN tok.value IS NOT NULL THEN
                 json_set(
                     w.usage,
                     '$.tokens',
                     COALESCE(CAST(w.usage ->> '$.tokens' AS INTEGER), 0)
-                    + COALESCE(CAST(w.completions ->> ('$.' || eff.value || '.value.usage.total_tokens') AS INTEGER), 0)
+                    + COALESCE(
+                        CAST(tok.value ->> '$.total' AS INTEGER),
+                        CAST(tok.value ->> '$.in' AS INTEGER) + CAST(tok.value ->> '$.out' AS INTEGER)
+                    ),
+                    '$.input_tokens',
+                    COALESCE(CAST(w.usage ->> '$.input_tokens' AS INTEGER), 0)
+                    + CAST(tok.value ->> '$.in' AS INTEGER),
+                    '$.output_tokens',
+                    COALESCE(CAST(w.usage ->> '$.output_tokens' AS INTEGER), 0)
+                    + CAST(tok.value ->> '$.out' AS INTEGER),
+                    '$.cost_usd',
+                    ROUND(
+                        COALESCE(CAST(w.usage ->> '$.cost_usd' AS REAL), 0.0)
+                        + (
+                            CAST(tok.value ->> '$.in' AS INTEGER) * CAST(tok.value ->> '$.in_rate' AS REAL)
+                            + CAST(tok.value ->> '$.out' AS INTEGER) * CAST(tok.value ->> '$.out_rate' AS REAL)
+                        ) / 1000000.0,
+                        10
+                    )
                 )
             ELSE w.usage
         END
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
-    -- Bind waiting_on[0], retry policy, and normalized tool_calls once across CASE branches.
+    LEFT JOIN models AS m
+      ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+    -- Bind waiting_on[0], retry policy, token/cost usage, and normalized tool_calls once.
     JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS eff
+    JOIN json_each(json_array(
+        CASE
+            WHEN json_type(w.completions, '$.' || eff.value || '.ok') = 'true' THEN json_object(
+                'in', CASE
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.prompt_tokens') IN ('integer', 'real')
+                        THEN CASE
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.prompt_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.prompt_tokens') AS INTEGER)
+                            ELSE 0
+                        END
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.input_tokens') IN ('integer', 'real')
+                        THEN CASE
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.input_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.input_tokens') AS INTEGER)
+                            ELSE 0
+                        END
+                    ELSE 0
+                END,
+                'out', CASE
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.completion_tokens') IN ('integer', 'real')
+                        THEN CASE
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.completion_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.completion_tokens') AS INTEGER)
+                            ELSE 0
+                        END
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.output_tokens') IN ('integer', 'real')
+                        THEN CASE
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.output_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.output_tokens') AS INTEGER)
+                            ELSE 0
+                        END
+                    ELSE 0
+                END,
+                'total', CASE
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.total_tokens') IN ('integer', 'real')
+                        THEN CASE
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.total_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.total_tokens') AS INTEGER)
+                            ELSE 0
+                        END
+                    ELSE NULL
+                END,
+                'in_rate', CASE
+                    WHEN m.id IS NOT NULL
+                     AND json_type(m.config, '$.input_cost_per_1m') IN ('integer', 'real')
+                     AND CAST(m.config ->> '$.input_cost_per_1m' AS REAL) >= 0.0
+                        THEN CAST(m.config ->> '$.input_cost_per_1m' AS REAL)
+                    ELSE 0.0
+                END,
+                'out_rate', CASE
+                    WHEN m.id IS NOT NULL
+                     AND json_type(m.config, '$.output_cost_per_1m') IN ('integer', 'real')
+                     AND CAST(m.config ->> '$.output_cost_per_1m' AS REAL) >= 0.0
+                        THEN CAST(m.config ->> '$.output_cost_per_1m' AS REAL)
+                    ELSE 0.0
+                END
+            )
+        END
+    )) AS tok
     JOIN json_each(json_array(
         COALESCE(
             CASE
@@ -547,12 +736,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         CASE
             WHEN more.value = 1
              AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
+                 <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN 'llm_step'
             ELSE 'sched'
         END,
         CASE
             WHEN more.value = 1
              AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
+                 <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN w.active_task
             ELSE NULL
         END,
@@ -802,12 +995,16 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         CASE
             WHEN more.value = 1
              AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
+                 <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN 'llm_step'
             ELSE 'sched'
         END,
         CASE
             WHEN more.value = 1
              AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
+                 <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN w.active_task
             ELSE NULL
         END,
@@ -1880,6 +2077,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
              AND total_items.value > 0
              AND has_more.value = 1
              AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
+                 <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN 'fanout'
             ELSE 'sched'
         END,
@@ -1888,6 +2087,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
              AND total_items.value > 0
              AND has_more.value = 1
              AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
+                 <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN w.active_task
             ELSE NULL
         END,
@@ -2393,7 +2594,22 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHERE src.key = 1
                OR json_type(batch.value, '$.' || m.key) IS NULL
         ), '{}'),
-        w.usage
+        json_set(
+            w.usage,
+            '$.wall_ms',
+            COALESCE(CAST(w.usage ->> '$.wall_ms' AS INTEGER), 0)
+            + COALESCE((
+                SELECT MAX(
+                    CASE
+                        WHEN json_type(b.value, '$.meta.ms') IN ('integer', 'real')
+                         AND CAST(b.value ->> '$.meta.ms' AS INTEGER) > 0
+                            THEN CAST(b.value ->> '$.meta.ms' AS INTEGER)
+                        ELSE 0
+                    END
+                )
+                FROM json_each(batch.value) AS b
+            ), 0)
+        )
     FROM world AS w
     JOIN json_each(json_array(sys(w.pending))) AS batch
     WHERE w.status = 'running' AND w.phase = 'effect'

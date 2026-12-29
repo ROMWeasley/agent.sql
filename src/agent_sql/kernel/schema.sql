@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS runs (
     input       TEXT    NOT NULL DEFAULT '{}'
                 CHECK (json_valid(input) AND json_type(input) = 'object'),
     result      TEXT    CHECK (result IS NULL OR json_valid(result)),
-    usage       TEXT    NOT NULL DEFAULT '{"tokens":0}' CHECK (json_valid(usage)),
+    usage       TEXT    NOT NULL DEFAULT '{"tokens":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"wall_ms":0}' CHECK (json_valid(usage)),
     definitions TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(definitions)),
     started_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     finished_at TEXT
@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS trace (
 );
 
 INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '200');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('max_world_bytes', '4194304');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('trace_level', 'steps');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('effect_timeout_s', '60');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('llm_max_retries', '0');

@@ -286,7 +286,7 @@ def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path)
 
     assert outcome.status == "done"
     assert outcome.result == "hi there"
-    assert outcome.usage == {"tokens": 15}
+    assert outcome.usage["tokens"] == 15
     assert outcome.ticks == 8
     assert len(streamed) == 8
 
@@ -300,7 +300,7 @@ def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path)
         assert run_row["status"] == "done"
         assert json.loads(run_row["input"]) == {"prompt": "hello", "meta": 1}
         assert json.loads(run_row["result"]) == "hi there"
-        assert json.loads(run_row["usage"]) == {"tokens": 15}
+        assert json.loads(run_row["usage"])["tokens"] == 15
         assert run_row["started_at"] is not None
         assert run_row["finished_at"] is not None
 

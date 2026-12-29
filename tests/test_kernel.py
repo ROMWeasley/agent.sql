@@ -140,7 +140,7 @@ def test_happy_path_heartbeat() -> None:
     assert last.status == "done"
     assert last.pending == []
     assert last.completions == {}
-    assert last.usage == {"tokens": 12}
+    assert last.usage["tokens"] == 12
     t1 = last.tasks["t1"]
     assert t1["status"] == "done"
     assert t1["result"] == "pong"

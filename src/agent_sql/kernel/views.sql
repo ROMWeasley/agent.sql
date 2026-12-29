@@ -713,6 +713,34 @@ WHERE json_type(m.config) = 'object'
 UNION ALL
 
 SELECT
+    'model_invalid_config' AS kind,
+    m.id AS entity_id,
+    'model config.input_cost_per_1m must be a non-negative number' AS message
+FROM models AS m
+WHERE json_type(m.config) = 'object'
+  AND json_type(m.config, '$.input_cost_per_1m') IS NOT NULL
+  AND (
+      json_type(m.config, '$.input_cost_per_1m') NOT IN ('integer', 'real')
+      OR NOT (CAST(m.config ->> '$.input_cost_per_1m' AS REAL) >= 0.0)
+  )
+
+UNION ALL
+
+SELECT
+    'model_invalid_config' AS kind,
+    m.id AS entity_id,
+    'model config.output_cost_per_1m must be a non-negative number' AS message
+FROM models AS m
+WHERE json_type(m.config) = 'object'
+  AND json_type(m.config, '$.output_cost_per_1m') IS NOT NULL
+  AND (
+      json_type(m.config, '$.output_cost_per_1m') NOT IN ('integer', 'real')
+      OR NOT (CAST(m.config ->> '$.output_cost_per_1m' AS REAL) >= 0.0)
+  )
+
+UNION ALL
+
+SELECT
     'sql_tool_missing_body' AS kind,
     t.server_id || '.' || t.name AS entity_id,
     'sql tool requires a non-empty SQL body' AS message
@@ -854,6 +882,63 @@ SELECT
     'settings.max_ticks must be a positive integer' AS message
 FROM settings AS s
 WHERE s.key = 'max_ticks'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9]*'
+      OR CAST(s.value AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.max_tokens must be a positive integer' AS message
+FROM settings AS s
+WHERE s.key = 'max_tokens'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9]*'
+      OR CAST(s.value AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.max_cost_usd must be a positive number' AS message
+FROM settings AS s
+WHERE s.key = 'max_cost_usd'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9.]*'
+      OR s.value LIKE '%.%.%'
+      OR NOT (CAST(s.value AS REAL) > 0.0)
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.max_wall_ms must be a positive integer' AS message
+FROM settings AS s
+WHERE s.key = 'max_wall_ms'
+  AND (
+      s.value = ''
+      OR s.value GLOB '*[^0-9]*'
+      OR CAST(s.value AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
+    'invalid_setting' AS kind,
+    s.key AS entity_id,
+    'settings.max_world_bytes must be a positive integer' AS message
+FROM settings AS s
+WHERE s.key = 'max_world_bytes'
   AND (
       s.value = ''
       OR s.value GLOB '*[^0-9]*'
@@ -1077,6 +1162,8 @@ SELECT
         )
     END AS batch_ms,
     COALESCE(CAST(tr.usage ->> '$.tokens' AS INTEGER), 0) AS tokens,
+    COALESCE(CAST(tr.usage ->> '$.cost_usd' AS REAL), 0.0) AS cost_usd,
+    COALESCE(CAST(tr.usage ->> '$.wall_ms' AS INTEGER), 0) AS wall_ms,
     CASE WHEN tr.tasks IS NOT NULL AND tr.contexts IS NOT NULL THEN 1 ELSE 0 END AS has_checkpoint,
     tr.created_at
 FROM trace AS tr;
@@ -1101,6 +1188,10 @@ SELECT
           AND e.op IN ('py.call', 'mcp.call', 'sql.query')
     ) AS tool_calls,
     COALESCE(CAST(r.usage ->> '$.tokens' AS INTEGER), 0) AS tokens,
+    COALESCE(CAST(r.usage ->> '$.input_tokens' AS INTEGER), 0) AS input_tokens,
+    COALESCE(CAST(r.usage ->> '$.output_tokens' AS INTEGER), 0) AS output_tokens,
+    COALESCE(CAST(r.usage ->> '$.cost_usd' AS REAL), 0.0) AS cost_usd,
+    COALESCE(CAST(r.usage ->> '$.wall_ms' AS INTEGER), 0) AS wall_ms,
     COALESCE(
         (
             SELECT SUM(CAST(e.completion ->> '$.meta.ms' AS INTEGER))

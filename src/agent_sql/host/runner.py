@@ -322,7 +322,15 @@ def run_agent(
                             {"error": "cancelled" if is_cancelled else str(exc)}
                         ),
                         "usage": json.dumps(
-                            last_tick.usage if last_tick is not None else {"tokens": 0}
+                            last_tick.usage
+                            if last_tick is not None
+                            else {
+                                "tokens": 0,
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "cost_usd": 0.0,
+                                "wall_ms": 0,
+                            }
                         ),
                     },
                 )
