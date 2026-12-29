@@ -577,3 +577,24 @@ def test_cli_sql_tool_end_to_end_without_tools_flag(
     assert cli_main(["--db", str(db_path), "trace", "--no-color"]) == 0
     trace_out = capsys.readouterr().out
     assert "sql.query(count_runs) -> ok" in trace_out
+
+
+@pytest.mark.parametrize("expr", ["1e999", "-1e999"])
+def test_sql_tool_rejects_non_finite_floats(tmp_path: Path, expr: str) -> None:
+    """Non-finite SQLite floats return error completions instead of breaking json_valid CHECK."""
+    db_path = tmp_path / "nan.db"
+    with closing(open_db(db_path)) as conn:
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('obs', 'sql')")
+        conn.execute(
+            "INSERT INTO tools (server_id, name, body) VALUES ('obs', 'inf_q', ?)",
+            (f"SELECT {expr} AS v",),
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, config) VALUES ('c', 'call', '{\"tool\":\"inf_q\"}')"
+        )
+        conn.commit()
+
+    outcome = run_agent(db_path, agent_id="c", input_data={}, install_sigint=False)
+    assert outcome.status == "failed"
+    assert "CHECK constraint" not in outcome.result["error"]
+    assert "Out of range float" in outcome.result["error"]

@@ -136,12 +136,14 @@ def _prepare_arguments(raw_args: Any, input_schema: Any) -> dict[str, Any]:
 
     binds: dict[str, Any] = {}
     for key, value in args.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"Argument {key!r} must be a finite number")
         if value is None or isinstance(value, (bool, int, float, str)):
             binds[key] = value
         elif isinstance(value, (dict, list)):
             try:
-                binds[key] = json.dumps(value, separators=(",", ":"))
-            except TypeError as exc:
+                binds[key] = json.dumps(value, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError) as exc:
                 raise ValueError(f"Argument {key!r} is not JSON-serializable: {exc}") from exc
         else:
             raise ValueError(f"Argument {key!r} has unsupported type {type(value).__name__}")
@@ -276,7 +278,9 @@ class SqlToolHandler:
                     else val
                     for col, val in zip(columns, raw_row, strict=True)
                 }
-                row_bytes = len(json.dumps(row_dict, separators=(",", ":")).encode("utf-8"))
+                row_bytes = len(
+                    json.dumps(row_dict, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                )
                 if bytes_used + row_bytes > max_bytes:
                     if not rows:
                         return {

@@ -19,7 +19,7 @@ def _canonical_json(value: Any) -> str:
     Comparing canonical JSON strings also preserves strict JSON types (for example,
     1 vs true, which Python dict equality treats as equal).
     """
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 class SysDispatcher:
@@ -64,6 +64,8 @@ class SysDispatcher:
 
         completions = {}
         misses: list[BatchItem] = []
+        seen_misses: dict[str, tuple[str, str]] = {}
+        batch_errors: dict[str, dict[str, Any]] = {}
         for eff in effects:
             if not isinstance(eff, dict):
                 continue
@@ -71,18 +73,40 @@ class SysDispatcher:
             if not isinstance(eff_id, str) or not eff_id:
                 continue
 
+            if eff_id in seen_misses:
+                dup = self._validate_effect_args(eff_id, eff)
+                if isinstance(dup, dict):
+                    batch_errors[eff_id] = dup
+                else:
+                    op, canonical_args, _ = dup
+                    if (op, canonical_args) != seen_misses[eff_id]:
+                        expected_op = seen_misses[eff_id][0]
+                        batch_errors[eff_id] = {
+                            "ok": False,
+                            "error": (
+                                f"Effect idempotency mismatch for {eff_id}: expected {expected_op}"
+                            ),
+                        }
+                continue
+
             prepared = self._prepare_effect(eff_id, eff)
             if isinstance(prepared, dict):
                 completions[eff_id] = prepared
             else:
+                seen_misses[eff_id] = (prepared[1], prepared[2])
                 misses.append(prepared)
 
         if misses:
             completions.update(self._executor.execute_batch(misses, self._handlers, self._persist))
+        completions.update(batch_errors)
         return completions
 
-    def _prepare_effect(self, eff_id: str, eff: dict[str, Any]) -> dict[str, Any] | BatchItem:
-        """Validate one effect and check the journal; return a cached dict or a miss BatchItem."""
+    @staticmethod
+    def _validate_effect_args(
+        eff_id: str,
+        eff: dict[str, Any],
+    ) -> dict[str, Any] | tuple[str, str, dict[str, Any]]:
+        """Validate `op` and canonicalize `args` with strict RFC 8259 JSON encoding."""
         op = eff.get("op")
         if not isinstance(op, str) or not op:
             return {"ok": False, "error": f"Effect {eff_id} is missing a valid op"}
@@ -93,8 +117,16 @@ class SysDispatcher:
 
         try:
             canonical_args = _canonical_json(args)
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             return {"ok": False, "error": f"Effect args for {eff_id} are not JSON: {exc}"}
+        return (op, canonical_args, args)
+
+    def _prepare_effect(self, eff_id: str, eff: dict[str, Any]) -> dict[str, Any] | BatchItem:
+        """Validate one effect and check the journal; return a cached dict or a miss BatchItem."""
+        validated = self._validate_effect_args(eff_id, eff)
+        if isinstance(validated, dict):
+            return validated
+        op, canonical_args, args = validated
 
         # Check the journal before dispatching so replay works even with an empty handler map.
         with closing(
@@ -157,10 +189,10 @@ class SysDispatcher:
     ) -> dict[str, Any]:
         """Insert and commit a completed effect row immediately for crash-recovery durability."""
         try:
-            completion_json = json.dumps(completion)
-        except TypeError as exc:
+            completion_json = json.dumps(completion, allow_nan=False)
+        except (TypeError, ValueError) as exc:
             completion = {"ok": False, "error": f"Non-JSON completion for {op}: {exc}"}
-            completion_json = json.dumps(completion)
+            completion_json = json.dumps(completion, allow_nan=False)
 
         # Commit each effect as it finishes so a crash mid-batch preserves completed work.
         try:

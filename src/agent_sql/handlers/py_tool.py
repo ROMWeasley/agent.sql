@@ -67,11 +67,17 @@ class ToolRegistry:
         """Upsert `tool_servers` and `tools` rows and optionally bind them to `agent_id`."""
         servers = sorted({srv for srv, _ in self._tools})
         for srv in servers:
+            row = conn.execute(
+                "SELECT kind FROM tool_servers WHERE id = ?",
+                (srv,),
+            ).fetchone()
+            if row is not None and row[0] != "python":
+                raise ValueError(
+                    f"Tool server {srv!r} already exists with kind {row[0]!r}"
+                )
+        for srv in servers:
             conn.execute(
-                """
-                INSERT INTO tool_servers (id, kind) VALUES (?, 'python')
-                ON CONFLICT(id) DO UPDATE SET kind = 'python'
-                """,
+                "INSERT OR IGNORE INTO tool_servers (id, kind) VALUES (?, 'python')",
                 (srv,),
             )
 
@@ -130,8 +136,8 @@ class ToolRegistry:
 
         try:
             value = resolved.fn(**raw_arguments)
-            # Validate JSON serializability inside the handler so sys() never hits encoding errors.
-            json.dumps(value)
+            # Validate strict JSON serializability so sys() never hits encoding/CHECK errors.
+            json.dumps(value, allow_nan=False)
         except Exception as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

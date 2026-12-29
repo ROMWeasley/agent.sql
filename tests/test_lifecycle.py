@@ -479,3 +479,78 @@ def test_run_agent_rejects_memory_db() -> None:
     """run_agent rejects ':memory:' because two-connection WAL isolation requires a file DB."""
     with pytest.raises(ValueError, match="file-backed database"):
         run_agent(":memory:", agent_id="assistant", handlers={})
+
+
+def test_sys_dispatcher_rejects_non_finite_floats_and_dedups_batch(tmp_path: Path) -> None:
+    """SysDispatcher rejects NaN/Inf cleanly and deduplicates duplicate effect_ids in one batch."""
+    from agent_sql.host.batch import AsyncBatchExecutor
+
+    db_path = tmp_path / "sys_hardening.db"
+    with closing(open_db(db_path)) as conn:
+        conn.execute("INSERT INTO agents (id, kind) VALUES ('a', 'llm')")
+        run_id = int(
+            conn.execute("INSERT INTO runs (agent_id) VALUES ('a') RETURNING id").fetchone()[0]
+        )
+        conn.commit()
+        calls = 0
+
+        def handler(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if args.get("nan_out"):
+                return {"ok": True, "value": float("nan")}
+            return {"ok": True, "value": args["x"]}
+
+        with AsyncBatchExecutor(default_timeout_s=5.0) as executor:
+            dispatcher = SysDispatcher(
+                {"op": handler}, writer=conn, run_id=run_id, executor=executor
+            )
+            bad = dispatcher(
+                [
+                    {"id": "e1", "op": "op", "args": {"x": float("nan")}},
+                    {"id": "e2", "op": "op", "args": {"nan_out": True}},
+                ]
+            )
+            assert bad["e1"]["ok"] is False and "CHECK" not in bad["e1"]["error"]
+            assert bad["e2"]["ok"] is False and "Non-JSON" in bad["e2"]["error"]
+
+            calls = 0
+            same = dispatcher(
+                [
+                    {"id": "e3", "op": "op", "args": {"x": 7}},
+                    {"id": "e3", "op": "op", "args": {"x": 7}},
+                ]
+            )
+            assert calls == 1
+            assert same["e3"]["ok"] is True and same["e3"]["value"] == 7
+
+            mismatch = dispatcher(
+                [
+                    {"id": "e4", "op": "op", "args": {"x": 1}},
+                    {"id": "e4", "op": "op", "args": {"x": 2}},
+                ]
+            )
+            assert calls == 2
+            assert mismatch["e4"]["ok"] is False
+            assert "mismatch" in mismatch["e4"]["error"]
+
+
+def test_run_agent_stubbed_llm_ignores_broken_default_model(tmp_path: Path) -> None:
+    """Stubbed llm.chat runs succeed even when settings.default_model points nowhere."""
+    db_path = tmp_path / "stub_model.db"
+    with closing(open_db(db_path)) as conn:
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('root', 'llm', NULL)")
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('default_model', 'missing_model')"
+        )
+        conn.commit()
+
+    outcome = run_agent(
+        db_path,
+        agent_id="root",
+        input_data={"prompt": "hi"},
+        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "stub ok"}}},
+        install_sigint=False,
+    )
+    assert outcome.status == "done"
+    assert outcome.result == "stub ok"

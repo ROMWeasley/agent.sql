@@ -595,3 +595,41 @@ def test_tool_micro_steps_respect_max_ticks(max_ticks: int) -> None:
     assert ticks[-1].status == "limit"
     # Matches sched semantics (test_max_ticks_stops_run_with_limit: max_ticks=3 -> tick=5).
     assert ticks[-1].tick <= max_ticks + 2
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_py_tool_rejects_non_finite_floats(bad_val: float) -> None:
+    """Non-finite float return values become handler errors instead of invalid JSON."""
+
+    @tool
+    def bad_num() -> float:
+        return bad_val
+
+    res = make_py_call_handler([bad_num])({"name": "bad_num", "arguments": {}})
+    assert res["ok"] is False
+    assert "ValueError" in res["error"]
+
+
+def test_tool_registry_refuses_non_python_server_and_async_tools() -> None:
+    """sync_to_db rejects conflicting server kinds and @tool rejects async functions."""
+
+    async def async_fn(x: int) -> int:
+        return x
+
+    with pytest.raises(TypeError, match="Async tool functions"):
+        tool(async_fn)
+
+    @tool
+    def ok_fn(x: int) -> int:
+        return x
+
+    registry = make_py_call_handler([ok_fn], server_id="shared")
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('shared', 'sql', '{\"max_rows\":5}')"
+        )
+        with pytest.raises(ValueError, match="already exists with kind 'sql'"):
+            registry.sync_to_db(conn)
+        kind = conn.execute("SELECT kind FROM tool_servers WHERE id = 'shared'").fetchone()[0]
+        assert kind == "sql"

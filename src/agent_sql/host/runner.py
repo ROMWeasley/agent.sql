@@ -73,7 +73,7 @@ def run_kernel(
     payload = {} if input_data is None else input_data
     if not isinstance(payload, dict):
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
-    input_json = json.dumps(payload)
+    input_json = json.dumps(payload, allow_nan=False)
 
     def _stream() -> Iterator[Tick]:
         # An uncaught exception in a Python UDF aborts the SQLite query, so convert any
@@ -85,7 +85,7 @@ def run_kernel(
                 result = sys_fn(effects)
                 if not isinstance(result, dict):
                     raise TypeError(f"sys_fn must return a dict, got {type(result).__name__}")
-                return json.dumps(result)
+                return json.dumps(result, allow_nan=False)
             except Exception as exc:
                 return json.dumps(
                     {
@@ -185,7 +185,7 @@ def run_agent(
     payload = {} if input_data is None else input_data
     if not isinstance(payload, dict):
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
-    input_json = json.dumps(payload)
+    input_json = json.dumps(payload, allow_nan=False)
 
     executor = AsyncBatchExecutor()
     kernel_conn_box: list[sqlite3.Connection | None] = [None]
@@ -209,6 +209,7 @@ def run_agent(
                     r
                     for r in err_rows
                     if r["kind"] not in ("agent_missing_model", "agent_unknown_model")
+                    and not (r["kind"] == "invalid_setting" and r["entity_id"] == "default_model")
                 ]
             if err_rows:
                 summary = "; ".join(f"{r['entity_id']}: {r['message']}" for r in err_rows)

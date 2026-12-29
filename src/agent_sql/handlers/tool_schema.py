@@ -191,6 +191,10 @@ def build_tool_spec(
     """Inspect a typed Python function and construct its ToolSpec and JSON Schema."""
     if not callable(fn):
         raise TypeError(f"@tool target must be callable, got {type(fn).__name__}")
+    if inspect.iscoroutinefunction(fn) or (
+        not inspect.isfunction(fn) and inspect.iscoroutinefunction(type(fn).__call__)
+    ):
+        raise TypeError(f"Async tool functions are not supported: {getattr(fn, '__name__', fn)!r}")
 
     tool_name = validate_identifier(fn.__name__ if name is None else name, "tool name")
     raw_doc = inspect.getdoc(fn) or ""
