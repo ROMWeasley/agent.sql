@@ -150,7 +150,7 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, invalid `sql` server configs `sql_server_invalid_config`, and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
 
 **Runtime:**
 
@@ -230,16 +230,38 @@ Tools are always *declared* in SQL (rows in `tools`). Their *implementation* can
 
 `sql.query` exists because SQLite has no `eval`: the kernel cannot execute SQL text stored in a table. The handler runs that text on a **separate read-only connection** (`mode=ro`, `PRAGMA query_only`). No impure UDFs are registered on that connection, `sys()` in particular. A `sqlite3.set_authorizer()` callback restricts it to allowlisted tables and views (never trusting the spoofable `source` parameter, so CTEs shadowing view names cannot bypass the check), denies `ATTACH`, `PRAGMA`, writes, and `sqlite_*` tables, and enforces `set_progress_handler` timeout/cancellation plus `max_rows`/`max_bytes` caps. When `tool_servers.config.allowed_tables` is omitted, the default allowlist permits built-in observability tables/views only (`runs`, `trace`, `effects`, `run_summary`, `trace_timeline`, plus `json_each`/`json_tree`). Custom `allowed_tables` replaces that default and must list underlying tables when querying views. Optional `tool_servers.config` keys: `max_rows` (default `100`), `max_bytes` (default `65536`), and `timeout_s` (default `5.0`). The handler binds tool arguments as named parameters (JSON-serializing dict/list values) and returns `{"columns": [...], "rows": [{...}, ...], "row_count": N, "truncated": bool}`; hitting `max_rows` or `max_bytes` stops cleanly with `truncated: true` (erroring only if the first row alone exceeds `max_bytes`). This lets anyone write tools in SQL (including self-inspecting agents) without touching the kernel. It is *not* a way to run the kernel recursively.
 
-MCP discovery can be written in SQL as a separate statement outside the kernel, because `sys()` is just a function. `tools.list` uses a fresh discovery id and is not part of any run's journal:
+MCP servers (`kind = 'mcp'`) use a minimal zero-dependency stdio JSON-RPC 2.0 client (`handlers/mcp_stdio.py` + `handlers/mcp.py`). Server config lives in `tool_servers.config` as `{"command": ["python3", "server.py"], "cwd": "...", "env_vars": ["..."], "timeout_s": 30}` (`command` required non-empty argv array with `shell=False`; optional `cwd`, uppercase `env_vars` allowlist, and positive `timeout_s`). Child processes receive only a safe baseline environment (`PATH`, `HOME`, `TMPDIR`, `TEMP`, `TMP`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `VIRTUAL_ENV`, `PYTHONPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SYSTEMROOT`) plus allowlisted `env_vars`, so unrelated host secrets (such as `GEMINI_API_KEY`) never leak. `McpToolHandler` pools one initialized stdio session per `(server_id, config)` across a run and terminates all child processes when `run_agent()` exits; JSON-RPC protocol errors keep the session alive, while timeouts, crashes, and cancellation evict it. Successful `tools/call` responses unwrap `structuredContent` when present, else join all-text `content` blocks with `"\n"`, else return the `content` list; `isError: true` returns `{"ok": false, "error": ...}`.
+
+MCP discovery runs outside the kernel loop via `kernel/discover.sql` (wrapped by `host/discover.py` and `agent-sql discover [server_id] [--agent AGENT] [--json]`), executing one batched `sys()` call to `tools.list` (closing each one-shot session immediately) and upserting returned tools into `tools`:
 
 ```sql
+WITH req(batch) AS (
+    SELECT COALESCE((
+        SELECT json_group_array(
+            json_object('id', 'discover_' || s.id, 'op', 'tools.list',
+                        'args', json_object('server', s.id, 'config', json(s.config)))
+            ORDER BY s.id ASC
+        )
+        FROM tool_servers AS s
+        WHERE s.kind = 'mcp' AND (:server_id IS NULL OR s.id = :server_id)
+    ), '[]')
+),
+batch_res(payload) AS MATERIALIZED (
+    SELECT CASE WHEN json_array_length(req.batch) > 0 THEN sys(req.batch) ELSE '{}' END FROM req
+)
 INSERT INTO tools (server_id, name, description, input_schema)
-SELECT s.id, t.value->>'name', t.value->>'description', t.value->'inputSchema'
-FROM tool_servers s,
-     json_each(sys(json_array(json_object('id', 'discover_'||s.id, 'op', 'tools.list',
- 'args', json_object('server', s.id))))
-               -> ('$.discover_'||s.id||'.value')) t
-WHERE s.kind = 'mcp';
+SELECT s.id, t.value ->> '$.name', COALESCE(t.value ->> '$.description', ''),
+       COALESCE(CASE WHEN json_type(t.value, '$.inputSchema') = 'object'
+                     THEN json(t.value -> '$.inputSchema') END,
+                '{"type":"object","properties":{}}')
+FROM tool_servers AS s CROSS JOIN batch_res AS br
+JOIN json_each(CASE WHEN json_type(br.payload, '$.discover_' || s.id || '.ok') = 'true'
+                    THEN br.payload -> ('$.discover_' || s.id || '.value') ELSE '[]' END) AS t
+WHERE s.kind = 'mcp' AND (:server_id IS NULL OR s.id = :server_id)
+ON CONFLICT(server_id, name) DO UPDATE SET
+    description = excluded.description,
+    input_schema = excluded.input_schema
+RETURNING server_id, name;
 ```
 
 ---
