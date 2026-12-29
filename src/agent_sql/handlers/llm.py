@@ -1,6 +1,7 @@
 """Stateless OpenAI-compatible llm.chat handler with Google Gemini support."""
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -11,6 +12,8 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Any
+
+from agent_sql.host.batch import current_item_cancel, current_item_deadline
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_HYDROGEN_MODEL = "gemini-4-hydrogen"
@@ -208,9 +211,25 @@ class OpenAIChatHandler:
         self._cancel_event = cancel_event
         self._transport = _default_transport if transport is None else transport
 
-    def _sleep(self, delay_s: float) -> bool:
-        if self._cancel_event is not None:
-            return not self._cancel_event.wait(delay_s)
+    def _is_cancelled(self, item_cancel: threading.Event | None) -> bool:
+        return (self._cancel_event is not None and self._cancel_event.is_set()) or (
+            item_cancel is not None and item_cancel.is_set()
+        )
+
+    def _sleep(self, delay_s: float, item_cancel: threading.Event | None = None) -> bool:
+        if item_cancel is not None and self._cancel_event is not None:
+            end = time.monotonic() + delay_s
+            while True:
+                if self._is_cancelled(item_cancel):
+                    return False
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    return True
+                if item_cancel.wait(min(rem, 0.05)):
+                    return False
+        event = item_cancel if item_cancel is not None else self._cancel_event
+        if event is not None:
+            return not event.wait(delay_s)
         time.sleep(delay_s)
         return True
 
@@ -260,12 +279,27 @@ class OpenAIChatHandler:
             if key in cfg:
                 payload[key] = cfg[key]
 
-        raw_timeout = cfg.get("timeout_s", self._timeout_s)
+        base_timeout = (
+            float(self._timeout_s)
+            if math.isfinite(float(self._timeout_s)) and float(self._timeout_s) > 0.0
+            else 60.0
+        )
+        raw_timeout = cfg.get("timeout_s")
         req_timeout = (
             float(raw_timeout)
-            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
-            else self._timeout_s
+            if (
+                isinstance(raw_timeout, (int, float))
+                and not isinstance(raw_timeout, bool)
+                and math.isfinite(float(raw_timeout))
+                and float(raw_timeout) > 0.0
+            )
+            else base_timeout
         )
+        item_cancel = current_item_cancel()
+        deadline = time.monotonic() + req_timeout
+        batch_deadline = current_item_deadline()
+        if batch_deadline is not None:
+            deadline = min(deadline, batch_deadline)
         raw_retries = cfg.get("transport_retries", self._max_retries)
         retries = (
             max(0, int(raw_retries))
@@ -284,13 +318,16 @@ class OpenAIChatHandler:
         body = json.dumps(payload).encode("utf-8")
 
         for attempt in range(retries + 1):
-            if self._cancel_event is not None and self._cancel_event.is_set():
+            if self._is_cancelled(item_cancel):
                 return {"ok": False, "error": "cancelled"}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return {"ok": False, "error": "timeout"}
 
             retry_delay: float | None = None
             last_error: str
             try:
-                status, resp_headers, resp_body = self._transport(url, headers, body, req_timeout)
+                status, resp_headers, resp_body = self._transport(url, headers, body, remaining)
             except (TimeoutError, urllib.error.URLError, OSError, ValueError) as exc:
                 last_error = f"Transport error: {exc}"
                 if isinstance(exc, ValueError):
@@ -308,9 +345,16 @@ class OpenAIChatHandler:
                     parsed_after if parsed_after is not None else self._base_delay_s * (2**attempt)
                 )
 
+            if self._is_cancelled(item_cancel):
+                return {"ok": False, "error": "cancelled"}
             if attempt >= retries:
                 return {"ok": False, "error": last_error}
-            if retry_delay is not None and retry_delay > 0 and not self._sleep(retry_delay):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or (retry_delay is not None and retry_delay >= remaining):
+                return {"ok": False, "error": "timeout"}
+            if retry_delay is not None and retry_delay > 0 and not self._sleep(
+                retry_delay, item_cancel
+            ):
                 return {"ok": False, "error": "cancelled"}
 
         return {"ok": False, "error": "llm.chat exhausted retries"}

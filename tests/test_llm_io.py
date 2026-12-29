@@ -568,3 +568,95 @@ def test_sigint_aborts_run_agent_cleanly_and_truncates_wal(tmp_path: Path) -> No
         # Turn 1 llm.chat completed and persisted; cancelled slow_tool was not journaled.
         effects = conn.execute("SELECT op FROM effects").fetchall()
         assert [r["op"] for r in effects] == ["llm.chat"]
+
+
+def test_llm_retry_respects_shared_deadline_and_batch_timeout() -> None:
+    """OpenAIChatHandler stops retrying once total deadline or batch timeout elapses."""
+    attempts: list[float] = []
+
+    def slow_503(_url: str, _hdrs: dict[str, str], _body: bytes, timeout_s: float) -> Any:
+        attempts.append(timeout_s)
+        time.sleep(0.18)
+        return 503, {}, b'{"error":"busy"}'
+
+    handler = OpenAIChatHandler(
+        timeout_s=0.12, max_retries=2, base_delay_s=0.02, transport=slow_503
+    )
+    args = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": {
+            "id": "m",
+            "model": "test-model",
+            "base_url": "http://example.invalid/v1",
+            "config": {"transport_retries": 2},
+        },
+    }
+    standalone = handler(args)
+    assert standalone == {"ok": False, "error": "timeout"}
+    assert len(attempts) == 1
+
+    attempts.clear()
+    with AsyncBatchExecutor(default_timeout_s=0.12) as executor:
+        res = executor.execute_batch(
+            [("e1", "llm.chat", "{}", args, 0.12)],
+            {"llm.chat": handler},
+            lambda _i, _o, _a, c: c,
+        )
+    # Give orphaned thread time to finish attempt 1; it must never start attempt 2.
+    time.sleep(0.12)
+    assert res["e1"]["ok"] is False and res["e1"]["error"] == "timeout"
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -5, True, "bad"])
+def test_model_timeout_validation_and_non_positive_fallback(bad_timeout: Any) -> None:
+    """definition_errors rejects invalid model timeout_s; executor ignores <= 0 timeouts."""
+    with closing(open_db()) as conn:
+        register_google_model(
+            conn,
+            model_id="bad_m",
+            model_name=GEMINI_HYDROGEN_MODEL,
+            config={"timeout_s": bad_timeout},
+        )
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a', 'llm', 'bad_m')")
+        errs = conn.execute(
+            "SELECT kind, entity_id FROM definition_errors WHERE kind = 'model_invalid_config'"
+        ).fetchall()
+        assert [(r["kind"], r["entity_id"]) for r in errs] == [("model_invalid_config", "bad_m")]
+        scoped = conn.execute(
+            "SELECT kind, entity_id FROM agent_definition_errors WHERE root_agent_id = 'a'"
+        ).fetchall()
+        assert ("model_invalid_config", "bad_m") in {(r["kind"], r["entity_id"]) for r in scoped}
+
+    def slow_handler(_args: dict[str, Any]) -> dict[str, Any]:
+        time.sleep(0.25)
+        return {"ok": True, "value": "should_timeout"}
+
+    with AsyncBatchExecutor(default_timeout_s=0.05) as executor:
+        res = executor.execute_batch(
+            [("e1", "slow", "{}", {}, 0.0)],
+            {"slow": slow_handler},
+            lambda _i, _o, _a, c: c,
+        )
+    assert res["e1"]["ok"] is False and res["e1"]["error"] == "timeout"
+
+    seen_timeouts: list[float] = []
+
+    def ok_transport(_u: str, _h: dict[str, str], _b: bytes, t: float) -> Any:
+        seen_timeouts.append(t)
+        return 200, {}, b'{"choices":[{"message":{"content":"ok"}}]}'
+
+    llm = OpenAIChatHandler(timeout_s=1.5, transport=ok_transport)
+    out = llm(
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "model": {
+                "id": "m",
+                "model": "test",
+                "base_url": "http://example.invalid/v1",
+                "config": {"timeout_s": bad_timeout},
+            },
+        }
+    )
+    assert out["ok"] is True
+    assert 0.5 < seen_timeouts[0] <= 1.5

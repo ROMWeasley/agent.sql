@@ -1,6 +1,7 @@
 """Stateless sys() effect dispatcher with journal-backed idempotency."""
 
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
@@ -151,7 +152,12 @@ class SysDispatcher:
         raw_timeout = eff.get("timeout_s")
         timeout_s = (
             float(raw_timeout)
-            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            if (
+                isinstance(raw_timeout, (int, float))
+                and not isinstance(raw_timeout, bool)
+                and math.isfinite(float(raw_timeout))
+                and float(raw_timeout) > 0.0
+            )
             else None
         )
         return (eff_id, op, canonical_args, args, timeout_s)

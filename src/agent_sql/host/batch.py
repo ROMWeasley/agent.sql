@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import inspect
+import math
 import queue
 import threading
 import time
@@ -14,6 +15,29 @@ from typing import Any
 type BatchItem = tuple[str, str, str, dict[str, Any], float | None]
 type PersistCallback = Callable[[str, str, str, dict[str, Any]], dict[str, Any]]
 type AnyHandler = Callable[[dict[str, Any]], Any]
+
+_worker_ctx = threading.local()
+
+
+def current_item_cancel() -> threading.Event | None:
+    """Return the per-effect cancel event for the sync handler running on this thread."""
+    event = getattr(_worker_ctx, "cancel_event", None)
+    return event if isinstance(event, threading.Event) else None
+
+
+def current_item_deadline() -> float | None:
+    """Return the monotonic deadline for the sync handler running on this thread."""
+    deadline = getattr(_worker_ctx, "deadline", None)
+    return float(deadline) if isinstance(deadline, (int, float)) else None
+
+
+def _positive_timeout(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) and fval > 0.0 else None
 
 
 def with_timing(result: dict[str, Any], elapsed_ms: int) -> dict[str, Any]:
@@ -72,6 +96,8 @@ class AsyncBatchExecutor:
         self._loop = asyncio.new_event_loop()
         self._loop_ready = threading.Event()
         self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._item_cancels: set[threading.Event] = set()
+        self._item_cancels_lock = threading.Lock()
         self._semaphores: dict[tuple[str, int], asyncio.Semaphore] = {}
         self._closed = False
         self._loop_thread = threading.Thread(
@@ -97,6 +123,9 @@ class AsyncBatchExecutor:
     def cancel(self) -> None:
         """Signal cancellation and abort all active asyncio effect tasks immediately."""
         self.cancel_event.set()
+        with self._item_cancels_lock:
+            for ev in list(self._item_cancels):
+                ev.set()
         if self._closed or not self._loop.is_running():
             return
 
@@ -158,9 +187,15 @@ class AsyncBatchExecutor:
                 )
                 return
 
-            timeout = self.default_timeout_s if per_timeout is None else per_timeout
+            timeout = _positive_timeout(per_timeout)
+            if timeout is None:
+                timeout = _positive_timeout(self.default_timeout_s)
             limit_key = _model_limit_key(op, args)
             sem_ctx = self._get_semaphore(limit_key) if limit_key is not None else nullcontext()
+
+            item_cancel = threading.Event()
+            with self._item_cancels_lock:
+                self._item_cancels.add(item_cancel)
 
             t0 = time.perf_counter()
             completion: dict[str, Any]
@@ -169,27 +204,43 @@ class AsyncBatchExecutor:
                     if self.cancel_event.is_set():
                         raise asyncio.CancelledError
 
+                    item_deadline = time.monotonic() + timeout if timeout is not None else None
+
+                    def _call_sync() -> Any:
+                        _worker_ctx.cancel_event = item_cancel
+                        _worker_ctx.deadline = item_deadline
+                        try:
+                            return handler(args)
+                        finally:
+                            _worker_ctx.cancel_event = None
+                            _worker_ctx.deadline = None
+
                     async def _invoke() -> Any:
                         if inspect.iscoroutinefunction(handler):
                             return await handler(args)
-                        return await self._loop.run_in_executor(self._pool, handler, args)
+                        return await self._loop.run_in_executor(self._pool, _call_sync)
 
                     raw = (
                         await asyncio.wait_for(_invoke(), timeout=timeout)
-                        if timeout is not None and timeout > 0
+                        if timeout is not None
                         else await _invoke()
                     )
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 completion = normalize_handler_output(raw, op, elapsed_ms)
             except TimeoutError:
+                item_cancel.set()
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 completion = {"ok": False, "error": "timeout", "meta": {"ms": elapsed_ms}}
             except asyncio.CancelledError:
+                item_cancel.set()
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 completion = {"ok": False, "error": "cancelled", "meta": {"ms": elapsed_ms}}
             except Exception as exc:
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 completion = {"ok": False, "error": str(exc), "meta": {"ms": elapsed_ms}}
+            finally:
+                with self._item_cancels_lock:
+                    self._item_cancels.discard(item_cancel)
 
             done_q.put((eff_id, op, canonical_args, completion))
 

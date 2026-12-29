@@ -699,6 +699,20 @@ WHERE a.kind = 'llm'
 UNION ALL
 
 SELECT
+    'model_invalid_config' AS kind,
+    m.id AS entity_id,
+    'model config.timeout_s must be a positive number' AS message
+FROM models AS m
+WHERE json_type(m.config) = 'object'
+  AND json_type(m.config, '$.timeout_s') IS NOT NULL
+  AND (
+      json_type(m.config, '$.timeout_s') NOT IN ('integer', 'real')
+      OR CAST(m.config ->> '$.timeout_s' AS REAL) <= 0.0
+  )
+
+UNION ALL
+
+SELECT
     'sql_tool_missing_body' AS kind,
     t.server_id || '.' || t.name AS entity_id,
     'sql tool requires a non-empty SQL body' AS message
@@ -926,13 +940,28 @@ JOIN definition_errors AS de
           'invalid_setting',
           'empty_tool_server_binding',
           'sql_tool_missing_body',
-          'sql_server_invalid_config'
+          'sql_server_invalid_config',
+          'model_invalid_config'
       )
       AND EXISTS (
           SELECT 1
           FROM reachable AS r
           WHERE r.root_agent_id = root.id
             AND r.agent_id = de.entity_id
+      )
+  )
+  OR (
+      de.kind = 'model_invalid_config'
+      AND EXISTS (
+          SELECT 1
+          FROM reachable AS r
+          JOIN agents AS a ON a.id = r.agent_id
+          WHERE r.root_agent_id = root.id
+            AND a.kind = 'llm'
+            AND COALESCE(
+                a.model_id,
+                (SELECT s.value FROM settings AS s WHERE s.key = 'default_model')
+            ) = de.entity_id
       )
   )
   OR (

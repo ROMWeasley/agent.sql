@@ -213,7 +213,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     w.pending,
                     '$[#]',
                     CASE
-                        WHEN m.id IS NOT NULL AND json_type(m.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
+                        WHEN m.id IS NOT NULL
+                         AND json_type(m.config, '$.timeout_s') IN ('integer', 'real')
+                         AND CAST(m.config ->> '$.timeout_s' AS REAL) > 0.0 THEN json_object(
                             'id', 'e' || (w.seq + 1),
                             'op', 'llm.chat',
                             'timeout_s', json(m.config -> '$.timeout_s'),
@@ -682,7 +684,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$[#]',
                     CASE
                         WHEN (resolved.value ->> '$.server_kind') = 'sql'
-                         AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real') THEN
+                         AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
+                         AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN
                             json_object(
                                 'id', dep_id.value,
                                 'op', 'sql.query',
@@ -1269,7 +1272,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'args', json(eff_args.value)
             )
             WHEN (resolved.value ->> '$.server_kind') = 'sql'
-             AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real') THEN json_object(
+             AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
+             AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN json_object(
                 'id', 'e' || (w.seq + 1),
                 'op', 'sql.query',
                 'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
