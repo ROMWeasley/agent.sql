@@ -1,6 +1,6 @@
-# 01 — Draft & Review Loop
+# 01 - Draft & Review Loop
 
-A sequential workflow runs a draft-and-review loop up to 3 times until the reviewer replies APPROVED, then emits the final release note via `io.emit`. Showcases sequential, loop (until + max iterations), call / io.emit, `{key}` templates, cost and turn limits, and read-only replay — all defined in pure SQL.
+A sequential workflow runs a draft-and-review loop up to 3 times until the reviewer replies APPROVED, then emits the final release note via `io.emit`. Showcases sequential, loop (until + max iterations), call / io.emit, `{key}` templates, cost and turn limits, and read-only replay, all defined in pure SQL.
 
 ```mermaid
 flowchart LR
@@ -94,6 +94,11 @@ ok  run #2  agent=draft_review  status=done  ticks=36  effects=3  trace=36 (5 ck
 
 [workflow.sql](workflow.sql) hold the complete declarative definition of this workflow. There are no Python agent classes, graphs, or loop code anywhere, just SQL rows. Once those rows are loaded, step 3 (`agent-sql run draft_review ...`) executes the entire draft-review loop, exit check, and output handoff inside a single recursive SQL query ([src/agent_sql/kernel/kernel.sql](../../src/agent_sql/kernel/kernel.sql)). Python only steps in when the query asks for external I/O (LLM calls and emitting text).
 
+## What to look for in trace
+
+- The `loop` step spawns `drafter` (`t5`) and `reviewer` (`t15`) as child tasks and checks the `until` condition in pure SQL before continuing.
+- `announce` emits the final note at `t29` (`io.emit`) by rendering `{loop_out.draft}` from the parent scope, and `replay` verifies the full 36-tick run with zero LLM calls.
+
 <details>
 <summary>View workflow.sql</summary>
 
@@ -172,3 +177,6 @@ INSERT INTO agent_children (parent_id, position, child_id) VALUES
 ```
 
 </details>
+
+---
+Next: [02 - Triage, Parallel Review & Map Fan-out](../02_triage_and_fanout/README.md)

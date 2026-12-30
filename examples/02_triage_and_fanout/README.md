@@ -1,4 +1,4 @@
-# 02 — Triage, Parallel Review & Map Fan-out
+# 02 - Triage, Parallel Review & Map Fan-out
 
 A classifier labels an incoming request as complex or simple, a router sends simple requests straight to a quick reply, and complex requests fan out to three parallel reviewers plus a map step over the file list before synthesizing a summary and calling a deterministic Python formatting tool via `$ref`. It also demonstrates **multi-model routing**: routine steps run on the fast `default` model, while security review and final synthesis escalate to the `strong` model.
 
@@ -127,9 +127,14 @@ ok  run #1  agent=triage_request  status=done  ticks=83  effects=8  trace=83 (8 
 
 </details>
 
-[workflow.sql](workflow.sql) is the complete declarative definition of this workflow — routing rules, model selection per step (`default` vs `strong`), parallel fan-out, array mapping, and `$ref` tool wiring are all SQL rows (and [tools.py](tools.py) is a single 9-line formatting function). Once loaded, step 3 executes the entire graph and batches all concurrent LLM calls inside a single recursive SQL query ([src/agent_sql/kernel/kernel.sql](../../src/agent_sql/kernel/kernel.sql)).
+[workflow.sql](workflow.sql) is the complete declarative definition of this workflow: routing rules, model selection per step (`default` vs `strong`), parallel fan-out, array mapping, and `$ref` tool wiring are all SQL rows (and [tools.py](tools.py) is a single 9-line formatting function). Once loaded, step 3 executes the entire graph and batches all concurrent LLM calls inside a single recursive SQL query ([src/agent_sql/kernel/kernel.sql](../../src/agent_sql/kernel/kernel.sql)).
 
 If your provider only gives you one model, point both `default` and `strong` to the same model name in your setup SQL.
+
+## What to look for in trace
+
+- `t27` batches all 3 parallel reviewer calls into one `sys()` call (`652ms`) and `t48` batches both `map` file-tagging calls (`527ms`), keeping total wall time (`2063ms`) well below total effect time (`3319ms`).
+- `t76` invokes the Python formatting tool via `$ref` (`py.call(format_triage_report)`), passing resolved scope fields straight from SQL.
 
 <details>
 <summary>View workflow.sql</summary>
@@ -230,3 +235,6 @@ INSERT INTO agent_children (parent_id, position, child_id, condition) VALUES
 ```
 
 </details>
+
+---
+Previous: [01 - Draft & Review Loop](../01_draft_review_loop/README.md) | Next: [03 - Self-Inspecting SQL Agent](../03_self_inspector/README.md)
