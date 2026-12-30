@@ -1,15 +1,15 @@
 # 02 — Triage, Parallel Review & Map Fan-out
 
-A classifier labels an incoming request as complex or simple, a router sends simple requests straight to a quick reply, and complex requests fan out to three parallel reviewers plus a map step over the file list before synthesizing a summary and calling a deterministic Python formatting tool via `$ref`. Showcases router conditions, parallel batching, map over an array, Python `@tool` calls with `$ref`, and read-only replay.
+A classifier labels an incoming request as complex or simple, a router sends simple requests straight to a quick reply, and complex requests fan out to three parallel reviewers plus a map step over the file list before synthesizing a summary and calling a deterministic Python formatting tool via `$ref`. It also demonstrates **multi-model routing**: routine steps run on the fast `default` model, while security review and final synthesis escalate to the `strong` model.
 
 ```mermaid
 flowchart LR
-    in(["Input: prompt + files"]) --> clf["classifier (llm)<br/>output_key: route"]
+    in(["Input: prompt + files"]) --> clf["classifier (default)<br/>output_key: route"]
     clf --> rtr{"triage_router<br/>(router)"}
-    rtr -- "route == 'complex'" --> par["parallel_checks<br/>(security, clarity, effort)"]
-    par --> mp["tag_files (map)<br/>over $.files"]
-    mp --> syn["synthesizer (llm)<br/>output_key: summary"]
-    rtr -- "default" --> qr["quick_reply (llm)<br/>output_key: summary"]
+    rtr -- "route == 'complex'" --> par["parallel_checks<br/>security (strong), clarity (default), effort (default)"]
+    par --> mp["tag_files (map, default)<br/>over $.files"]
+    mp --> syn["synthesizer (strong)<br/>output_key: summary"]
+    rtr -- "default" --> qr["quick_reply (default)<br/>output_key: summary"]
     syn --> fmt["format_report (call)<br/>@tool via $ref"]
     qr --> fmt
     fmt --> out(["Done"])
@@ -29,7 +29,7 @@ Set `MOCK_LLM_PORT` if port 8765 is already in use.
 ```bash
 DB=demo02.db
 
-# 1. Configure the default model (use examples/models_mock.sql for offline mock)
+# 1. Configure the default and strong models (use examples/models_mock.sql for offline mock)
 export GEMINI_API_KEY="your-key"
 uv run agent-sql --db "$DB" sql -f examples/models.sql
 
@@ -50,7 +50,86 @@ uv run agent-sql --db "$DB" trace
 uv run agent-sql --db "$DB" replay
 ```
 
-[workflow.sql](workflow.sql) is the complete declarative definition of this workflow — routing rules, parallel fan-out, array mapping, and `$ref` tool wiring are all SQL rows (and [tools.py](tools.py) is a single 9-line formatting function). Once loaded, step 3 executes the entire graph and batches all concurrent LLM calls inside a single recursive SQL query ([src/agent_sql/kernel/kernel.sql](../../src/agent_sql/kernel/kernel.sql)).
+<details>
+<summary>Example output (run + trace + replay)</summary>
+
+```console
+$ uv run agent-sql --db "$DB" check
+ok (13 agents, 2 models, 1 tools)
+
+$ uv run agent-sql --db "$DB" run triage_request \
+    --tools examples/02_triage_and_fanout/tools.py \
+    '{"prompt": "Migrate auth tokens to short-lived JWTs with security audit", "files": ["auth.py", "middleware.py"]}' \
+    --stream
+  tick 5   effect  llm.chat
+  tick 27  effect  llm.chat, llm.chat, llm.chat
+  tick 48  effect  llm.chat, llm.chat
+  tick 62  effect  llm.chat
+  tick 76  effect  py.call(format_triage_report)
+  tick 82  done  tokens=1963  wall=2063ms
+{"route": "complex", "report": "[TRIAGE: COMPLEX]\nFeasible and low-risk with proper signing/key management; clarify scope, milestones, and rollback plan before starting (~2-3 weeks).", ...}
+
+$ uv run agent-sql --db "$DB" trace
+run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319ms)  wall=2063ms
+──────────────────────────────────────────────────────────────────────────────
+  t0   sched
+  t1   step     task=t1
+  t3   llm_step task=t2
+  t5   effect   e3 llm.chat -> ok (272ms)
+  t7   llm_step task=t2
+  t9   step     task=t1
+  t11  step     task=t1
+  t13  step     task=t4
+  t15  step     task=t5
+  t17  fanout   task=t6
+  t18  fanout   task=t6
+  t19  fanout   task=t6
+  t21  llm_step task=t7
+  t23  llm_step task=t8
+  t25  llm_step task=t9
+  t27  effect   e10 llm.chat -> ok, e11 llm.chat -> ok, e12 llm.chat -> ok (652ms)
+  t29  llm_step task=t7
+  t31  llm_step task=t8
+  t33  llm_step task=t9
+  t35  fanout   task=t6
+  t37  step     task=t5
+  t39  step     task=t5
+  t41  fanout   task=t13
+  t42  fanout   task=t13
+  t44  llm_step task=t14
+  t46  llm_step task=t15
+  t48  effect   e16 llm.chat -> ok, e17 llm.chat -> ok (527ms)
+  t50  llm_step task=t14
+  t52  llm_step task=t15
+  t54  fanout   task=t13
+  t56  step     task=t5
+  t58  step     task=t5
+  t60  llm_step task=t18
+  t62  effect   e19 llm.chat -> ok (612ms)
+  t64  llm_step task=t18
+  t66  step     task=t5
+  t68  step     task=t4
+  t70  step     task=t1
+  t72  step     task=t1
+  t74  call_step task=t20
+  t76  effect   e21 py.call(format_triage_report) -> ok (0ms)
+  t78  call_step task=t20
+  t80  step     task=t1
+  t82  halt     done
+──────────────────────────────────────────────────────────────────────────────
+result: {"route": "complex", "report": "[TRIAGE: COMPLEX]\nFeasible and low-risk with proper signing/key management; clarify scope, milestones, and rollback plan before starting (~2-3 weeks).", ...}
+
+$ uv run agent-sql --db "$DB" replay
+ok  run #1  agent=triage_request  status=done  ticks=83  effects=8  trace=83 (8 ckpt)
+```
+
+*(Full nested `triage.deep` JSON shortened for readability.)*
+
+</details>
+
+[workflow.sql](workflow.sql) is the complete declarative definition of this workflow — routing rules, model selection per step (`default` vs `strong`), parallel fan-out, array mapping, and `$ref` tool wiring are all SQL rows (and [tools.py](tools.py) is a single 9-line formatting function). Once loaded, step 3 executes the entire graph and batches all concurrent LLM calls inside a single recursive SQL query ([src/agent_sql/kernel/kernel.sql](../../src/agent_sql/kernel/kernel.sql)).
+
+If your provider only gives you one model, point both `default` and `strong` to the same model name in your setup SQL.
 
 <details>
 <summary>View workflow.sql</summary>
@@ -68,7 +147,7 @@ VALUES (
 
 INSERT OR REPLACE INTO agents (id, kind, model_id, instruction, output_key, config)
 VALUES (
-    'security_check', 'llm', 'default',
+    'security_check', 'llm', 'strong',
     'Check this request for security risks in one sentence.',
     'security', '{"max_turns": 2}'
 );
@@ -105,7 +184,7 @@ VALUES (
 
 INSERT OR REPLACE INTO agents (id, kind, model_id, instruction, output_key, config)
 VALUES (
-    'synthesizer', 'llm', 'default',
+    'synthesizer', 'llm', 'strong',
     'Synthesize a brief review from these notes — Security: {checks.security} | Clarity: {checks.clarity} | Effort: {checks.effort} | Files: {file_tags}',
     'summary', '{"max_turns": 2}'
 );

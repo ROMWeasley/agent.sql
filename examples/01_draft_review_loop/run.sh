@@ -49,6 +49,6 @@ fi
 run uv run agent-sql --db "$DB" sql -f "$DEMO_DIR/workflow.sql"
 run uv run agent-sql --db "$DB" check
 run uv run agent-sql --db "$DB" run draft_review \
-    '{"topic": "SQLite recursive agent runtime v1"}' --stream
+    '{"topic": "Dark mode support and keyboard shortcuts for a markdown note app"}' --stream
 run uv run agent-sql --db "$DB" trace
 run uv run agent-sql --db "$DB" replay

@@ -45,9 +45,11 @@ def test_model_presets_load_cleanly(tmp_path: Path, filename: str) -> None:
         default_model = conn.execute(
             "SELECT value FROM settings WHERE key = 'default_model'"
         ).fetchone()[0]
-        model_id = conn.execute("SELECT id FROM models WHERE id = 'default'").fetchone()[0]
+        model_ids = {
+            row[0] for row in conn.execute("SELECT id FROM models").fetchall()
+        }
     assert default_model == "default"
-    assert model_id == "default"
+    assert {"default", "strong"}.issubset(model_ids)
 
 
 def test_mock_server_health_and_end_to_end_replay(tmp_path: Path) -> None:
@@ -100,10 +102,17 @@ def test_mock_server_health_and_end_to_end_replay(tmp_path: Path) -> None:
         ([{"role": "system", "content": "Write a release note for: demo"}], "excited"),
         (
             [{"role": "system", "content": "Write a release note. Feedback: more concise."}],
-            "WITH RECURSIVE",
+            "keyboard shortcuts",
         ),
         (
-            [{"role": "system", "content": "Reply with exactly APPROVED. Draft: v1 replay."}],
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Reply with exactly APPROVED. Draft: dark mode and keyboard shortcuts."
+                    ),
+                }
+            ],
             "APPROVED",
         ),
         (

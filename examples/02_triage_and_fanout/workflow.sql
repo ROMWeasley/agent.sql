@@ -10,7 +10,7 @@ VALUES (
 
 INSERT OR REPLACE INTO agents (id, kind, model_id, instruction, output_key, config)
 VALUES (
-    'security_check', 'llm', 'default',
+    'security_check', 'llm', 'strong',
     'Check this request for security risks in one sentence.',
     'security', '{"max_turns": 2}'
 );
@@ -47,7 +47,7 @@ VALUES (
 
 INSERT OR REPLACE INTO agents (id, kind, model_id, instruction, output_key, config)
 VALUES (
-    'synthesizer', 'llm', 'default',
+    'synthesizer', 'llm', 'strong',
     'Synthesize a brief review from these notes — Security: {checks.security} | Clarity: {checks.clarity} | Effort: {checks.effort} | Files: {file_tags}',
     'summary', '{"max_turns": 2}'
 );

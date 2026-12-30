@@ -44,7 +44,7 @@ fi
 run uv run agent-sql --db "$DB" sql -f "$MODEL_SQL"
 if [[ "$MODE" != "--live" && "$PORT" != "8765" ]]; then
     run uv run agent-sql --db "$DB" sql \
-        "UPDATE models SET base_url = 'http://127.0.0.1:${PORT}/v1' WHERE id = 'default';"
+        "UPDATE models SET base_url = 'http://127.0.0.1:${PORT}/v1' WHERE id IN ('default', 'strong');"
 fi
 run uv run agent-sql --db "$DB" sql --tools "$DEMO_DIR/tools.py" -f "$DEMO_DIR/workflow.sql"
 run uv run agent-sql --db "$DB" check

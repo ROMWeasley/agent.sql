@@ -83,17 +83,21 @@ def generate_reply(
 
     # Draft & review loop (01_draft_review_loop).
     if "reply with exactly approved" in sys_low:
-        approved = "v1" in sys_low and "replay" in sys_low
-        msg = "APPROVED" if approved else "Make it more concise and mention deterministic replay."
+        approved = "dark mode" in sys_low and "keyboard shortcuts" in sys_low
+        msg = (
+            "APPROVED"
+            if approved
+            else "Make it more concise and explicitly mention dark mode and keyboard shortcuts."
+        )
         return {"role": "assistant", "content": msg}
     if "release note" in sys_low and "write" in sys_low:
-        improved = any(w in sys_low for w in ("concise", "metric", "replay", "sql"))
+        improved = "concise" in sys_low or "explicitly mention" in sys_low
         text = (
-            "agent.sql v1 runs an entire multi-agent loop inside one SQLite "
-            "WITH RECURSIVE query with deterministic replay from the effects journal."
+            "Dark mode and customizable keyboard shortcuts are now live, making long "
+            "markdown writing sessions easier on the eyes and faster to navigate."
             if improved
-            else "We are excited to announce a new release that introduces many useful "
-            "agent features built on top of SQLite for running workflows."
+            else "We are excited to announce a new update that introduces several visual "
+            "improvements and navigation features for users writing markdown notes."
         )
         return {"role": "assistant", "content": text}
 

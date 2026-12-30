@@ -35,7 +35,7 @@ uv run agent-sql --db "$DB" check
 
 # 3. Run the agent with live tick streaming
 uv run agent-sql --db "$DB" run draft_review \
-    '{"topic": "SQLite agent runtime"}' --stream
+    '{"topic": "Dark mode support and keyboard shortcuts for a markdown note app"}' --stream
 
 # 4. Inspect the execution timeline
 uv run agent-sql --db "$DB" trace
@@ -43,6 +43,54 @@ uv run agent-sql --db "$DB" trace
 # 5. Verify deterministic replay read-only (zero LLM calls)
 uv run agent-sql --db "$DB" replay
 ```
+
+<details>
+<summary>Example output (run + trace + replay)</summary>
+
+```console
+$ uv run agent-sql --db "$DB" check
+ok (5 agents, 1 models, 0 tools)
+
+$ uv run agent-sql --db "$DB" run draft_review \
+    '{"topic": "Dark mode support and keyboard shortcuts for a markdown note app"}' --stream
+  tick 7   effect  llm.chat
+  tick 17  effect  llm.chat
+Final release note:
+Introducing native Dark Mode for a comfortable, eye‑friendly writing experience, plus a suite of customizable keyboard shortcuts that speed up markdown formatting and navigation. Upgrade now to enjoy a sleek look and faster workflow in every note.
+  tick 29  effect  io.emit
+  tick 35  done  tokens=467  wall=1177ms
+{"topic": "Dark mode support and keyboard shortcuts for a markdown note app", "loop_out": {"topic": "Dark mode support and keyboard shortcuts for a markdown note app", "draft": "Introducing native Dark Mode for a comfortable, eye\u2011friendly writing experience, plus a suite of customizable keyboard shortcuts that speed up markdown formatting and navigation. Upgrade now to enjoy a sleek look and faster workflow in every note.", "review": "APPROVED"}}
+
+$ uv run agent-sql --db "$DB" trace
+run #2  agent=draft_review  model=-  status=done  tokens=467  effects=3 (1177ms)  wall=1177ms
+──────────────────────────────────────────────────────────────────────────────
+  t0   sched
+  t1   step     task=t1
+  t3   step     task=t2
+  t5   llm_step task=t3
+  t7   effect   e4 llm.chat -> ok (641ms)
+  t9   llm_step task=t3
+  t11  step     task=t2
+  t13  step     task=t2
+  t15  llm_step task=t5
+  t17  effect   e6 llm.chat -> ok (536ms)
+  t19  llm_step task=t5
+  t21  step     task=t2
+  t23  step     task=t1
+  t25  step     task=t1
+  t27  call_step task=t7
+  t29  effect   e8 io.emit -> ok (0ms)
+  t31  call_step task=t7
+  t33  step     task=t1
+  t35  halt     done
+──────────────────────────────────────────────────────────────────────────────
+result: {"topic": "Dark mode support and keyboard shortcuts for a markdown note app", "loop_out": {"topic": "Dark mode support and keyboard shortcuts for a markdown note app", "draft": "Introducing native Dark Mode for a comfortable, eye\u2011friendly writing experience, plus a suite of customizable keyboard shortcuts that speed up markdown formatting and navigation. Upgrade now to enjoy a sleek look and faster workflow in every note.", "review": "APPROVED"}}
+
+$ uv run agent-sql --db "$DB" replay
+ok  run #2  agent=draft_review  status=done  ticks=36  effects=3  trace=36 (5 ckpt)
+```
+
+</details>
 
 [workflow.sql](workflow.sql) hold the complete declarative definition of this workflow. There are no Python agent classes, graphs, or loop code anywhere, just SQL rows. Once those rows are loaded, step 3 (`agent-sql run draft_review ...`) executes the entire draft-review loop, exit check, and output handoff inside a single recursive SQL query ([src/agent_sql/kernel/kernel.sql](../../src/agent_sql/kernel/kernel.sql)). Python only steps in when the query asks for external I/O (LLM calls and emitting text).
 

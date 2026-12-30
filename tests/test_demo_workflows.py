@@ -46,7 +46,10 @@ def test_demo_01_draft_review_loop(tmp_path: Path) -> None:
     with mock_llm.start_mock_server() as base_url:
         with closing(open_db(db_path)) as conn:
             _load_sql_file(conn, EXAMPLES_DIR / "models_mock.sql")
-            conn.execute("UPDATE models SET base_url = ? WHERE id = 'default'", (base_url,))
+            conn.execute(
+                "UPDATE models SET base_url = ? WHERE id IN ('default', 'strong')",
+                (base_url,),
+            )
             _load_sql_file(conn, EXAMPLES_DIR / "01_draft_review_loop" / "workflow.sql")
             conn.commit()
             assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
@@ -54,15 +57,17 @@ def test_demo_01_draft_review_loop(tmp_path: Path) -> None:
         outcome = run_agent(
             db_path,
             agent_id="draft_review",
-            input_data={"topic": "SQLite recursive agent runtime v1"},
+            input_data={
+                "topic": "Dark mode support and keyboard shortcuts for a markdown note app"
+            },
             handlers={"io.emit": IoEmitHandler(output_fn=emitted.append)},
         )
 
     assert outcome.status == "done"
     loop_out = outcome.result["loop_out"]
     assert loop_out["review"] == "APPROVED"
-    assert "WITH RECURSIVE" in loop_out["draft"]
-    assert "replay" in loop_out["draft"]
+    assert "dark mode" in loop_out["draft"].lower()
+    assert "keyboard shortcuts" in loop_out["draft"].lower()
     assert len(emitted) == 1
     assert "Final release note:" in emitted[0]
     assert loop_out["draft"] in emitted[0]
@@ -110,7 +115,10 @@ def test_demo_02_triage_and_fanout(
     with mock_llm.start_mock_server() as base_url:
         with closing(open_db(db_path)) as conn:
             _load_sql_file(conn, EXAMPLES_DIR / "models_mock.sql")
-            conn.execute("UPDATE models SET base_url = ? WHERE id = 'default'", (base_url,))
+            conn.execute(
+                "UPDATE models SET base_url = ? WHERE id IN ('default', 'strong')",
+                (base_url,),
+            )
             registry.sync_to_db(conn)
             _load_sql_file(conn, demo_dir / "workflow.sql")
             conn.commit()
@@ -134,6 +142,18 @@ def test_demo_02_triage_and_fanout(
     else:
         assert "deep" not in outcome.result["triage"]
         assert outcome.result["triage"]["summary"] in outcome.result["report"]
+
+    with closing(open_db(db_path)) as conn:
+        models_used = {
+            row[0]
+            for row in conn.execute(
+                "SELECT json_extract(args, '$.model.model') FROM effects"
+                " WHERE run_id = ? AND op = 'llm.chat'",
+                (outcome.run_id,),
+            ).fetchall()
+        }
+    expected_models = {"mock-fast", "mock-strong"} if expect_parallel else {"mock-fast"}
+    assert models_used == expected_models
 
     replay = replay_run(db_path, run_id=outcome.run_id)
     assert replay.matched, replay.mismatches
