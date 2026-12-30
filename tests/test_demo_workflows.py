@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,10 @@ from typing import Any
 import pytest
 
 from agent_sql import open_db, run_agent
-from agent_sql.handlers.io import IoEmitHandler
+from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import split_sql_statements
+from agent_sql.host.discover import discover_mcp_tools
 from agent_sql.host.replay import replay_run
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -217,3 +219,70 @@ def test_demo_03_self_inspector_sql_tools_and_session(tmp_path: Path) -> None:
     for run_id in (turn1.run_id, turn2.run_id):
         replay = replay_run(db_path, run_id=run_id)
         assert replay.matched, replay.mismatches
+
+
+@pytest.mark.parametrize(("answer", "expect_restart"), [("yes", True), ("no", False)])
+def test_demo_04_mcp_subagents_and_human(
+    tmp_path: Path, answer: str, expect_restart: bool
+) -> None:
+    """04_mcp_and_subagents enforces the human approval gate before restart_service."""
+    demo_dir = EXAMPLES_DIR / "04_mcp_and_subagents"
+    db_path = tmp_path / f"demo04_{answer}.db"
+    emitted: list[str] = []
+    mcp_cfg = json.dumps({"command": [sys.executable, str(demo_dir / "mcp_server.py")]})
+
+    with mock_llm.start_mock_server() as base_url:
+        with closing(open_db(db_path)) as conn:
+            _load_sql_file(conn, EXAMPLES_DIR / "models_mock.sql")
+            conn.execute(
+                "UPDATE models SET base_url = ? WHERE id IN ('default', 'strong')",
+                (base_url,),
+            )
+            _load_sql_file(conn, demo_dir / "workflow.sql")
+            conn.execute("UPDATE tool_servers SET config = ? WHERE id = 'ops_mcp'", (mcp_cfg,))
+            discovered = discover_mcp_tools(conn, server_id="ops_mcp")
+            conn.execute(
+                "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+                " VALUES ('triage_agent', 'ops_mcp', 'get_service_status')"
+                " ON CONFLICT DO NOTHING"
+            )
+            conn.commit()
+            assert not discovered.errors
+            assert {name for _, name in discovered.discovered} == {
+                "get_service_status",
+                "restart_service",
+            }
+            assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
+
+        outcome = run_agent(
+            db_path,
+            agent_id="ops_assistant",
+            input_data={"service": "checkout-api", "symptom": "Elevated 502 errors after deploy"},
+            handlers={
+                "human.ask": HumanAskHandler(input_fn=lambda _: answer),
+                "io.emit": IoEmitHandler(output_fn=emitted.append),
+            },
+        )
+
+    assert outcome.status == "done"
+    assert outcome.result["approval"] == answer
+    with closing(open_db(db_path)) as conn:
+        mcp_calls = {
+            name: ok
+            for name, ok in conn.execute(
+                "SELECT json_extract(args, '$.name'), json_extract(completion, '$.ok')"
+                " FROM effects WHERE run_id = ? AND op = 'mcp.call'",
+                (outcome.run_id,),
+            ).fetchall()
+        }
+    assert mcp_calls.get("get_service_status") == 1
+    if expect_restart:
+        assert mcp_calls.get("restart_service") == 1
+        assert outcome.result["action"]["restart_result"]["restarted"] is True
+        assert emitted == []
+    else:
+        assert "restart_service" not in mcp_calls
+        assert len(emitted) == 1 and "Cancelled by operator" in emitted[0]
+
+    replay = replay_run(db_path, run_id=outcome.run_id)
+    assert replay.matched, replay.mismatches
