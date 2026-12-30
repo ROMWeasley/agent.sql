@@ -173,4 +173,4 @@ VALUES ('inspector', 'obs_sql', NULL);
 </details>
 
 ---
-Previous: [02 - Triage, Parallel Review & Map Fan-out](../02_triage_and_fanout/README.md)
+Previous: [02 - Triage, Parallel Review & Map Fan-out](../02_triage_and_fanout/README.md) | Next: [04 - MCP Approval Gate & Dynamic Sub-Agents](../04_mcp_and_subagents/README.md)

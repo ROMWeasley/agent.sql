@@ -1,8 +1,8 @@
 # agent.sql
 
-An agent framework where the entire agent loop runs inside a single SQLite `WITH RECURSIVE` query.
+An agent runtime built in native SQL (SQLite). Define agents, tools, and workflows declaratively with SQL, while the entire agent loop runs inside a kernel written as a single `WITH RECURSIVE` query.
 
-Most "X in SQL" projects use SQL as a compute step driven by an outer Python or Bash `while` loop. Here, the query *is* the loop. Routing, tool calls, sub-agents, retries, and stop conditions all happen in SQL. Python only handles the things SQL physically cannot do: LLM requests, execution of external tools, and talking to the user.
+Most "X in SQL" projects use SQL as a compute step driven by an outer Python or Bash `while` loop. Here, the entire kernel is written in pure SQL: the query *is* the loop, handling scheduling, routing, tool dispatch, sub-agents, retries, and stop conditions. Python is strictly a thin I/O shell for the things SQL physically cannot do: LLM HTTP calls, external tools, and user input.
 
 ## Why?
 
@@ -63,42 +63,37 @@ WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...)
 
     UNION ALL
 
-    -- 1. REDUCE (sched): check stop/limit conditions, pick next runnable task, or trigger I/O
+    -- 1. REDUCE (sched): check stops/limits, pick next runnable task, or trigger I/O
     SELECT tick + 1, next_phase, picked_task, tasks, pending, completions, ...
     FROM world WHERE phase = 'sched'
 
     UNION ALL
 
-    -- 2. REDUCE (llm_step): advance LLM task, queue llm.chat / tool calls into `pending`
-    --    or spawn bound sub-agent tasks, then consume results and prune sub-agent contexts
+    -- 2. REDUCE (llm_step): queue llm.chat/tools, spawn sub-agents, or consume results
     SELECT tick + 1, 'sched', NULL, updated_tasks, updated_pending, completions, ...
     FROM world WHERE phase = 'llm_step'
 
     UNION ALL
 
-    -- 3. REDUCE (call_step): validate and queue deterministic tool, io.emit, or human.ask calls,
-    --    or consume finished results from `completions`
+    -- 3. REDUCE (call_step): queue deterministic tool, io.emit, or human.ask calls
     SELECT tick + 1, 'sched', NULL, updated_tasks, updated_pending, completions, ...
     FROM world WHERE phase = 'call_step'
 
     UNION ALL
 
-    -- 4. REDUCE (step): spawn the next child task for a composite agent (sequential,
-    --    router, or loop), collect its result into the parent scope under output_key,
-    --    and prune child contexts
+    -- 4. REDUCE (step): advance sequential, router, or loop children and collect scope
     SELECT tick + 1, 'sched', NULL, updated_tasks, pending, completions, ...
     FROM world WHERE phase = 'step'
 
     UNION ALL
 
-    -- 5. REDUCE (fanout): spawn parallel/map children one per tick, fail-fast cancel
-    --    descendants on error, or ordered-join results into scope/array and prune contexts
+    -- 5. REDUCE (fanout): spawn parallel/map children, cancel on error, or join results
     SELECT tick + 1, next_phase, next_active, updated_tasks, pending, completions, ...
     FROM world WHERE phase = 'fanout'
 
     UNION ALL
 
-    -- 6. EFFECT (the only impure branch): execute all queued effects in one sys() batch
+    -- 6. EFFECT (the only impure branch): run all queued effects in one sys() batch
     SELECT tick + 1, 'sched', NULL, tasks, '[]', merge(completions, sys(pending)), ...
     FROM world WHERE phase = 'effect'
 )
@@ -108,42 +103,66 @@ SELECT * FROM world;
 How the loop runs step by step:
 
 1. **Anchor (`tick = 0`):** Seeds the initial `world` row from the `agents` table with `phase = 'sched'`.
-2. **`sched`:** Evaluates stop conditions (skipping tasks with `failed`/`cancelled` ancestors, and waking `parallel`/`map` parents immediately on any failed child) and picks the next runnable task (`phase = 'llm_step'`, `'call_step'`, `'step'`, or `'fanout'`). Once no task can advance in pure SQL and `pending` is non-empty, it switches to `phase = 'effect'`.
-3. **`llm_step` / `call_step` / `step` / `fanout`:** Pure SQL updates task state/messages, spawns or joins child tasks for composite agents (propagating `output_key` into parent `scope`, collecting ordered arrays for `map`, and cancelling descendants fail-fast on `parallel`/`map` errors), appends new effect requests (`llm.chat`, `py.call`, `sql.query`, `mcp.call`, `io.emit`, `human.ask`, ...) to `pending` or consumes settled results from `completions`, and returns to `phase = 'sched'`.
+2. **`sched`:** Evaluates stop conditions and picks the next runnable task. When nothing can advance in pure SQL and `pending` is non-empty, it switches to `phase = 'effect'`.
+3. **`llm_step` / `call_step` / `step` / `fanout`:** Pure SQL updates task state, spawns or joins child tasks, queues new effect requests into `pending` (or consumes results from `completions`), and returns to `phase = 'sched'`.
 4. **`effect`:** Calls `sys(pending)` once for the entire batch, merges the returned JSON results into `completions`, clears `pending`, and returns to `phase = 'sched'`.
-5. **`halt`:** Once the root task finishes (or hits an error or `max_ticks`), `sched` emits a row with `phase = 'halt'`. Because no `UNION ALL` branch matches `WHERE phase = 'halt'`, recursion stops automatically and the query ends.
+5. **`halt`:** Once the root task finishes (or hits an error or limit), `sched` emits a row with `phase = 'halt'`. Because no `UNION ALL` branch matches `WHERE phase = 'halt'`, recursion stops automatically and the query ends.
 
 With just this loop and `sys()`, almost everything else (parallel sub-agents, routing, retries, budgets, or tool permissions) can be built in pure SQL.
 
-For the full design (task map, composite agents, WAL concurrency, replay, and SQLite details), see [`docs/architecture.md`](docs/architecture.md).
+For the full design (task map, composite agents, WAL concurrency, replay, and SQLite details), see [docs/architecture.md](docs/architecture.md) and [docs/ideas.md](docs/ideas.md).
 
-## Usage (`v0`)
+## Try it & Examples
 
-Define a model and an agent with SQL, attach Python `@tool` functions, and run the query:
+Run a complete multi-agent workflow right away with the included offline mock server ([examples/mock_llm.py](examples/mock_llm.py)), or pass `--live` to use a real endpoint from [examples/models.sql](examples/models.sql):
+
+```bash
+./examples/01_draft_review_loop/run.sh          # offline mock (no API key needed)
+./examples/01_draft_review_loop/run.sh --live   # live LLM (see examples/models.sql)
+```
+
+See [examples/README.md](examples/README.md) for all runnable workflows, Mermaid diagrams, collapsible `workflow.sql` definitions, and full live outputs:
+
+| Example | What it shows |
+|---|---|
+| [01 - Draft & Review Loop](examples/01_draft_review_loop/README.md) | `sequential`, `loop` (`until` + `max_iterations`), `call`/`io.emit`, `{key}` templates, cost & turn caps, `replay` |
+| [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md) | `router`, `parallel` batching, `map`, multi-model routing (`default` vs `strong`), Python `@tool` with `$ref` |
+| [03 - Self-Inspecting SQL Agent](examples/03_self_inspector/README.md) | Read-only `sql.query` tools defined in SQL over WAL + multi-turn `--session` |
+| [04 - MCP Approval Gate & Dynamic Sub-Agents](examples/04_mcp_and_subagents/README.md) | Least-privilege stdio MCP (`discover` + `mcp.call`), `agent_subagents`, `human.ask`, deterministic approval `router` |
+
+From [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md), showing batched parallel `llm.chat` calls (`3319ms` of effect work finished in `2063ms` wall time) followed by read-only deterministic replay:
+
+```console
+$ uv run agent-sql --db "$DB" trace
+run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319ms)  wall=2063ms
+──────────────────────────────────────────────────────────────────────────────
+  t5   effect   e3 llm.chat -> ok (272ms)
+  ...
+  t27  effect   e10 llm.chat -> ok, e11 llm.chat -> ok, e12 llm.chat -> ok (652ms)
+  ...
+  t48  effect   e16 llm.chat -> ok, e17 llm.chat -> ok (527ms)
+  ...
+  t62  effect   e19 llm.chat -> ok (612ms)
+  t76  effect   e21 py.call(format_triage_report) -> ok (0ms)
+  t82  halt     done
+
+$ uv run agent-sql --db "$DB" replay
+ok  run #1  agent=triage_request  status=done  ticks=83  effects=8  trace=83 (8 ckpt)
+```
+
+Minimal standalone CLI flow:
 
 ```bash
 export GEMINI_API_KEY="your-key"
+DB=agent.db
 
-uv run agent-sql sql "
-INSERT INTO models (id, provider, model_name, base_url, api_key_env)
-VALUES ('gemini', 'google', 'gemini-4-helium',
-        'https://generativelanguage.googleapis.com/v1beta/openai', 'GEMINI_API_KEY');
-
+uv run agent-sql --db "$DB" sql -f examples/models.sql
+uv run agent-sql --db "$DB" sql "
 INSERT INTO agents (id, kind, model_id, instruction)
-VALUES ('assistant', 'llm', 'gemini', 'Answer clearly and use tools when needed.');
+VALUES ('assistant', 'llm', 'default', 'Answer clearly and concisely.');
 "
-
-uv run agent-sql check
-uv run agent-sql run assistant "Check 19 + 23" --tools tools.py --bind-tools --stream
-uv run agent-sql run assistant "What was the result?" --session chat-1
-uv run agent-sql runs --session chat-1
-uv run agent-sql trace
-uv run agent-sql replay
+uv run agent-sql --db "$DB" check
+uv run agent-sql --db "$DB" run assistant "Explain recursive CTEs in two sentences." --stream
+uv run agent-sql --db "$DB" trace
+uv run agent-sql --db "$DB" replay
 ```
-
-## Current stage
-
-- [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
-- [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
-- [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, `agent_subagents` sub-agents as tools, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, fail-fast cancellation, and `render()`/`$ref` scoped data flow), sandboxed read-only SQL tools (`sql.query`), pure-SQL `llm.chat` retries (`max_retries`), pure-SQL budgets/caps/truncation/message window (`max_tokens`, `max_cost_usd`, `max_wall_ms`, `max_world_bytes`, `max_tool_output_chars`, `max_turns`), multi-turn sessions (`session_id`, `runs.messages`, `user_version = 3`), minimal zero-dependency stdio MCP tools (`mcp.call`, `tools.list`, `agent-sql discover`), and read-only journal replay with full reachable catalog snapshots (`snapshot.sql`, `host/replay.py`, `agent-sql replay`) done; next: runnable SQL workflow examples and v1 polish
