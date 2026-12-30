@@ -140,3 +140,26 @@ def test_start_sql_snapshots_full_reachable_catalog_and_excludes_unrelated(
             ("sub_b", "mcp_srv", "ping"),
         ]
 
+
+def test_snapshot_sql_matches_start_sql_and_returns_empty_for_unknown_agent(
+    tmp_path: Path,
+) -> None:
+    """snapshot.sql produces the exact same catalog JSON as start.sql (minus session_messages)."""
+    db_path = tmp_path / "snap_match.db"
+    with closing(open_db(db_path)) as conn:
+        _seed_complex_catalog(conn)
+        run_id = conn.execute(
+            load_sql("start.sql"),
+            {"agent_id": "root", "input": "{}", "session_id": None},
+        ).fetchone()["id"]
+        start_defs = json.loads(
+            conn.execute("SELECT definitions FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
+        )
+        start_defs.pop("session_messages")
+
+        live_row = conn.execute(load_sql("snapshot.sql"), {"agent_id": "root"}).fetchone()
+        assert live_row is not None
+        assert json.loads(live_row["definitions"]) == start_defs
+
+        assert conn.execute(load_sql("snapshot.sql"), {"agent_id": "missing"}).fetchone() is None
+
