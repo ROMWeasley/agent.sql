@@ -8,8 +8,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agent_sql import open_db, run_agent
 from agent_sql.handlers.io import IoEmitHandler
+from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import split_sql_statements
 from agent_sql.host.replay import replay_run
 
@@ -63,6 +66,74 @@ def test_demo_01_draft_review_loop(tmp_path: Path) -> None:
     assert len(emitted) == 1
     assert "Final release note:" in emitted[0]
     assert loop_out["draft"] in emitted[0]
+
+    replay = replay_run(db_path, run_id=outcome.run_id)
+    assert replay.matched, replay.mismatches
+
+
+def _load_tool_registry(path: Path) -> ToolRegistry:
+    spec = importlib.util.spec_from_file_location(f"demo_tools_{path.parent.name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    registry = ToolRegistry()
+    for attr in vars(module).values():
+        if isinstance(getattr(attr, "__tool_spec__", None), ToolSpec):
+            registry.register(attr)
+    return registry
+
+
+@pytest.mark.parametrize(
+    ("prompt", "files", "expected_route", "expect_parallel"),
+    [
+        (
+            "Migrate auth tokens to short-lived JWTs with security audit",
+            ["auth.py", "middleware.py"],
+            "complex",
+            True,
+        ),
+        ("Fix typo in README", [], "simple", False),
+    ],
+)
+def test_demo_02_triage_and_fanout(
+    tmp_path: Path,
+    prompt: str,
+    files: list[str],
+    expected_route: str,
+    expect_parallel: bool,
+) -> None:
+    """02_triage_and_fanout routes complex requests to parallel+map and replays cleanly."""
+    demo_dir = EXAMPLES_DIR / "02_triage_and_fanout"
+    registry = _load_tool_registry(demo_dir / "tools.py")
+    db_path = tmp_path / f"demo02_{expected_route}.db"
+
+    with mock_llm.start_mock_server() as base_url:
+        with closing(open_db(db_path)) as conn:
+            _load_sql_file(conn, EXAMPLES_DIR / "models_mock.sql")
+            conn.execute("UPDATE models SET base_url = ? WHERE id = 'default'", (base_url,))
+            registry.sync_to_db(conn)
+            _load_sql_file(conn, demo_dir / "workflow.sql")
+            conn.commit()
+            assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
+
+        outcome = run_agent(
+            db_path,
+            agent_id="triage_request",
+            input_data={"prompt": prompt, "files": files},
+            handlers={"py.call": registry},
+        )
+
+    assert outcome.status == "done"
+    assert outcome.result["route"] == expected_route
+    assert outcome.result["report"].startswith(f"[TRIAGE: {expected_route.upper()}]")
+    if expect_parallel:
+        deep = outcome.result["triage"]["deep"]
+        assert {"security", "clarity", "effort"}.issubset(deep["checks"])
+        assert len(deep["file_tags"]) == len(files)
+        assert deep["summary"] in outcome.result["report"]
+    else:
+        assert "deep" not in outcome.result["triage"]
+        assert outcome.result["triage"]["summary"] in outcome.result["report"]
 
     replay = replay_run(db_path, run_id=outcome.run_id)
     assert replay.matched, replay.mismatches
