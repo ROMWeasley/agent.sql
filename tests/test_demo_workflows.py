@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -157,3 +158,62 @@ def test_demo_02_triage_and_fanout(
 
     replay = replay_run(db_path, run_id=outcome.run_id)
     assert replay.matched, replay.mismatches
+
+
+def test_demo_03_self_inspector_sql_tools_and_session(tmp_path: Path) -> None:
+    """03_self_inspector executes read-only sql.query tools, persists session, and replays."""
+    demo_dir = EXAMPLES_DIR / "03_self_inspector"
+    db_path = tmp_path / "demo03.db"
+
+    with mock_llm.start_mock_server() as base_url:
+        with closing(open_db(db_path)) as conn:
+            _load_sql_file(conn, EXAMPLES_DIR / "models_mock.sql")
+            conn.execute(
+                "UPDATE models SET base_url = ? WHERE id IN ('default', 'strong')",
+                (base_url,),
+            )
+            _load_sql_file(conn, demo_dir / "workflow.sql")
+            conn.execute(
+                "INSERT INTO runs (agent_id, status, input, result, usage)"
+                " VALUES ('inspector', 'done', '{}', '\"ok\"',"
+                " '{\"tokens\":42,\"input_tokens\":30,\"output_tokens\":12,"
+                "\"cost_usd\":0.0,\"wall_ms\":15}')"
+            )
+            conn.execute(
+                "INSERT INTO effects (run_id, effect_id, op, args, completion)"
+                " VALUES (1, 'e1', 'llm.chat', '{}',"
+                " '{\"ok\":true,\"value\":{},\"meta\":{\"ms\":15}}')"
+            )
+            conn.commit()
+            assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
+
+        turn1 = run_agent(
+            db_path,
+            agent_id="inspector",
+            input_data={"prompt": "Which runs have happened so far?"},
+            session_id="audit-1",
+        )
+        turn2 = run_agent(
+            db_path,
+            agent_id="inspector",
+            input_data={"prompt": "Give a one-sentence takeaway."},
+            session_id="audit-1",
+        )
+
+    assert turn1.status == "done"
+    assert turn2.status == "done"
+    with closing(open_db(db_path)) as conn:
+        sql_effects = conn.execute(
+            "SELECT completion FROM effects WHERE run_id = ? AND op = 'sql.query'",
+            (turn1.run_id,),
+        ).fetchall()
+        defs_json = conn.execute(
+            "SELECT definitions FROM runs WHERE id = ?",
+            (turn2.run_id,),
+        ).fetchone()[0]
+
+    assert sql_effects and all(json.loads(r[0])["ok"] is True for r in sql_effects)
+    assert json.loads(defs_json)["session_messages"]
+    for run_id in (turn1.run_id, turn2.run_id):
+        replay = replay_run(db_path, run_id=run_id)
+        assert replay.matched, replay.mismatches
