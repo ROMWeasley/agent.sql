@@ -94,6 +94,76 @@ def checkpoint_wal(conn: sqlite3.Connection) -> tuple[int, int, int]:
     return int(busy), int(log), int(checkpointed)
 
 
+def split_sql_statements(script: str) -> list[str]:
+    """Split a SQL script into executable statements, preserving quotes, comments, and triggers."""
+    statements: list[str] = []
+    buf: list[str] = []
+    has_code = False
+    i = 0
+    n = len(script)
+
+    while i < n:
+        ch = script[i]
+        nxt = script[i + 1] if i + 1 < n else ""
+
+        if ch == "-" and nxt == "-":
+            end = script.find("\n", i + 2)
+            stop = n if end == -1 else end + 1
+            buf.append(script[i:stop])
+            i = stop
+            continue
+
+        if ch == "/" and nxt == "*":
+            end = script.find("*/", i + 2)
+            stop = n if end == -1 else end + 2
+            buf.append(script[i:stop])
+            i = stop
+            continue
+
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if script[i] == quote:
+                    if i + 1 < n and script[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            buf.append(script[start:i])
+            has_code = True
+            continue
+
+        if ch == "[":
+            end = script.find("]", i + 1)
+            stop = n if end == -1 else end + 1
+            buf.append(script[i:stop])
+            has_code = True
+            i = stop
+            continue
+
+        buf.append(ch)
+        if ch == ";":
+            candidate = "".join(buf)
+            if sqlite3.complete_statement(candidate):
+                if has_code:
+                    statements.append(candidate.strip())
+                buf.clear()
+                has_code = False
+            else:
+                has_code = True
+        elif not ch.isspace():
+            has_code = True
+        i += 1
+
+    trailing = "".join(buf).strip()
+    if has_code and trailing:
+        statements.append(trailing)
+    return statements
+
+
 def reset_db(path: Path) -> sqlite3.Connection:
     """Delete a file-backed SQLite database (and WAL sidecars) and recreate it."""
     for suffix in ("", "-wal", "-shm"):

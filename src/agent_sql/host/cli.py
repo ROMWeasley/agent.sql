@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
-from agent_sql.host.db import connect_readonly_db, open_db
+from agent_sql.host.db import connect_readonly_db, open_db, split_sql_statements
 from agent_sql.host.discover import discover_mcp_tools
 from agent_sql.host.format import (
     Style,
@@ -80,27 +80,25 @@ def _cmd_sql(args: argparse.Namespace, style: Style) -> int:
         chunks.append(args.statement)
 
     with closing(open_db(args.db)) as conn:
-        if args.tools:
-            registry = _load_tool_files(args.tools)
-            registry.sync_to_db(conn, agent_id=args.agent)
+        try:
+            if args.tools:
+                registry = _load_tool_files(args.tools)
+                registry.sync_to_db(conn, agent_id=args.agent)
 
-        for chunk in chunks:
-            stripped = chunk.strip()
-            if not stripped:
-                continue
-            try:
-                with closing(conn.execute(stripped)) as cur:
-                    if cur.description is not None:
-                        headers = [col[0] for col in cur.description]
-                        rows = [tuple(r) for r in cur.fetchall()]
-                        if rows:
-                            print_table(headers, rows, stream=sys.stdout, style=style)
-                        else:
-                            print(style.dim("(0 rows)"))
-            except sqlite3.ProgrammingError:
-                # Multi-statement scripts require executescript() (e.g. setup files).
-                conn.executescript(stripped)
-        conn.commit()
+            for chunk in chunks:
+                for stmt in split_sql_statements(chunk):
+                    with closing(conn.execute(stmt)) as cur:
+                        if cur.description is not None:
+                            headers = [col[0] for col in cur.description]
+                            rows = [tuple(r) for r in cur.fetchall()]
+                            if rows:
+                                print_table(headers, rows, stream=sys.stdout, style=style)
+                            else:
+                                print(style.dim("(0 rows)"))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     return 0
 
 

@@ -635,3 +635,74 @@ def test_readonly_cli_inspection_and_missing_db_guard(
         assert cli_main(["--db", str(ro_db), "trace", "--no-color"]) == 0
     finally:
         ro_db.chmod(0o644)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("SELECT 1; SELECT 2;", ["SELECT 1;", "SELECT 2;"]),
+        ("SELECT 1", ["SELECT 1"]),
+        ("SELECT 'a;b''c;d' AS s; SELECT 2;", ["SELECT 'a;b''c;d' AS s;", "SELECT 2;"]),
+        ('SELECT 1 AS "a;b"; SELECT 2 AS `c;d`;', ['SELECT 1 AS "a;b";', "SELECT 2 AS `c;d`;"]),
+        ("SELECT 1 AS [a;b]; -- trailing; comment\n/* block; */", ["SELECT 1 AS [a;b];"]),
+        ("-- line; comment\nSELECT 1; /* block; */ SELECT 2", [
+            "-- line; comment\nSELECT 1;",
+            "/* block; */ SELECT 2",
+        ]),
+        (
+            "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END; SELECT 3;",
+            [
+                "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END;",
+                "SELECT 3;",
+            ],
+        ),
+        ("   -- only comment\n   /* and block */  ", []),
+    ],
+)
+def test_split_sql_statements(script: str, expected: list[str]) -> None:
+    from agent_sql.host.db import split_sql_statements
+
+    assert split_sql_statements(script) == expected
+
+
+def test_cli_sql_multi_statement_select_and_atomic_tools_rollback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """agent-sql sql prints all SELECT results and rolls back --tools on partial failure."""
+    db_path = tmp_path / "multi.db"
+
+    rc = cli_main(["--db", str(db_path), "sql", "SELECT 1 AS a; SELECT 2 AS b;", "--no-color"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "a" in out and "1" in out and "b" in out and "2" in out
+
+    sql_ins = "INSERT INTO agents (id, kind) VALUES ('a1', 'call'); SELECT id FROM agents;"
+    assert cli_main(["--db", str(db_path), "sql", sql_ins, "--no-color"]) == 0
+    assert "a1" in capsys.readouterr().out
+
+    tools_file = tmp_path / "rollback_tools.py"
+    tools_file.write_text(
+        "from agent_sql.handlers import tool\n\n"
+        "@tool\n"
+        "def sample_fn(x: int) -> int:\n"
+        '    """Sample tool."""\n'
+        "    return x\n",
+        encoding="utf-8",
+    )
+    bad_db = tmp_path / "rollback.db"
+    rc = cli_main(
+        [
+            "--db",
+            str(bad_db),
+            "sql",
+            "--tools",
+            str(tools_file),
+            "INSERT INTO agents (id, kind) VALUES ('a1', 'call'); INVALID SQL HERE;",
+            "--no-color",
+        ]
+    )
+    assert rc == 1
+    with closing(connect_db(bad_db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0] == 0
