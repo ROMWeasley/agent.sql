@@ -15,7 +15,13 @@ from agent_sql.handlers.llm import OpenAIChatHandler
 from agent_sql.handlers.mcp import McpToolHandler
 from agent_sql.handlers.sql_tool import DEFAULT_TIMEOUT_S, SqlToolHandler
 from agent_sql.host.batch import AsyncBatchExecutor
-from agent_sql.host.db import KERNEL_DIR, checkpoint_wal, connect_db, open_db
+from agent_sql.host.db import (
+    KERNEL_DIR,
+    checkpoint_wal,
+    connect_db,
+    open_db,
+    validate_db_path,
+)
 from agent_sql.host.render import register_pure_udfs
 from agent_sql.host.sys import EffectHandler, SysDispatcher
 
@@ -208,6 +214,7 @@ def run_agent(
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
     if session_id is not None and (not isinstance(session_id, str) or not session_id):
         raise ValueError("session_id must be a non-empty string")
+    validate_db_path(db_path)
     input_json = json.dumps(payload, allow_nan=False)
 
     executor = AsyncBatchExecutor()

@@ -18,12 +18,19 @@ def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous = NORMAL")
 
 
+def validate_db_path(path: str | Path) -> None:
+    """Reject empty/whitespace paths before SQLite opens a silent temporary DB."""
+    if not str(path).strip():
+        raise ValueError("Database path must not be empty")
+
+
 def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
     """Open a SQLite connection with runtime pragmas, without running DDL.
 
     Separate reader connections (such as the kernel cursor under WAL) use this
     so they never contend for a write lock on an already-initialized database.
     """
+    validate_db_path(path)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     _apply_pragmas(conn)
@@ -33,6 +40,7 @@ def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
 
 def connect_readonly_db(path: str | Path) -> sqlite3.Connection:
     """Open an existing file-backed DB in read-only mode without running DDL or creating files."""
+    validate_db_path(path)
     if str(path) == ":memory:":
         raise ValueError("connect_readonly_db requires a file-backed database path")
     db_path = Path(path)

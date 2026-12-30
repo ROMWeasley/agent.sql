@@ -318,7 +318,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--db",
-        default=os.environ.get("AGENT_SQL_DB", "agent.db"),
+        default=os.environ.get("AGENT_SQL_DB") or "agent.db",
         help="SQLite database path (default: $AGENT_SQL_DB or agent.db)",
     )
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")

@@ -706,3 +706,43 @@ def test_cli_sql_multi_statement_select_and_atomic_tools_rollback(
     with closing(connect_db(bad_db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("bad_path", ["", "   "])
+@pytest.mark.parametrize("fn_name", ["connect_db", "open_db", "connect_readonly_db"])
+def test_empty_db_path_rejected_by_db_helpers(bad_path: str, fn_name: str) -> None:
+    """Reject empty/whitespace DB paths instead of opening a silent SQLite temp DB."""
+    from agent_sql.host import db as db_mod
+
+    with pytest.raises(ValueError, match="Database path must not be empty"):
+        getattr(db_mod, fn_name)(bad_path)
+
+
+@pytest.mark.parametrize(
+    "sub_argv",
+    [
+        ["sql", "SELECT 1"],
+        ["check"],
+        ["run", "assistant"],
+        ["trace"],
+        ["runs"],
+        ["replay"],
+        ["discover"],
+    ],
+)
+def test_cli_rejects_empty_db_flag(
+    sub_argv: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every CLI command fails cleanly on --db '' with a clear error message."""
+    rc = cli_main(["--db", "", "--no-color", *sub_argv])
+    assert rc == 1
+    assert "Database path must not be empty" in capsys.readouterr().err
+
+
+def test_cli_empty_env_db_falls_back_to_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty AGENT_SQL_DB env var falls back to agent.db."""
+    from agent_sql.host.cli import _build_parser
+
+    monkeypatch.setenv("AGENT_SQL_DB", "")
+    assert _build_parser().parse_args(["check"]).db == "agent.db"
