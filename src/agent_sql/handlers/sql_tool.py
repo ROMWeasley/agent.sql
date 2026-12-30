@@ -150,7 +150,10 @@ def _prepare_arguments(raw_args: Any, input_schema: Any) -> dict[str, Any]:
     return binds
 
 
-def _make_authorizer(allowed_tables: frozenset[str]) -> Any:
+def _make_authorizer(
+    allowed_tables: frozenset[str],
+    blocked_names: frozenset[str] = frozenset(),
+) -> Any:
     """Restrict reads to `allowed_tables` without trusting the spoofable `source` arg."""
 
     def _authorize(
@@ -171,9 +174,13 @@ def _make_authorizer(allowed_tables: frozenset[str]) -> Any:
             if dbname not in ("main", None) or not isinstance(arg1, str):
                 return sqlite3.SQLITE_DENY
             table = arg1.lower()
-            if not table.startswith("sqlite_") and (
-                table in allowed_tables or table in _BUILTIN_READ_VTABS
-            ):
+            if table.startswith("sqlite_") or table.startswith("pragma_"):
+                return sqlite3.SQLITE_DENY
+            if table in allowed_tables or table in _BUILTIN_READ_VTABS:
+                return sqlite3.SQLITE_OK
+            # Columnless CTE scans (e.g. `WITH RECURSIVE c ... SELECT COUNT(*) FROM c`)
+            # emit (SQLITE_READ, '<cte>', '', None, None); block real schema/vtab names.
+            if dbname is None and arg2 == "" and table not in blocked_names:
                 return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
@@ -250,7 +257,7 @@ class SqlToolHandler:
             return 0
 
         try:
-            conn = sqlite3.connect(uri, uri=True)
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
             # Configure pragmas/limits before installing the authorizer (which denies PRAGMAs).
             conn.execute("PRAGMA query_only = ON")
             conn.execute("PRAGMA temp_store = FILE")
@@ -258,8 +265,24 @@ class SqlToolHandler:
             if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
                 conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max(max_bytes * 4, 1_048_576))
 
+            # Pin a read-only WAL snapshot so `blocked_names` cannot race concurrent DDL.
+            conn.execute("BEGIN")
+            schema_objects = {
+                row[0].lower()
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')"
+                ).fetchall()
+                if isinstance(row[0], str)
+            }
+            vtab_modules = {
+                row[0].lower()
+                for row in conn.execute("PRAGMA module_list").fetchall()
+                if isinstance(row[0], str)
+            }
+            blocked_names = frozenset(schema_objects | vtab_modules)
+
             conn.set_progress_handler(_progress, _PROGRESS_N)
-            conn.set_authorizer(_make_authorizer(allowed_tables))
+            conn.set_authorizer(_make_authorizer(allowed_tables, blocked_names))
             cur = conn.execute(sql, bind_params)
             if cur.description is None:
                 return {"ok": False, "error": "sql.query statement must return rows"}
@@ -312,6 +335,9 @@ class SqlToolHandler:
                 with suppress(Exception):
                     conn.set_progress_handler(None, 0)
                     conn.set_authorizer(None)
+                with suppress(Exception):
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
             if cur is not None:
                 with suppress(Exception):
                     cur.close()

@@ -598,3 +598,65 @@ def test_sql_tool_rejects_non_finite_floats(tmp_path: Path, expr: str) -> None:
     assert outcome.status == "failed"
     assert "CHECK constraint" not in outcome.result["error"]
     assert "Out of range float" in outcome.result["error"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_rows"),
+    [
+        (
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5)"
+            " SELECT COUNT(*) AS n FROM c",
+            [{"n": 5}],
+        ),
+        (
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5)"
+            " SELECT COUNT(*) AS n FROM c JOIN runs",
+            [{"n": 5}],
+        ),
+        (
+            "WITH c(x) AS MATERIALIZED (SELECT 1 UNION ALL SELECT 2)"
+            " SELECT COUNT(*) AS n FROM c",
+            [{"n": 2}],
+        ),
+    ],
+)
+def test_sql_tool_allows_cte_count_star(
+    sample_db: Path, sql: str, expected_rows: list[dict[str, Any]]
+) -> None:
+    """Columnless COUNT(*) over CTEs succeeds without opening real tables or vtabs."""
+    res = SqlToolHandler(sample_db)({"sql": sql})
+    assert res["ok"] is True
+    assert res["value"]["rows"] == expected_rows
+
+
+def test_sql_tool_recursive_cte_count_star_times_out(sample_db: Path) -> None:
+    """Unbounded recursive CTE COUNT(*) hits timeout instead of authorizer denial."""
+    res = SqlToolHandler(sample_db)(
+        {
+            "sql": (
+                "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf)"
+                " SELECT COUNT(*) FROM inf"
+            ),
+            "config": {"timeout_s": 0.05},
+        }
+    )
+    assert res["ok"] is False
+    assert "timeout" in res["error"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM secret",
+        "SELECT 1 FROM secret",
+        "SELECT COUNT(*) FROM dbstat",
+        "SELECT COUNT(*) FROM pragma_table_list",
+        "WITH RECURSIVE secret(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM secret WHERE x < 3)"
+        " SELECT COUNT(*) FROM secret",
+    ],
+)
+def test_sql_tool_denies_disallowed_columnless_scans(sample_db: Path, sql: str) -> None:
+    """Disallowed tables, vtabs, pragmas, and shadowing CTEs stay denied on COUNT(*)."""
+    res = SqlToolHandler(sample_db)({"sql": sql})
+    assert res["ok"] is False
+    assert "not authorized" in res["error"]
