@@ -14,7 +14,15 @@ from typing import Any
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import connect_readonly_db, open_db
 from agent_sql.host.discover import discover_mcp_tools
-from agent_sql.host.format import Style, format_stream_tick, print_runs, print_table, print_trace
+from agent_sql.host.format import (
+    Style,
+    format_stream_tick,
+    print_replay,
+    print_runs,
+    print_table,
+    print_trace,
+)
+from agent_sql.host.replay import replay_run
 from agent_sql.host.runner import Tick, run_agent
 
 
@@ -236,6 +244,47 @@ def _cmd_discover(args: argparse.Namespace, out_style: Style, err_style: Style) 
     return 1 if result.errors else 0
 
 
+def _cmd_replay(args: argparse.Namespace, out_style: Style, err_style: Style) -> int:
+    def _stream_tick(t: Tick) -> None:
+        line = format_stream_tick(t, err_style)
+        if line is not None:
+            print(line, file=sys.stderr)
+
+    result = replay_run(
+        args.db,
+        run_id=args.run_id,
+        on_tick=_stream_tick if args.stream else None,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "run_id": result.run_id,
+                    "agent_id": result.agent_id,
+                    "matched": result.matched,
+                    "status": result.status,
+                    "result": result.result,
+                    "usage": result.usage,
+                    "ticks": result.ticks,
+                    "effects_replayed": result.effects_replayed,
+                    "trace_ticks_checked": result.trace_ticks_checked,
+                    "trace_checkpoints_checked": result.trace_checkpoints_checked,
+                    "mismatches": list(result.mismatches),
+                    "warnings": list(result.warnings),
+                }
+            )
+        )
+    else:
+        print_replay(
+            result,
+            out_stream=sys.stdout,
+            err_stream=sys.stderr,
+            style=out_style,
+            err_style=err_style,
+        )
+    return 0 if result.matched else 1
+
+
 def _cmd_runs(args: argparse.Namespace, style: Style) -> int:
     with closing(connect_readonly_db(args.db)) as conn:
         if args.session is not None:
@@ -302,6 +351,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--all-ticks", action="store_true", help="Include pure sched ticks")
     p_trace.add_argument("--json", action="store_true", help="Print structured JSON trace")
 
+    p_replay = sub.add_parser(
+        "replay", parents=[shared], help="Verify a recorded run read-only from its effects journal"
+    )
+    p_replay.add_argument("run_id", nargs="?", type=int, help="Run id (defaults to latest run)")
+    p_replay.add_argument("--stream", action="store_true", help="Stream effect progress to stderr")
+    p_replay.add_argument("--json", action="store_true", help="Print structured JSON result")
+
     p_disc = sub.add_parser(
         "discover", parents=[shared], help="Discover tools from registered MCP servers"
     )
@@ -333,6 +389,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_run(args, err_style)
         if args.command == "trace":
             return _cmd_trace(args, out_style)
+        if args.command == "replay":
+            return _cmd_replay(args, out_style, err_style)
         if args.command == "discover":
             return _cmd_discover(args, out_style, err_style)
         if args.command == "runs":

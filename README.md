@@ -138,6 +138,7 @@ uv run agent-sql run assistant "Check 19 + 23" --tools tools.py --bind-tools --s
 uv run agent-sql run assistant "What was the result?" --session chat-1
 uv run agent-sql runs --session chat-1
 uv run agent-sql trace
+uv run agent-sql replay
 ```
 
 ## Current stage
@@ -145,4 +146,4 @@ uv run agent-sql trace
 - [x] Core architecture baseline ([`docs/architecture.md`](docs/architecture.md))
 - [x] **Spike 0:** verify SQLite assumptions (CTE streaming, nested JSON aggregates, WAL writer concurrency, Ctrl-C abort, JSON/JSONB limits)
 - [x] **v0:** walking skeleton (`llm` ReAct loop, Python `@tool`s, live OpenAI-compatible/Gemini handler, async effect batching, SQL views, and CLI)
-- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, `agent_subagents` sub-agents as tools, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, fail-fast cancellation, and `render()`/`$ref` scoped data flow), sandboxed read-only SQL tools (`sql.query`), pure-SQL `llm.chat` retries (`max_retries`), pure-SQL budgets/caps/truncation/message window (`max_tokens`, `max_cost_usd`, `max_wall_ms`, `max_world_bytes`, `max_tool_output_chars`, `max_turns`), multi-turn sessions (`session_id`, `runs.messages`, `user_version = 3`), and minimal zero-dependency stdio MCP tools (`mcp.call`, `tools.list`, `agent-sql discover`) done; next: lightweight replay and runnable SQL workflow examples
+- [ ] **v1** *(in progress)*: all 8 agent kinds (`llm`, `call`, `human`, `sequential`, `router`, `loop`, `parallel`, and `map`, plus built-in `io.emit`, `agent_subagents` sub-agents as tools, pure-SQL condition evaluation, scoped `output_key` propagation, child context pruning, fail-fast cancellation, and `render()`/`$ref` scoped data flow), sandboxed read-only SQL tools (`sql.query`), pure-SQL `llm.chat` retries (`max_retries`), pure-SQL budgets/caps/truncation/message window (`max_tokens`, `max_cost_usd`, `max_wall_ms`, `max_world_bytes`, `max_tool_output_chars`, `max_turns`), multi-turn sessions (`session_id`, `runs.messages`, `user_version = 3`), minimal zero-dependency stdio MCP tools (`mcp.call`, `tools.list`, `agent-sql discover`), and read-only journal replay with full reachable catalog snapshots (`snapshot.sql`, `host/replay.py`, `agent-sql replay`) done; next: runnable SQL workflow examples and v1 polish

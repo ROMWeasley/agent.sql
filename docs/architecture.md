@@ -103,7 +103,7 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 ### 2.6 Journal, replay and recovery
 
 - **Journal.** Because $\delta$ is deterministic, the initial world plus the `effects` log (every completed `sys()` call) are enough to reconstruct a run. `trace` separately records ticks and periodic world checkpoints depending on `trace_level`.
-- **Replay** runs the kernel with `sys()` served from the journal. It requires the same definitions: `start.sql` stores a JSON snapshot of the rows a run uses in `runs`, and replay refuses to run if they changed. Exact replay also assumes the same SQLite version, since JSON formatting can differ between versions.
+- **Replay** runs the kernel read-only (`host/replay.py`, `agent-sql replay`) with `sys()` served from the in-memory `effects` journal over `connect_readonly_db()` (`mode=ro`, zero DB writes). It verifies `status`, `result`, `usage`, `messages`, and recorded `trace` ticks/checkpoints. Before executing, `start.sql` freezes a `snapshot_version = 2` catalog snapshot of all reachable `agents`, `agent_children`, `agent_subagents`, `models`, `tool_servers`, `tools`, `agent_tools`, and `settings` (plus `sqlite_version` and `session_messages`) into `runs.definitions`, and `snapshot.sql` rebuilds the live snapshot for drift comparison. Replay ignores host-only settings (`trace_level`, `effect_timeout_s`) and unused `default_model`, warns on `sqlite_version` mismatch, and fails strictly on any reachable definition or kernel-setting drift.
 - **Crash recovery** restarts from the last checkpoint and feeds the journaled completions back in. Effects that were in flight during the crash run again (at-least-once), so tools with external side effects should be idempotent.
 - **Fork** (post-v1, optional; see [ideas.md](ideas.md)) would start a new run from any checkpoint, for example with a different human answer, by seeding an optional `:seed_world` checkpoint into `kernel.sql`'s anchor and copying prefix rows in `effects`. While v1 focuses on the `effects` journal and snapshot-verified replay, the same anchor mechanism keeps fresh runs, replays, and fixture tests on the same query.
 
@@ -150,7 +150,7 @@ Handlers run on an asyncio loop in a background thread; synchronous Python tools
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`, `replay`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
 
 **Runtime:**
 
@@ -324,8 +324,8 @@ The recursive CTE itself is iterative, so there is no stack to blow. Since every
 src/agent_sql/
   host/      Python, knows nothing about agents:
              runner (runs statements, streams rows into trace),
-             sys dispatcher, handler registry, replay source, CLI
-  kernel/    the SQL: schema, kernel.sql, start/finish, views
+             sys dispatcher, handler registry, replay (read-only verifier), CLI
+  kernel/    the SQL: schema, kernel.sql, start/finish/snapshot, discover, views
   handlers/  llm (OpenAI-compatible), py tools, mcp, sql.query, human, io
   embed/     (later) embed.sql backends, index job
 ```
