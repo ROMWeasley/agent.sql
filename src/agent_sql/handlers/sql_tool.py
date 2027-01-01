@@ -11,22 +11,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from agent_sql.handlers.tool_schema import SAFE_NAME_RE
+from agent_sql.handlers.py_tool import SAFE_NAME_RE
 
 DEFAULT_ALLOWED_TABLES: frozenset[str] = frozenset(
     {"runs", "trace", "effects", "run_summary", "trace_timeline"}
 )
 _BUILTIN_READ_VTABS: frozenset[str] = frozenset({"json_each", "json_tree"})
 _DENIED_FUNCTIONS: frozenset[str] = frozenset({"load_extension", "zeroblob", "randomblob"})
-_TYPE_CHECKS: dict[str, Any] = {
-    "string": lambda v: isinstance(v, str),
-    "boolean": lambda v: isinstance(v, bool),
-    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
-    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
-    "null": lambda v: v is None,
-    "array": lambda v: isinstance(v, list),
-    "object": lambda v: isinstance(v, dict),
-}
 
 DEFAULT_MAX_ROWS = 100
 DEFAULT_MAX_BYTES = 65_536
@@ -94,45 +85,14 @@ def _parse_config(
     return allowed_tables, max_rows, max_bytes, timeout_s
 
 
-def _validate_prop(key: str, value: Any, schema: dict[str, Any]) -> None:
-    raw_type = schema.get("type")
-    if isinstance(raw_type, str):
-        candidates = [raw_type]
-    elif isinstance(raw_type, list) and all(isinstance(t, str) for t in raw_type):
-        candidates = raw_type
-    else:
-        candidates = []
-    valid = [t for t in candidates if t in _TYPE_CHECKS]
-    if valid and not any(_TYPE_CHECKS[t](value) for t in valid):
-        raise ValueError(f"Argument {key!r} must be {' | '.join(valid)}")
-
-    enum = schema.get("enum")
-    if isinstance(enum, list) and not any(type(value) is type(m) and value == m for m in enum):
-        raise ValueError(f"Argument {key!r} must be one of {enum!r}")
-
-
-def _prepare_arguments(raw_args: Any, input_schema: Any) -> dict[str, Any]:
-    """Validate arguments against a JSON Schema subset and serialize containers for SQLite."""
+def _prepare_arguments(raw_args: Any) -> dict[str, Any]:
+    """Ensure arguments form an object of finite scalars and JSON-encoded containers."""
     if raw_args is None:
         args: dict[str, Any] = {}
     elif isinstance(raw_args, dict):
         args = raw_args
     else:
         raise ValueError("sql.query arguments must be an object")
-
-    if isinstance(input_schema, dict):
-        for req in input_schema.get("required") or ():
-            if isinstance(req, str) and req not in args:
-                raise ValueError(f"Missing required argument {req!r}")
-        raw_props = input_schema.get("properties")
-        props = raw_props if isinstance(raw_props, dict) else {}
-        if input_schema.get("additionalProperties") is False:
-            for key in args:
-                if key not in props:
-                    raise ValueError(f"Unexpected argument {key!r}")
-        for key, value in args.items():
-            if isinstance(props.get(key), dict):
-                _validate_prop(key, value, props[key])
 
     binds: dict[str, Any] = {}
     for key, value in args.items():
@@ -233,7 +193,7 @@ class SqlToolHandler:
                 default_max_bytes=self._max_bytes,
                 default_timeout_s=self._timeout_s,
             )
-            bind_params = _prepare_arguments(args.get("arguments"), args.get("input_schema"))
+            bind_params = _prepare_arguments(args.get("arguments"))
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 

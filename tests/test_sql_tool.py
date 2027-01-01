@@ -115,31 +115,21 @@ def test_default_allowlist_allows_json_each_and_custom_allowlist_overrides(
     assert denied_runs["ok"] is False
 
 
-def test_named_params_schema_validation_dup_columns_and_blob(sample_db: Path) -> None:
+def test_named_params_dup_columns_blob_and_non_finite_args(sample_db: Path) -> None:
     handler = SqlToolHandler(sample_db)
 
     res = handler(
         {
             "sql": (
-                "SELECT id, id, name, payload, json_extract(:meta, '$.tag') AS tag"
-                " FROM items WHERE id = :id"
+                "SELECT id, id, name, payload, json_extract(:meta, '$.tag') AS tag,"
+                " :mode AS mode FROM items WHERE id = :id"
             ),
             "config": {"allowed_tables": ["items"]},
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "meta": {"type": "object"},
-                    "mode": {"type": "string", "enum": ["fast", "deep"]},
-                },
-                "required": ["id"],
-                "additionalProperties": False,
-            },
             "arguments": {"id": 2, "meta": {"tag": "ok"}, "mode": "fast"},
         }
     )
     assert res["ok"] is True
-    assert res["value"]["columns"] == ["id", "id_2", "name", "payload", "tag"]
+    assert res["value"]["columns"] == ["id", "id_2", "name", "payload", "tag", "mode"]
     assert res["value"]["rows"] == [
         {
             "id": 2,
@@ -147,35 +137,14 @@ def test_named_params_schema_validation_dup_columns_and_blob(sample_db: Path) ->
             "name": "item-2",
             "payload": base64.b64encode(bytes([2, 3])).decode("ascii"),
             "tag": "ok",
+            "mode": "fast",
         }
     ]
 
-    bad_bool = handler(
-        {
-            "sql": "SELECT :id AS id",
-            "input_schema": {"properties": {"id": {"type": "integer"}}},
-            "arguments": {"id": True},
-        }
-    )
-    assert bad_bool["ok"] is False and "integer" in bad_bool["error"]
-
-    missing_req = handler(
-        {
-            "sql": "SELECT :id AS id",
-            "input_schema": {"properties": {"id": {"type": "integer"}}, "required": ["id"]},
-            "arguments": {},
-        }
-    )
-    assert missing_req["ok"] is False and "Missing required" in missing_req["error"]
-
-    extra_arg = handler(
-        {
-            "sql": "SELECT 1 AS x",
-            "input_schema": {"properties": {}, "additionalProperties": False},
-            "arguments": {"extra": 1},
-        }
-    )
-    assert extra_arg["ok"] is False and "Unexpected argument" in extra_arg["error"]
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        bad_res = handler({"sql": "SELECT :x AS x", "arguments": {"x": bad_float}})
+        assert bad_res["ok"] is False
+        assert "finite number" in bad_res["error"]
 
     missing_bind = handler({"sql": "SELECT :nope AS x", "arguments": {}})
     assert missing_bind["ok"] is False

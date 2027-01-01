@@ -1075,7 +1075,6 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                     'name', resolved.value ->> '$.name',
                                     'sql', resolved.value ->> '$.body',
                                     'config', json(resolved.value -> '$.server_config'),
-                                    'input_schema', json(resolved.value -> '$.input_schema'),
                                     'arguments', json(parsed_args.value)
                                 )
                             )
@@ -1088,7 +1087,6 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                                     'name', resolved.value ->> '$.name',
                                     'sql', resolved.value ->> '$.body',
                                     'config', json(resolved.value -> '$.server_config'),
-                                    'input_schema', json(resolved.value -> '$.input_schema'),
                                     'arguments', json(parsed_args.value)
                                 )
                             )
@@ -2637,7 +2635,6 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'name', resolved.value ->> '$.name',
                 'sql', resolved.value ->> '$.body',
                 'config', json(resolved.value -> '$.server_config'),
-                'input_schema', json(resolved.value -> '$.input_schema'),
                 'arguments', json(call_args.value)
             )
             WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN json_object(

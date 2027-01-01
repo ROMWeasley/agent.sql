@@ -82,8 +82,8 @@ def test_tool_decorator_rejects_untyped_varargs_and_unsafe_names() -> None:
             return x
 
 
-def test_py_call_validates_types_strictly_and_never_raises() -> None:
-    """py.call rejects bool-as-int, unknown args, exceptions, and non-JSON return values."""
+def test_py_call_handler_errors_and_never_raises() -> None:
+    """Direct py.call rejects non-objects, bad kwargs, exceptions, and non-JSON return values."""
 
     @tool
     def add(a: int, b: int) -> int:
@@ -104,18 +104,17 @@ def test_py_call_validates_types_strictly_and_never_raises() -> None:
         "ok": True,
         "value": 5,
     }
-    # Python treats bool as int subclass; runtime validation must reject it.
-    bool_err = handler({"server": "python", "name": "add", "arguments": {"a": True, "b": 2}})
-    assert bool_err["ok"] is False
-    assert "integer" in bool_err["error"]
+    non_obj_err = handler({"server": "python", "name": "add", "arguments": [1, 2]})
+    assert non_obj_err["ok"] is False
+    assert "must be an object" in non_obj_err["error"]
 
     missing_err = handler({"server": "python", "name": "add", "arguments": {"a": 1}})
     assert missing_err["ok"] is False
-    assert "Missing required argument" in missing_err["error"]
+    assert "TypeError" in missing_err["error"]
 
     extra_err = handler({"server": "python", "name": "add", "arguments": {"a": 1, "b": 2, "c": 3}})
     assert extra_err["ok"] is False
-    assert "Unexpected argument" in extra_err["error"]
+    assert "TypeError" in extra_err["error"]
 
     exc_err = handler({"server": "python", "name": "explode", "arguments": {"msg": "boom"}})
     assert exc_err == {"ok": False, "error": "ZeroDivisionError: boom"}
