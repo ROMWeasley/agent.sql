@@ -230,7 +230,7 @@ def test_trace_level_steps_and_observability_views(tmp_path: Path) -> None:
         assert effects_timeline[1]["has_checkpoint"] == 1
 
 
-def test_cli_sql_check_run_trace_and_runs_end_to_end(
+def test_cli_sql_check_run_and_trace_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -339,7 +339,18 @@ def test_cli_sql_check_run_trace_and_runs_end_to_end(
     assert trace_json["summary"]["run_id"] == 1
     assert trace_json["summary"]["status"] == "done"
 
-    assert cli_main(["--db", str(db_path), "runs", "--no-color"]) == 0
+    assert (
+        cli_main(
+            [
+                "--db",
+                str(db_path),
+                "sql",
+                "SELECT run_id, agent_id, model_name, status FROM run_summary",
+                "--no-color",
+            ]
+        )
+        == 0
+    )
     runs_out = capsys.readouterr().out
     assert "calc" in runs_out
     assert GEMINI_HYDROGEN_MODEL in runs_out
@@ -595,13 +606,13 @@ def test_readonly_cli_inspection_and_missing_db_guard(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """check/trace/runs open DBs read-only and fail without creating missing files."""
+    """check/trace open DBs read-only and fail without creating missing files."""
     import sqlite3
 
     from agent_sql.host.db import connect_readonly_db
 
     missing = tmp_path / "does_not_exist.db"
-    for cmd in (["check"], ["trace"], ["runs"]):
+    for cmd in (["check"], ["trace"]):
         rc = cli_main(["--db", str(missing), *cmd, "--no-color"])
         assert rc == 1
         assert "not found" in capsys.readouterr().err
@@ -630,7 +641,6 @@ def test_readonly_cli_inspection_and_missing_db_guard(
     ro_db.chmod(0o444)
     try:
         assert cli_main(["--db", str(ro_db), "check", "--no-color"]) == 0
-        assert cli_main(["--db", str(ro_db), "runs", "--no-color"]) == 0
         assert cli_main(["--db", str(ro_db), "trace", "--no-color"]) == 0
     finally:
         ro_db.chmod(0o644)
@@ -656,6 +666,12 @@ def test_readonly_cli_inspection_and_missing_db_guard(
             ],
         ),
         ("   -- only comment\n   /* and block */  ", []),
+        ("SELECT 1;; SELECT 2;", ["SELECT 1;", "SELECT 2;"]),
+        ("-- c\n;SELECT 1;", ["SELECT 1;"]),
+        (
+            "SELECT '-- not comment'; SELECT '/* also not */';",
+            ["SELECT '-- not comment';", "SELECT '/* also not */';"],
+        ),
     ],
 )
 def test_split_sql_statements(script: str, expected: list[str]) -> None:
@@ -724,7 +740,6 @@ def test_empty_db_path_rejected_by_db_helpers(bad_path: str, fn_name: str) -> No
         ["check"],
         ["run", "assistant"],
         ["trace"],
-        ["runs"],
         ["discover"],
     ],
 )

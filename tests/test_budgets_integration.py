@@ -146,7 +146,7 @@ def test_cli_stream_and_trace_display_cost_and_wall_ms(
     )
     assert res.status == "done" and res.usage["cost_usd"] == pytest.approx(0.002)
 
-    from agent_sql.host.format import Style, format_stream_tick
+    from agent_sql.host.cli import Style, format_stream_tick
     from agent_sql.host.runner import Tick
 
     dummy = Tick(

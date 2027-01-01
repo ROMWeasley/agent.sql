@@ -391,12 +391,12 @@ def test_session_composes_with_max_turns(tmp_path: Path) -> None:
     ]
 
 
-def test_cli_multiturn_session_and_runs_filter(
+def test_cli_multiturn_session_and_sql_filter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """CLI --session persists turns, filters `runs --session`, and displays session in `trace`."""
+    """CLI --session persists turns, queries run_summary, and displays session in `trace`."""
     monkeypatch.setenv("GEMINI_API_KEY", "cli-session-secret")
     db_path = tmp_path / "cli_sess.db"
     seen_payloads: list[list[dict[str, Any]]] = []
@@ -438,9 +438,21 @@ def test_cli_multiturn_session_and_runs_filter(
     ]
     assert _pairs(seen_payloads[2]) == [("system", "SYS"), ("user", "solo")]
 
-    assert cli_main(["--db", str(db_path), "runs", "--session", "chat-1", "--no-color"]) == 0
+    assert (
+        cli_main(
+            [
+                "--db",
+                str(db_path),
+                "sql",
+                "SELECT run_id, session_id FROM run_summary"
+                " WHERE session_id = 'chat-1' ORDER BY run_id DESC",
+                "--no-color",
+            ]
+        )
+        == 0
+    )
     runs_out = capsys.readouterr().out
-    assert "session" in runs_out and "chat-1" in runs_out and "other" not in runs_out
+    assert "session_id" in runs_out and "chat-1" in runs_out and "other" not in runs_out
 
     assert cli_main(["--db", str(db_path), "trace", "2", "--no-color"]) == 0
     trace_out = capsys.readouterr().out

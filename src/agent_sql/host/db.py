@@ -1,10 +1,12 @@
 """SQLite connection setup, idempotent schema initialization, and WAL helpers."""
 
+import re
 import sqlite3
 from pathlib import Path
 
 SCHEMA_VERSION = 3
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernel"
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
@@ -98,71 +100,24 @@ def checkpoint_wal(conn: sqlite3.Connection) -> tuple[int, int, int]:
     return int(busy), int(log), int(checkpointed)
 
 
+def _has_sql_code(text: str) -> bool:
+    return bool(_SQL_COMMENT_RE.sub("", text).strip(" \t\r\n;"))
+
+
 def split_sql_statements(script: str) -> list[str]:
-    """Split a SQL script into executable statements, preserving quotes, comments, and triggers."""
+    """Split a SQL script into executable statements via sqlite3.complete_statement()."""
     statements: list[str] = []
-    buf: list[str] = []
-    has_code = False
-    i = 0
-    n = len(script)
-
-    while i < n:
-        ch = script[i]
-        nxt = script[i + 1] if i + 1 < n else ""
-
-        if ch == "-" and nxt == "-":
-            end = script.find("\n", i + 2)
-            stop = n if end == -1 else end + 1
-            buf.append(script[i:stop])
-            i = stop
-            continue
-
-        if ch == "/" and nxt == "*":
-            end = script.find("*/", i + 2)
-            stop = n if end == -1 else end + 2
-            buf.append(script[i:stop])
-            i = stop
-            continue
-
-        if ch in ("'", '"', "`"):
-            quote = ch
-            start = i
-            i += 1
-            while i < n:
-                if script[i] == quote:
-                    if i + 1 < n and script[i + 1] == quote:
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
-            buf.append(script[start:i])
-            has_code = True
-            continue
-
-        if ch == "[":
-            end = script.find("]", i + 1)
-            stop = n if end == -1 else end + 1
-            buf.append(script[i:stop])
-            has_code = True
-            i = stop
-            continue
-
-        buf.append(ch)
-        if ch == ";":
-            candidate = "".join(buf)
-            if sqlite3.complete_statement(candidate):
-                if has_code:
-                    statements.append(candidate.strip())
-                buf.clear()
-                has_code = False
-            else:
-                has_code = True
-        elif not ch.isspace():
-            has_code = True
-        i += 1
-
-    trailing = "".join(buf).strip()
-    if has_code and trailing:
-        statements.append(trailing)
+    buf = ""
+    parts = script.split(";")
+    for idx, part in enumerate(parts):
+        if idx < len(parts) - 1:
+            buf += part + ";"
+            if sqlite3.complete_statement(buf):
+                if _has_sql_code(buf):
+                    statements.append(buf.strip())
+                buf = ""
+        else:
+            buf += part
+    if _has_sql_code(buf):
+        statements.append(buf.strip())
     return statements
