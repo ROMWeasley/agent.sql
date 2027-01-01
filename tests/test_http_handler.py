@@ -15,7 +15,19 @@ from agent_sql.handlers.http import HttpPostHandler
 
 @pytest.mark.parametrize(
     "bad_url",
-    [None, "", "ftp://example.com/api", "file:///etc/passwd", "http://", "https://ex.com/\nbad"],
+    [
+        None,
+        "",
+        "ftp://example.com/api",
+        "file:///etc/passwd",
+        "http://",
+        "http://?q",
+        "http://#f",
+        "http://:80/mcp",
+        "http://@/mcp",
+        "https://ex.com/\nbad",
+        "https://ex.com/\x7f",
+    ],
 )
 def test_http_post_rejects_invalid_urls_before_reading_env(
     bad_url: Any, monkeypatch: pytest.MonkeyPatch
@@ -89,12 +101,58 @@ def test_http_post_auth_env_missing_override_and_redaction(
 
 @pytest.mark.parametrize(
     "bad_headers",
-    ["not-a-dict", {"": "v"}, {"X-A": 123}, {"X-Bad\n": "v"}, {"X-A": "bad\r\nvalue"}],
+    [
+        "not-a-dict",
+        {"": "v"},
+        {"X-A": 123},
+        {"X-Bad\n": "v"},
+        {"X-Bad:foo": "v"},
+        {"X Bad": "v"},
+        {"X-A": "bad\r\nvalue"},
+        {"X-Ok": "v\x0b"},
+        {"X-Ok": "v\x00"},
+        {"X-Ok": "v\x7f"},
+    ],
 )
 def test_http_post_rejects_invalid_headers(bad_headers: Any) -> None:
     res = HttpPostHandler()({"url": "https://example.com/post", "headers": bad_headers})
     assert res["ok"] is False
     assert "header" in res["error"].lower()
+
+
+@pytest.mark.parametrize(
+    "bad_secret", ["secret-val\n", "secret-val\r\n", "secret-val\x0b", "secret-val\x7f"]
+)
+def test_http_post_rejects_control_chars_in_auth_env_without_leaking(
+    bad_secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BAD_SECRET_ENV", bad_secret)
+    res = HttpPostHandler(max_retries=0)(
+        {"url": "https://example.com/post", "auth_env": "BAD_SECRET_ENV"}
+    )
+    assert res["ok"] is False
+    assert "control character" in res["error"]
+    assert "secret-val" not in res["error"]
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_http_post_redacts_secret_in_http_error_bodies(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_val = "http-err-secret-77"  # noqa: S105
+    monkeypatch.setenv("ERR_SECRET_ENV", token_val)
+
+    def echo_err(
+        _url: str, _headers: dict[str, str], _body: bytes, _timeout: float
+    ) -> tuple[int, dict[str, str], bytes]:
+        return status, {}, json.dumps({"error": f"bad token {token_val}"}).encode("utf-8")
+
+    res = HttpPostHandler(max_retries=0, transport=echo_err)(
+        {"url": "https://example.com/post", "auth_env": "ERR_SECRET_ENV"}
+    )
+    assert res["ok"] is False
+    assert token_val not in res["error"]
+    assert "[REDACTED]" in res["error"]
 
 
 @pytest.mark.parametrize(
@@ -171,6 +229,30 @@ def test_http_post_rejects_non_finite_json_outbound_and_inbound(bad_num: float) 
             [{"step": 1}, {"step": 2}],
         ),
         (200, {"Content-Type": "text/event-stream"}, b": ping\n\n", True, None, None),
+        (
+            200,
+            {"Content-Type": "text/event-stream"},
+            b'id: p0\ndata:\n\nid: p1\ndata: {"ok":true}\n\n',
+            True,
+            {"ok": True},
+            None,
+        ),
+        (
+            200,
+            {"Content-Type": "text/event-stream"},
+            b'\xef\xbb\xbfdata: {"bom":1}\n\n',
+            True,
+            {"bom": 1},
+            None,
+        ),
+        (
+            200,
+            {"Content-Type": "text/event-stream"},
+            'data: {"txt":"a\u2028b\u2029c"}\n\n'.encode(),
+            True,
+            {"txt": "a\u2028b\u2029c"},
+            None,
+        ),
         (200, {"Content-Type": "text/event-stream"}, b"data: {bad\n\n", False, "SSE", None),
     ],
 )

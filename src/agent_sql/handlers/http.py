@@ -18,7 +18,8 @@ DEFAULT_USER_AGENT = "agent.sql/0.0.1"
 RETRYABLE_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 
 _SAFE_ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
-_BAD_HEADER_CHARS = ("\r", "\n", "\x00")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_SSE_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 
 type HeaderInput = Mapping[str, str] | Sequence[tuple[str, str]]
 type HttpTransport = Callable[
@@ -31,14 +32,19 @@ def _reject_non_finite(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant: {token}")
 
 
+def _has_bad_header_value_char(val: str) -> bool:
+    """Reject CTL bytes (except HTAB) and DEL in outbound HTTP header values."""
+    return any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in val)
+
+
 def _validate_http_url(url: Any) -> str | None:
     """Return an error string if `url` is not a clean http(s) URL, else None."""
     if not isinstance(url, str) or not url:
         return "http.post requires a non-empty 'url' string"
-    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
         return f"Invalid URL for http.post: {url!r}"
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return f"Unsupported URL scheme for http.post: {url!r}"
     return None
 
@@ -106,12 +112,15 @@ def _build_request_headers(
         for key, val in raw_headers.items():
             if not isinstance(key, str) or not key or not isinstance(val, str):
                 return None, "http.post headers must map non-empty strings to strings"
-            if any(ch in key or ch in val for ch in _BAD_HEADER_CHARS):
-                return None, "http.post header contains invalid control character"
+            if not _HEADER_NAME_RE.fullmatch(key) or _has_bad_header_value_char(val):
+                return None, "http.post header contains invalid name or control character"
             headers[key] = val
 
     # auth_env always wins over any caller-provided Authorization header.
     if auth_token is not None:
+        # Reject before http.client formats repr(b'Bearer <secret>\n'), which evades _redact_secret.
+        if _has_bad_header_value_char(auth_token):
+            return None, "http.post auth_env value contains invalid control character"
         for existing_key in [k for k in headers if k.lower() == "authorization"]:
             del headers[existing_key]
         headers["Authorization"] = f"Bearer {auth_token}"
@@ -176,6 +185,7 @@ def _parse_sse_body(raw_body: bytes) -> tuple[Any, list[Any] | None, str | None]
     except UnicodeDecodeError as exc:
         return None, None, f"Invalid UTF-8 in SSE response: {exc}"
 
+    text = text.removeprefix("\ufeff")
     frames: list[Any] = []
     data_lines: list[str] = []
 
@@ -184,7 +194,7 @@ def _parse_sse_body(raw_body: bytes) -> tuple[Any, list[Any] | None, str | None]
             return None
         payload = "\n".join(data_lines)
         data_lines.clear()
-        if payload == "[DONE]":
+        if not payload or payload == "[DONE]":
             return None
         try:
             frames.append(json.loads(payload, parse_constant=_reject_non_finite))
@@ -192,7 +202,8 @@ def _parse_sse_body(raw_body: bytes) -> tuple[Any, list[Any] | None, str | None]
             return f"Invalid JSON in SSE frame: {exc}"
         return None
 
-    for line in text.splitlines():
+    # Split strictly on ASCII CR/LF so U+2028/U+2029/U+0085 inside JSON strings stay intact.
+    for line in _SSE_LINE_SPLIT_RE.split(text):
         if line == "":
             err = _flush()
             if err is not None:
