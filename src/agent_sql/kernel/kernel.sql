@@ -391,8 +391,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (llm_step, chat ready): assign monotonic run-local e<seq> effect id and enqueue llm.chat.
-    -- Includes OpenAI `tools` only when the agent has at least one bound tool.
+    -- REDUCE (llm_step, chat ready): assign monotonic run-local e<seq> effect id and enqueue http.post.
+    -- Builds the OpenAI-compatible /chat/completions payload in pure SQL; includes `tools` only
+    -- when the agent has at least one bound tool, and passes `auth_env` (never secrets).
     SELECT
         w.tick + 1,
         CASE WHEN cfg_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
@@ -433,14 +434,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                          AND json_type(m.config, '$.timeout_s') IN ('integer', 'real')
                          AND CAST(m.config ->> '$.timeout_s' AS REAL) > 0.0 THEN json_object(
                             'id', 'e' || (w.seq + 1),
-                            'op', 'llm.chat',
+                            'op', 'http.post',
                             'timeout_s', json(m.config -> '$.timeout_s'),
-                            'args', json(llm_args.value)
+                            'args', json(http_args.value)
                         )
                         ELSE json_object(
                             'id', 'e' || (w.seq + 1),
-                            'op', 'llm.chat',
-                            'args', json(llm_args.value)
+                            'op', 'http.post',
+                            'args', json(http_args.value)
                         )
                     END
                 )
@@ -450,6 +451,11 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         w.usage
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+    JOIN json_each(json_array(
+        COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+    )) AS active_model_id
+    LEFT JOIN models AS m
+      ON m.id = active_model_id.value
     JOIN json_each(json_array(
         CASE
             WHEN json_type(a.config) != 'object'
@@ -466,6 +472,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                  OR CAST(a.config ->> '$.max_turns' AS INTEGER) <= 0
              )
                 THEN 'llm config.max_turns must be a positive integer'
+            WHEN active_model_id.value IS NULL
+                THEN 'llm agent has no model_id and settings.default_model is unset'
+            WHEN m.id IS NULL
+                THEN 'Model ' || active_model_id.value || ' is not registered in models'
         END
     )) AS cfg_err
     JOIN json_each(json_array(
@@ -541,8 +551,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             ), '[]')
         END
     )) AS windowed_msgs
-    LEFT JOIN models AS m
-      ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+    -- Build http.post args (url, OpenAI body, auth_env, timeout/retry/concurrency metadata).
+    -- Re-type every UNION ALL value explicitly so SQLite column affinity never coerces JSON types.
     JOIN json_each(json_array(COALESCE((
         SELECT json_group_array(
             json_object(
@@ -598,44 +608,99 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     ), '[]'))) AS bound_tools
     JOIN json_each(json_array(
         CASE
-            WHEN m.id IS NOT NULL AND json_array_length(bound_tools.value) > 0 THEN json_object(
-                'model_id', m.id,
-                'model', json_object(
-                    'id', m.id,
-                    'provider', m.provider,
-                    'model', m.model_name,
-                    'base_url', m.base_url,
-                    'api_key_env', m.api_key_env,
-                    'config', json(m.config)
-                ),
-                -- Wrap `windowed_msgs.value` in json() so SQLite embeds the array rather than
-                -- double-encoding it as a JSON string.
-                'messages', json(windowed_msgs.value),
-                'tools', json(bound_tools.value)
-            )
-            WHEN m.id IS NOT NULL THEN json_object(
-                'model_id', m.id,
-                'model', json_object(
-                    'id', m.id,
-                    'provider', m.provider,
-                    'model', m.model_name,
-                    'base_url', m.base_url,
-                    'api_key_env', m.api_key_env,
-                    'config', json(m.config)
-                ),
-                'messages', json(windowed_msgs.value)
-            )
-            WHEN json_array_length(bound_tools.value) > 0 THEN json_object(
-                'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
-                'messages', json(windowed_msgs.value),
-                'tools', json(bound_tools.value)
-            )
-            ELSE json_object(
-                'model_id', COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model')),
-                'messages', json(windowed_msgs.value)
+            WHEN cfg_err.value IS NULL AND m.id IS NOT NULL THEN (
+                SELECT json_group_object(
+                    kv.k,
+                    CASE kv.t
+                        WHEN 'object'  THEN json(kv.v)
+                        WHEN 'array'   THEN json(kv.v)
+                        WHEN 'integer' THEN CAST(kv.v AS INTEGER)
+                        WHEN 'real'    THEN CAST(kv.v AS REAL)
+                        WHEN 'true'    THEN json('true')
+                        WHEN 'false'   THEN json('false')
+                        WHEN 'null'    THEN NULL
+                        ELSE kv.v
+                    END
+                )
+                FROM (
+                    SELECT
+                        'url' AS k,
+                        'text' AS t,
+                        CASE
+                            WHEN RTRIM(m.base_url, '/') GLOB '*/chat/completions'
+                                THEN RTRIM(m.base_url, '/')
+                            ELSE RTRIM(m.base_url, '/') || '/chat/completions'
+                        END AS v
+                    UNION ALL
+                    SELECT
+                        'body',
+                        'object',
+                        (
+                            SELECT json_group_object(
+                                bk.k,
+                                CASE bk.t
+                                    WHEN 'object'  THEN json(bk.v)
+                                    WHEN 'array'   THEN json(bk.v)
+                                    WHEN 'integer' THEN CAST(bk.v AS INTEGER)
+                                    WHEN 'real'    THEN CAST(bk.v AS REAL)
+                                    WHEN 'true'    THEN json('true')
+                                    WHEN 'false'   THEN json('false')
+                                    WHEN 'null'    THEN NULL
+                                    ELSE bk.v
+                                END
+                            )
+                            FROM (
+                                SELECT 'model' AS k, 'text' AS t, m.model_name AS v
+                                UNION ALL
+                                SELECT 'messages', 'array', windowed_msgs.value
+                                UNION ALL
+                                SELECT 'tools', 'array', bound_tools.value
+                                WHERE json_array_length(bound_tools.value) > 0
+                                UNION ALL
+                                SELECT g.key, g.type, g.value
+                                FROM json_each(m.config) AS g
+                                WHERE g.key IN (
+                                    'temperature',
+                                    'max_tokens',
+                                    'max_completion_tokens',
+                                    'top_p',
+                                    'reasoning_effort',
+                                    'stop'
+                                )
+                            ) AS bk
+                        )
+                    UNION ALL
+                    SELECT 'auth_env', 'text', m.api_key_env
+                    WHERE m.api_key_env IS NOT NULL
+                    UNION ALL
+                    SELECT
+                        'timeout_s',
+                        json_type(m.config, '$.timeout_s'),
+                        m.config ->> '$.timeout_s'
+                    WHERE json_type(m.config, '$.timeout_s') IN ('integer', 'real')
+                      AND CAST(m.config ->> '$.timeout_s' AS REAL) > 0.0
+                    UNION ALL
+                    SELECT
+                        'transport_retries',
+                        'integer',
+                        m.config ->> '$.transport_retries'
+                    WHERE json_type(m.config, '$.transport_retries') = 'integer'
+                      AND CAST(m.config ->> '$.transport_retries' AS INTEGER) >= 0
+                    UNION ALL
+                    SELECT 'concurrency_key', 'text', 'model:' || m.id
+                    WHERE json_type(m.config, '$.max_concurrency') = 'integer'
+                      AND CAST(m.config ->> '$.max_concurrency' AS INTEGER) > 0
+                    UNION ALL
+                    SELECT
+                        'max_concurrency',
+                        'integer',
+                        m.config ->> '$.max_concurrency'
+                    WHERE json_type(m.config, '$.max_concurrency') = 'integer'
+                      AND CAST(m.config ->> '$.max_concurrency' AS INTEGER) > 0
+                ) AS kv
             )
         END
-    )) AS llm_args
+    )) AS http_args
     WHERE w.status = 'running'
       AND w.phase = 'llm_step'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'ready'
@@ -643,7 +708,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (llm_step, chat waiting): consume llm.chat completion.
+    -- REDUCE (llm_step, chat waiting): parse OpenAI http.post response.
     -- Non-cancelled errors retry with a fresh e<seq> up to max_retries; final text settles `done`.
     SELECT
         w.tick + 1,
@@ -660,15 +725,12 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.retries',
                     COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.retries') AS INTEGER), 0) + 1
                 )
-            -- json_type(...) = 'true' checks JSON booleans strictly without SQLite 1/0 coercion.
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
+            WHEN call_err.value IS NOT NULL THEN
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'failed',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', json_object(
-                        'error', COALESCE(w.completions ->> ('$.' || eff.value || '.error'), 'unknown error')
-                    )
+                    '$.' || w.active_task || '.result', json_object('error', call_err.value)
                 )
             WHEN json_array_length(norm_calls.value) > 0 THEN
                 json_remove(
@@ -686,13 +748,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         w.tasks,
                         '$.' || w.active_task || '.status', 'done',
                         '$.' || w.active_task || '.waiting_on', json('[]'),
-                        '$.' || w.active_task || '.result', w.completions ->> ('$.' || eff.value || '.value.content')
+                        '$.' || w.active_task || '.result',
+                        w.completions ->> ('$.' || eff.value || '.value.body.choices[0].message.content')
                     ),
                     '$.' || w.active_task || '.retries'
                 )
         END,
         CASE
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
+            WHEN call_err.value IS NOT NULL THEN
                 w.contexts
             WHEN json_array_length(norm_calls.value) > 0 THEN
                 jsonb_set(
@@ -701,7 +764,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         '$.' || w.active_task || '.messages[#]',
                         jsonb_object(
                             'role', 'assistant',
-                            'content', w.completions ->> ('$.' || eff.value || '.value.content'),
+                            'content', w.completions ->> ('$.' || eff.value || '.value.body.choices[0].message.content'),
                             'tool_calls', jsonb(norm_calls.value)
                         )
                     ),
@@ -714,7 +777,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.messages[#]',
                     jsonb_object(
                         'role', 'assistant',
-                        'content', w.completions ->> ('$.' || eff.value || '.value.content')
+                        'content', w.completions ->> ('$.' || eff.value || '.value.body.choices[0].message.content')
                     )
                 )
         END,
@@ -753,46 +816,62 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
     LEFT JOIN models AS m
       ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
-    -- Bind waiting_on[0], retry policy, token/cost usage, and normalized tool_calls once.
+    -- Bind waiting_on[0], error check, retry policy, token/cost usage, and normalized tool_calls once.
     JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS eff
     JOIN json_each(json_array(
         CASE
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') = 'true' THEN json_object(
+            -- json_type(...) = 'true' checks JSON booleans strictly without SQLite 1/0 coercion.
+            -- COALESCE guards missing keys because SQL NULL != 'array' is UNKNOWN in CASE.
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.ok'), '') != 'true'
+                THEN COALESCE(w.completions ->> ('$.' || eff.value || '.error'), 'unknown error')
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.value.body'), '') != 'object'
+                THEN 'Invalid JSON response from LLM'
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.value.body.choices'), '') != 'array'
+              OR json_array_length(w.completions -> ('$.' || eff.value || '.value.body.choices')) = 0
+                THEN 'LLM response missing choices'
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.value.body.choices[0]'), '') != 'object'
+              OR COALESCE(json_type(w.completions, '$.' || eff.value || '.value.body.choices[0].message'), '') != 'object'
+                THEN 'LLM response choice missing message'
+        END
+    )) AS call_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN call_err.value IS NULL THEN json_object(
                 'in', CASE
-                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.prompt_tokens') IN ('integer', 'real')
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.body.usage.prompt_tokens') IN ('integer', 'real')
                         THEN CASE
-                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.prompt_tokens') AS INTEGER) > 0
-                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.prompt_tokens') AS INTEGER)
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.prompt_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.prompt_tokens') AS INTEGER)
                             ELSE 0
                         END
-                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.input_tokens') IN ('integer', 'real')
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.body.usage.input_tokens') IN ('integer', 'real')
                         THEN CASE
-                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.input_tokens') AS INTEGER) > 0
-                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.input_tokens') AS INTEGER)
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.input_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.input_tokens') AS INTEGER)
                             ELSE 0
                         END
                     ELSE 0
                 END,
                 'out', CASE
-                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.completion_tokens') IN ('integer', 'real')
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.body.usage.completion_tokens') IN ('integer', 'real')
                         THEN CASE
-                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.completion_tokens') AS INTEGER) > 0
-                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.completion_tokens') AS INTEGER)
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.completion_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.completion_tokens') AS INTEGER)
                             ELSE 0
                         END
-                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.output_tokens') IN ('integer', 'real')
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.body.usage.output_tokens') IN ('integer', 'real')
                         THEN CASE
-                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.output_tokens') AS INTEGER) > 0
-                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.output_tokens') AS INTEGER)
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.output_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.output_tokens') AS INTEGER)
                             ELSE 0
                         END
                     ELSE 0
                 END,
                 'total', CASE
-                    WHEN json_type(w.completions, '$.' || eff.value || '.value.usage.total_tokens') IN ('integer', 'real')
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.body.usage.total_tokens') IN ('integer', 'real')
                         THEN CASE
-                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.total_tokens') AS INTEGER) > 0
-                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.usage.total_tokens') AS INTEGER)
+                            WHEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.total_tokens') AS INTEGER) > 0
+                                THEN CAST(w.completions ->> ('$.' || eff.value || '.value.body.usage.total_tokens') AS INTEGER)
                             ELSE 0
                         END
                     ELSE NULL
@@ -834,8 +913,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS max_retries
     JOIN json_each(json_array(
         CASE
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true'
-             AND COALESCE(w.completions ->> ('$.' || eff.value || '.error'), '') != 'cancelled'
+            WHEN call_err.value IS NOT NULL
+             AND call_err.value != 'cancelled'
              AND COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.retries') AS INTEGER), 0)
                  < CAST(max_retries.value AS INTEGER)
                 THEN 1
@@ -844,10 +923,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS should_retry
     JOIN json_each(json_array(
         CASE
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') = 'true'
-             AND json_type(w.completions, '$.' || eff.value || '.value.tool_calls') = 'array'
-             AND json_array_length(w.completions -> ('$.' || eff.value || '.value.tool_calls')) > 0
-            THEN (
+            WHEN call_err.value IS NULL
+             AND json_type(w.completions, '$.' || eff.value || '.value.body.choices[0].message.tool_calls') = 'array'
+             AND json_array_length(w.completions -> ('$.' || eff.value || '.value.body.choices[0].message.tool_calls')) > 0
+            THEN COALESCE((
                 SELECT json_group_array(
                     CASE
                         -- Preserve `extra_content` (e.g. Gemini `thought_signature`) across turns.
@@ -893,8 +972,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     END
                     ORDER BY tc.key ASC
                 )
-                FROM json_each(w.completions -> ('$.' || eff.value || '.value.tool_calls')) AS tc
-            )
+                FROM json_each(w.completions -> ('$.' || eff.value || '.value.body.choices[0].message.tool_calls')) AS tc
+                WHERE tc.type = 'object'
+                  AND json_type(tc.value, '$.function') = 'object'
+            ), '[]')
             ELSE '[]'
         END
     )) AS norm_calls

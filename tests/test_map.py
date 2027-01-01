@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
 from agent_sql.handlers import IoEmitHandler
 from agent_sql.host.db import connect_db, open_db
@@ -23,6 +24,9 @@ def _add_agent(
     output_key: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
+    if kind == "llm" and model_id is None:
+        seed_model(conn, "demo", set_default=True)
+        model_id = "demo"
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, output_key, config)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -93,12 +97,9 @@ def test_map_custom_item_key_llm_and_nested_sequential() -> None:
         batches.append(effects)
         out: dict[str, Any] = {}
         for eff in effects:
-            if eff["op"] == "llm.chat":
-                user_msg = eff["args"]["messages"][-1]["content"]
-                out[eff["id"]] = {
-                    "ok": True,
-                    "value": {"content": f"reply:{user_msg}", "usage": {"total_tokens": 3}},
-                }
+            if eff["op"] == "http.post":
+                user_msg = eff["args"]["body"]["messages"][-1]["content"]
+                out[eff["id"]] = llm_http_ok(f"reply:{user_msg}", usage={"total_tokens": 3})
             else:
                 out[eff["id"]] = {"ok": True, "value": eff["args"]["text"]}
         return out
@@ -130,8 +131,8 @@ def test_map_custom_item_key_llm_and_nested_sequential() -> None:
         )
 
     assert len(batches) == 2
-    assert [e["op"] for e in batches[0]] == ["llm.chat", "llm.chat"]
-    assert [e["args"]["messages"] for e in batches[0]] == [
+    assert [e["op"] for e in batches[0]] == ["http.post", "http.post"]
+    assert [e["args"]["body"]["messages"] for e in batches[0]] == [
         [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "wal"}],
         [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "cte"}],
     ]

@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
-from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, IoEmitHandler, register_google_model
+from agent_sql.handlers import IoEmitHandler
 from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import connect_db, connect_readonly_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
@@ -24,6 +25,9 @@ def _add_agent(
     output_key: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
+    if kind == "llm" and model_id is None:
+        seed_model(conn, "demo", set_default=True)
+        model_id = "demo"
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, output_key, config)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -70,8 +74,8 @@ def test_kernel_sql_template_non_object_input_leaves_placeholders(bad_input: str
 
     def fake_sys(pending_json: str) -> str:
         eff = json.loads(pending_json)[0]
-        seen_msgs.append(eff["args"]["messages"])
-        return json.dumps({eff["id"]: {"ok": True, "value": {"content": "ok"}}})
+        seen_msgs.append(eff["args"]["body"]["messages"])
+        return json.dumps({eff["id"]: llm_http_ok("ok")})
 
     with closing(open_db()) as conn:
         _add_agent(conn, "tpl_bad", "llm", instruction="hi {x} {{y}}")
@@ -121,7 +125,7 @@ def test_no_helper_udfs_registered(tmp_path: Path) -> None:
                 ).fetchall()
             ]
             seen_udfs.append((render_rows, sys_rows))
-            return {effects[0]["id"]: {"ok": True, "value": {"content": "ok"}}}
+            return {effects[0]["id"]: llm_http_ok("ok")}
 
         ticks = list(run_kernel(conn, agent_id="a", input_data={"name": "Ada"}, sys_fn=fake_sys))
 
@@ -195,8 +199,8 @@ def test_kernel_sql_template_edge_cases(
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         eff = effects[0]
-        seen_msgs.append(eff["args"]["messages"])
-        return {eff["id"]: {"ok": True, "value": {"content": "ok"}}}
+        seen_msgs.append(eff["args"]["body"]["messages"])
+        return {eff["id"]: llm_http_ok("ok")}
 
     with closing(open_db()) as conn:
         _add_agent(conn, "tpl", "llm", instruction=template)
@@ -215,10 +219,10 @@ def test_render_all_five_kernel_sites() -> None:
         out: dict[str, Any] = {}
         for eff in effects:
             op = eff["op"]
-            if op == "llm.chat":
-                msgs = eff["args"]["messages"]
+            if op == "http.post":
+                msgs = eff["args"]["body"]["messages"]
                 seen.append(("llm", msgs))
-                out[eff["id"]] = {"ok": True, "value": {"content": "ok"}}
+                out[eff["id"]] = llm_http_ok("ok")
             elif op == "human.ask":
                 seen.append(("human", eff["args"]["prompt"]))
                 out[eff["id"]] = {"ok": True, "value": "ans"}
@@ -263,25 +267,22 @@ def test_render_all_five_kernel_sites() -> None:
             turn += 1
             if turn == 1:
                 return {
-                    eff["id"]: {
-                        "ok": True,
-                        "value": {
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "c1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "worker_llm",
-                                        "arguments": '{"role":"critic","prompt":"go"}',
-                                    },
-                                }
-                            ],
-                        },
-                    }
+                    eff["id"]: llm_http_ok(
+                        None,
+                        tool_calls=[
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "worker_llm",
+                                    "arguments": '{"role":"critic","prompt":"go"}',
+                                },
+                            }
+                        ],
+                    )
                 }
-            seen.append(("sub_llm", eff["args"]["messages"]))
-            return {eff["id"]: {"ok": True, "value": {"content": "done"}}}
+            seen.append(("sub_llm", eff["args"]["body"]["messages"]))
+            return {eff["id"]: llm_http_ok("done")}
 
         list(run_kernel(conn, agent_id="parent_llm", input_data={}, sys_fn=sub_sys))
 
@@ -348,9 +349,7 @@ def test_render_keeps_coroutine_plan_and_jsonb_contexts() -> None:
         conn.create_function(
             "sys",
             1,
-            lambda p: json.dumps(
-                {e["id"]: {"ok": True, "value": {"content": "ok"}} for e in json.loads(p)}
-            ),
+            lambda p: json.dumps({e["id"]: llm_http_ok("ok") for e in json.loads(p)}),
         )
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
@@ -553,16 +552,16 @@ def test_scoped_data_flow_pipeline_run_agent_and_cli(
     llm_seen: list[list[dict[str, str]]] = []
 
     def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
-        msgs = args["messages"]
+        msgs = args["body"]["messages"]
         llm_seen.append(msgs)
         content = "teh quick draft" if len(llm_seen) == 1 else "polished: " + msgs[0]["content"]
-        return {"ok": True, "value": {"content": content, "usage": {"total_tokens": 4}}}
+        return llm_http_ok(content, usage={"total_tokens": 4})
 
     with closing(open_db(db_path)) as conn:
-        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        seed_model(conn, model_id="primary", model_name="test-model")
         _add_agent(conn, "pipeline", "sequential")
         _add_agent(
-            conn, "drafter", "llm", model_id="gemini", instruction="Draft.", output_key="draft"
+            conn, "drafter", "llm", model_id="primary", instruction="Draft.", output_key="draft"
         )
         _add_agent(
             conn,
@@ -578,7 +577,7 @@ def test_scoped_data_flow_pipeline_run_agent_and_cli(
             conn,
             "editor",
             "llm",
-            model_id="gemini",
+            model_id="primary",
             instruction="Edit: {checked}",
             output_key="final",
         )
@@ -606,7 +605,7 @@ def test_scoped_data_flow_pipeline_run_agent_and_cli(
         agent_id="pipeline",
         input_data={"prompt": "go"},
         handlers={
-            "llm.chat": fake_llm,
+            "http.post": fake_llm,
             "py.call": registry,
             "io.emit": IoEmitHandler(output_fn=emitted.append),
         },

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok
 
 from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import open_db
@@ -145,34 +146,28 @@ def test_run_agent_mcp_pooling_parallel_recovery_and_trace(
         nonlocal turn
         turn += 1
         observed_msgs.clear()
-        observed_msgs.extend(args["messages"])
+        observed_msgs.extend(args["body"]["messages"])
         if turn == 1:
-            return {
-                "ok": True,
-                "value": {
-                    "content": None,
-                    "tool_calls": [
-                        {"id": "t1", "function": {"name": "get_pid", "arguments": "{}"}},
-                        {
-                            "id": "t2",
-                            "function": {"name": "maybe_fail", "arguments": '{"fail":true}'},
-                        },
-                    ],
-                },
-            }
+            return llm_http_ok(
+                None,
+                tool_calls=[
+                    {"id": "t1", "function": {"name": "get_pid", "arguments": "{}"}},
+                    {
+                        "id": "t2",
+                        "function": {"name": "maybe_fail", "arguments": '{"fail":true}'},
+                    },
+                ],
+            )
         if turn == 2:
-            return {
-                "ok": True,
-                "value": {
-                    "content": None,
-                    "tool_calls": [
-                        {"id": "t3", "function": {"name": "get_pid", "arguments": "{}"}},
-                    ],
-                },
-            }
-        return {"ok": True, "value": {"content": "all good"}}
+            return llm_http_ok(
+                None,
+                tool_calls=[
+                    {"id": "t3", "function": {"name": "get_pid", "arguments": "{}"}},
+                ],
+            )
+        return llm_http_ok("all good")
 
-    llm_res = run_agent(mcp_db, agent_id="a_llm", handlers={"llm.chat": fake_llm})
+    llm_res = run_agent(mcp_db, agent_id="a_llm", handlers={"http.post": fake_llm})
     assert llm_res.status == "done"
     assert llm_res.result == "all good"
 
@@ -220,4 +215,4 @@ def test_run_agent_rejects_invalid_mcp_and_duplicate_tool_name(tmp_path: Path) -
     with pytest.raises(ValueError, match="mcp tool_server config.command"):
         run_agent(db_path, agent_id="c_bad")
     with pytest.raises(ValueError, match="duplicate tool name"):
-        run_agent(db_path, agent_id="l_dup", handlers={"llm.chat": lambda _: {"ok": True}})
+        run_agent(db_path, agent_id="l_dup", handlers={"http.post": lambda _: llm_http_ok("ok")})

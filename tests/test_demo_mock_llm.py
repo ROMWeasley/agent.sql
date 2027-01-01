@@ -52,7 +52,7 @@ def test_model_presets_load_cleanly(tmp_path: Path, filename: str) -> None:
 
 
 def test_mock_server_health_and_end_to_end_run(tmp_path: Path) -> None:
-    """Mock server serves /health and runs live HTTP llm.chat + tools cleanly."""
+    """Mock server serves /health and runs live HTTP http.post + tools cleanly."""
     with mock_llm.start_mock_server() as base_url:
         health_url = base_url.removesuffix("/v1") + "/health"
         with urllib.request.urlopen(health_url, timeout=5) as resp:  # noqa: S310

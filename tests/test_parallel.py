@@ -6,6 +6,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from helpers import llm_http_ok, seed_model
+
 from agent_sql.handlers import IoEmitHandler
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
@@ -21,6 +23,9 @@ def _add_agent(
     output_key: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
+    if kind == "llm" and model_id is None:
+        seed_model(conn, "demo", set_default=True)
+        model_id = "demo"
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, output_key, config)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -133,28 +138,22 @@ def test_parallel_nested_multiturn_llm_and_sequential_composition() -> None:
         out: dict[str, Any] = {}
         for eff in effects:
             op = eff["op"]
-            if op == "llm.chat":
+            if op == "http.post":
                 llm_turn += 1
                 if llm_turn == 1:
-                    out[eff["id"]] = {
-                        "ok": True,
-                        "value": {
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {"name": "ping", "arguments": "{}"},
-                                }
-                            ],
-                            "usage": {"total_tokens": 10},
-                        },
-                    }
+                    out[eff["id"]] = llm_http_ok(
+                        "",
+                        tool_calls=[
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": "{}"},
+                            }
+                        ],
+                        usage={"total_tokens": 10},
+                    )
                 else:
-                    out[eff["id"]] = {
-                        "ok": True,
-                        "value": {"content": "llm-done", "usage": {"total_tokens": 5}},
-                    }
+                    out[eff["id"]] = llm_http_ok("llm-done", usage={"total_tokens": 5})
             elif op == "py.call":
                 out[eff["id"]] = {"ok": True, "value": "pong"}
             else:
@@ -189,9 +188,9 @@ def test_parallel_nested_multiturn_llm_and_sequential_composition() -> None:
         )
 
     assert len(batches) == 4
-    assert {e["op"] for e in batches[0]} == {"llm.chat", "io.emit"}
+    assert {e["op"] for e in batches[0]} == {"http.post", "io.emit"}
     assert {e["op"] for e in batches[1]} == {"py.call", "io.emit"}
-    assert [e["op"] for e in batches[2]] == ["llm.chat"]
+    assert [e["op"] for e in batches[2]] == ["http.post"]
     assert [e["args"]["text"] for e in batches[3]] == ["end"]
     last = ticks[-1]
     assert last.status == "done"
@@ -454,29 +453,26 @@ def test_parallel_fail_fast_strips_cancelled_pending_and_completions() -> None:
         out: dict[str, Any] = {}
         for eff in effects:
             op = eff["op"]
-            if op == "llm.chat":
+            if op == "http.post":
                 llm_turn += 1
                 if llm_turn == 1:
-                    out[eff["id"]] = {
-                        "ok": True,
-                        "value": {
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call_par",
-                                    "type": "function",
-                                    "function": {"name": "par", "arguments": "{}"},
-                                },
-                                {
-                                    "id": "call_outer",
-                                    "type": "function",
-                                    "function": {"name": "io_outer", "arguments": "{}"},
-                                },
-                            ],
-                        },
-                    }
+                    out[eff["id"]] = llm_http_ok(
+                        None,
+                        tool_calls=[
+                            {
+                                "id": "call_par",
+                                "type": "function",
+                                "function": {"name": "par", "arguments": "{}"},
+                            },
+                            {
+                                "id": "call_outer",
+                                "type": "function",
+                                "function": {"name": "io_outer", "arguments": "{}"},
+                            },
+                        ],
+                    )
                 else:
-                    out[eff["id"]] = {"ok": True, "value": {"content": "parent recovered"}}
+                    out[eff["id"]] = llm_http_ok("parent recovered")
             else:
                 name = eff["args"].get("name") or eff["args"].get("text", "")
                 executed.append((op, name))

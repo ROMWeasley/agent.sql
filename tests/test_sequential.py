@@ -7,13 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
 from agent_sql.handlers import (
-    GEMINI_HYDROGEN_MODEL,
     HumanAskHandler,
     IoEmitHandler,
     make_py_call_handler,
-    register_google_model,
     tool,
 )
 from agent_sql.host.cli import main as cli_main
@@ -41,6 +40,8 @@ def _add_agent(
     output_key: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
+    if kind == "llm" and model_id is not None:
+        seed_model(conn, model_id)
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, output_key, config)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -87,38 +88,30 @@ def test_sequential_mixed_children_positions_scope_and_pruning() -> None:
             return {eff["id"]: {"ok": True, "value": "ignored-emit"}}
         if op == "py.call":
             return {eff["id"]: registry(eff["args"])}
-        assert op == "llm.chat"
+        assert op == "http.post"
         llm_turn += 1
         if llm_turn == 1:
-            assert eff["args"]["messages"] == [
+            assert eff["args"]["body"]["messages"] == [
                 {"role": "system", "content": "Summarize."},
                 {"role": "user", "content": "start"},
             ]
             return {
-                eff["id"]: {
-                    "ok": True,
-                    "value": {
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "c1",
-                                "type": "function",
-                                "function": {
-                                    "name": "echo_scope",
-                                    "arguments": '{"prompt":"p","note":"n"}',
-                                },
-                            }
-                        ],
-                        "usage": {"total_tokens": 5},
-                    },
-                }
+                eff["id"]: llm_http_ok(
+                    None,
+                    tool_calls=[
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "echo_scope",
+                                "arguments": '{"prompt":"p","note":"n"}',
+                            },
+                        }
+                    ],
+                    usage={"total_tokens": 5},
+                )
             }
-        return {
-            eff["id"]: {
-                "ok": True,
-                "value": {"content": "final", "usage": {"total_tokens": 3}},
-            }
-        }
+        return {eff["id"]: llm_http_ok("final", usage={"total_tokens": 3})}
 
     with closing(open_db()) as conn:
         registry.sync_to_db(conn)
@@ -153,7 +146,7 @@ def test_sequential_mixed_children_positions_scope_and_pruning() -> None:
             )
         )
 
-    assert order == ["human.ask", "io.emit", "py.call", "llm.chat", "py.call", "llm.chat"]
+    assert order == ["human.ask", "io.emit", "py.call", "http.post", "py.call", "http.post"]
     last = ticks[-1]
     assert last.status == "done"
     assert last.phase == "halt"
@@ -383,7 +376,7 @@ def test_sequential_run_agent_and_cli_end_to_end(
     emitted: list[str] = []
     db_path = tmp_path / "seq_cli.db"
     with closing(open_db(db_path)) as conn:
-        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        seed_model(conn, model_id="primary", model_name="test-model")
         _add_agent(conn, "pipe", "sequential")
         _add_agent(conn, "greet", "call", config={"op": "io.emit"}, instruction="hi")
         _add_agent(conn, "ask", "human", instruction="Name?", output_key="name")

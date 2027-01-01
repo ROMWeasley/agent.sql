@@ -756,6 +756,34 @@ WHERE json_type(m.config) = 'object'
 UNION ALL
 
 SELECT
+    'model_invalid_config' AS kind,
+    m.id AS entity_id,
+    'model config.transport_retries must be a non-negative integer' AS message
+FROM models AS m
+WHERE json_type(m.config) = 'object'
+  AND json_type(m.config, '$.transport_retries') IS NOT NULL
+  AND (
+      json_type(m.config, '$.transport_retries') != 'integer'
+      OR CAST(m.config ->> '$.transport_retries' AS INTEGER) < 0
+  )
+
+UNION ALL
+
+SELECT
+    'model_invalid_config' AS kind,
+    m.id AS entity_id,
+    'model config.max_concurrency must be a positive integer' AS message
+FROM models AS m
+WHERE json_type(m.config) = 'object'
+  AND json_type(m.config, '$.max_concurrency') IS NOT NULL
+  AND (
+      json_type(m.config, '$.max_concurrency') != 'integer'
+      OR CAST(m.config ->> '$.max_concurrency' AS INTEGER) <= 0
+  )
+
+UNION ALL
+
+SELECT
     'sql_tool_missing_body' AS kind,
     t.server_id || '.' || t.name AS entity_id,
     'sql tool requires a non-empty SQL body' AS message
@@ -1276,6 +1304,18 @@ SELECT
                     WHEN (p.value ->> '$.op') IN ('py.call', 'sql.query', 'mcp.call')
                          AND (p.value ->> '$.args.name') IS NOT NULL
                         THEN '(' || (p.value ->> '$.args.name') || ')'
+                    WHEN (p.value ->> '$.op') = 'http.post'
+                     AND json_type(p.value, '$.args.body.model') = 'text'
+                     AND json_type(p.value, '$.args.body.messages') = 'array'
+                        THEN '(' || (p.value ->> '$.args.body.model') || ')'
+                    WHEN (p.value ->> '$.op') = 'http.post'
+                     AND json_type(p.value, '$.args.body.method') = 'text'
+                        THEN '(' || (p.value ->> '$.args.body.method')
+                             || CASE
+                                 WHEN json_type(p.value, '$.args.body.params.name') = 'text'
+                                     THEN ':' || (p.value ->> '$.args.body.params.name')
+                                 ELSE ''
+                             END || ')'
                     ELSE ''
                 END
                 || ' -> '
@@ -1315,12 +1355,33 @@ SELECT
         REPLACE(
             (
                 SELECT group_concat(
-                    DISTINCT COALESCE(e.args ->> '$.model.model', e.args ->> '$.model_id')
-                    ORDER BY COALESCE(e.args ->> '$.model.model', e.args ->> '$.model_id') ASC
+                    DISTINCT CASE
+                        WHEN e.op = 'http.post'
+                         AND json_type(e.args, '$.body.model') = 'text'
+                         AND json_type(e.args, '$.body.messages') = 'array'
+                            THEN e.args ->> '$.body.model'
+                        WHEN e.op = 'llm.chat'
+                            THEN COALESCE(e.args ->> '$.model.model', e.args ->> '$.model_id')
+                    END
+                    ORDER BY CASE
+                        WHEN e.op = 'http.post'
+                         AND json_type(e.args, '$.body.model') = 'text'
+                         AND json_type(e.args, '$.body.messages') = 'array'
+                            THEN e.args ->> '$.body.model'
+                        WHEN e.op = 'llm.chat'
+                            THEN COALESCE(e.args ->> '$.model.model', e.args ->> '$.model_id')
+                    END ASC
                 )
                 FROM effects AS e
                 WHERE e.run_id = r.id
-                  AND e.op = 'llm.chat'
+                  AND (
+                      (
+                          e.op = 'http.post'
+                          AND json_type(e.args, '$.body.model') = 'text'
+                          AND json_type(e.args, '$.body.messages') = 'array'
+                      )
+                      OR e.op = 'llm.chat'
+                  )
             ),
             ',',
             ', '
@@ -1330,7 +1391,19 @@ SELECT
     ) AS model_name,
     (SELECT COUNT(*) FROM trace AS tr WHERE tr.run_id = r.id) AS ticks,
     (SELECT COUNT(*) FROM effects AS e WHERE e.run_id = r.id) AS effect_count,
-    (SELECT COUNT(*) FROM effects AS e WHERE e.run_id = r.id AND e.op = 'llm.chat') AS llm_calls,
+    (
+        SELECT COUNT(*)
+        FROM effects AS e
+        WHERE e.run_id = r.id
+          AND (
+              (
+                  e.op = 'http.post'
+                  AND json_type(e.args, '$.body.model') = 'text'
+                  AND json_type(e.args, '$.body.messages') = 'array'
+              )
+              OR e.op = 'llm.chat'
+          )
+    ) AS llm_calls,
     (
         SELECT COUNT(*)
         FROM effects AS e

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_err, llm_http_ok, seed_model
 
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import Tick, run_agent, run_kernel
@@ -15,6 +16,7 @@ from agent_sql.host.sys import SysDispatcher
 
 def _seed_run(conn: sqlite3.Connection, agent_id: str = "assistant") -> int:
     """Insert a test agent and open a parent runs row, returning its run_id."""
+    seed_model(conn, "m1")
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction)"
         " VALUES (?, 'llm', 'm1', 'Be concise.')",
@@ -38,6 +40,7 @@ def _seed_agent(
 ) -> None:
     """Initialize a file-backed DB with a single llm agent definition."""
     with closing(open_db(db_path)) as conn:
+        seed_model(conn, "demo-model")
         conn.execute(
             "INSERT INTO agents (id, kind, model_id, instruction) VALUES (?, 'llm', ?, ?)",
             (agent_id, "demo-model", instruction),
@@ -56,8 +59,8 @@ def test_dispatcher_journals_effect_and_adds_meta_ms(tmp_path: Path) -> None:
             seen_args.append(args)
             return {"ok": True, "value": {"content": "hello"}}
 
-        dispatcher = SysDispatcher({"llm.chat": fake_llm}, writer=conn, run_id=run_id)
-        out = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"model_id": "m1"}}])
+        dispatcher = SysDispatcher({"http.post": fake_llm}, writer=conn, run_id=run_id)
+        out = dispatcher([{"id": "e2", "op": "http.post", "args": {"model_id": "m1"}}])
 
         assert seen_args == [{"model_id": "m1"}]
         comp = out["e2"]
@@ -73,7 +76,7 @@ def test_dispatcher_journals_effect_and_adds_meta_ms(tmp_path: Path) -> None:
         ).fetchone()
         assert row is not None
         assert row["run_id"] == run_id
-        assert row["op"] == "llm.chat"
+        assert row["op"] == "http.post"
         assert json.loads(row["completion"]) == comp
 
 
@@ -89,12 +92,12 @@ def test_dispatcher_idempotency_hit_skips_handler_with_reordered_keys(tmp_path: 
             calls += 1
             return {"ok": True, "value": {"content": "cached"}}
 
-        dispatcher = SysDispatcher({"llm.chat": fake_llm}, writer=conn, run_id=run_id)
+        dispatcher = SysDispatcher({"http.post": fake_llm}, writer=conn, run_id=run_id)
         first = dispatcher(
-            [{"id": "e2", "op": "llm.chat", "args": {"a": 1, "b": {"x": 10, "y": 20}}}]
+            [{"id": "e2", "op": "http.post", "args": {"a": 1, "b": {"x": 10, "y": 20}}}]
         )
         second = dispatcher(
-            [{"id": "e2", "op": "llm.chat", "args": {"b": {"y": 20, "x": 10}, "a": 1}}]
+            [{"id": "e2", "op": "http.post", "args": {"b": {"y": 20, "x": 10}, "a": 1}}]
         )
 
         assert calls == 1
@@ -115,10 +118,10 @@ def test_dispatcher_idempotency_mismatch_returns_error_without_overwriting(
             calls += 1
             return {"ok": True, "value": {"content": "original"}}
 
-        dispatcher = SysDispatcher({"llm.chat": fake_llm}, writer=conn, run_id=run_id)
-        original = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"prompt": "one"}}])
+        dispatcher = SysDispatcher({"http.post": fake_llm}, writer=conn, run_id=run_id)
+        original = dispatcher([{"id": "e2", "op": "http.post", "args": {"prompt": "one"}}])
 
-        diff_args = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"prompt": "two"}}])
+        diff_args = dispatcher([{"id": "e2", "op": "http.post", "args": {"prompt": "two"}}])
         diff_op = dispatcher([{"id": "e2", "op": "py.call", "args": {"prompt": "one"}}])
 
         assert calls == 1
@@ -131,7 +134,7 @@ def test_dispatcher_idempotency_mismatch_returns_error_without_overwriting(
             "SELECT op, completion FROM effects WHERE run_id = ? AND effect_id = 'e2'",
             (run_id,),
         ).fetchone()
-        assert stored["op"] == "llm.chat"
+        assert stored["op"] == "http.post"
         assert json.loads(stored["completion"]) == original["e2"]
 
 
@@ -141,12 +144,12 @@ def test_dispatcher_distinguishes_int_from_bool_in_args(tmp_path: Path) -> None:
     with closing(open_db(db_path)) as conn:
         run_id = _seed_run(conn)
         dispatcher = SysDispatcher(
-            {"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+            {"http.post": lambda _a: {"ok": True, "value": {"content": "ok"}}},
             writer=conn,
             run_id=run_id,
         )
-        dispatcher([{"id": "e2", "op": "llm.chat", "args": {"x": 1}}])
-        mismatched = dispatcher([{"id": "e2", "op": "llm.chat", "args": {"x": True}}])
+        dispatcher([{"id": "e2", "op": "http.post", "args": {"x": 1}}])
+        mismatched = dispatcher([{"id": "e2", "op": "http.post", "args": {"x": True}}])
 
         assert mismatched["e2"]["ok"] is False
         assert "mismatch" in mismatched["e2"]["error"]
@@ -163,11 +166,11 @@ def test_dispatcher_unknown_op_and_raising_handler_become_error_completions(
         def boom(_args: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("network down")
 
-        dispatcher = SysDispatcher({"llm.chat": boom}, writer=conn, run_id=run_id)
+        dispatcher = SysDispatcher({"http.post": boom}, writer=conn, run_id=run_id)
         out = dispatcher(
             [
                 {"id": "e2", "op": "nope.op", "args": {}},
-                {"id": "e3", "op": "llm.chat", "args": {}},
+                {"id": "e3", "op": "http.post", "args": {}},
             ]
         )
 
@@ -187,12 +190,7 @@ def test_journal_replay_with_empty_handlers_matches_original_ticks(tmp_path: Pat
         db_path,
         agent_id="assistant",
         input_data={"prompt": "ping"},
-        handlers={
-            "llm.chat": lambda _a: {
-                "ok": True,
-                "value": {"content": "pong", "usage": {"total_tokens": 7}},
-            }
-        },
+        handlers={"http.post": lambda _a: llm_http_ok("pong", usage={"total_tokens": 7})},
         on_tick=recorded_ticks.append,
     )
 
@@ -219,13 +217,13 @@ def test_effects_idempotency_is_scoped_per_run(tmp_path: Path) -> None:
         db_path,
         agent_id="assistant",
         input_data={"prompt": "first"},
-        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "one"}}},
+        handlers={"http.post": lambda _a: llm_http_ok("one")},
     )
     r2 = run_agent(
         db_path,
         agent_id="assistant",
         input_data={"prompt": "second"},
-        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "two"}}},
+        handlers={"http.post": lambda _a: llm_http_ok("two")},
     )
 
     assert r1.result == "one"
@@ -239,8 +237,14 @@ def test_effects_idempotency_is_scoped_per_run(tmp_path: Path) -> None:
             (r1.run_id, "e2"),
             (r2.run_id, "e2"),
         ]
-        assert json.loads(rows[0]["completion"])["value"]["content"] == "one"
-        assert json.loads(rows[1]["completion"])["value"]["content"] == "two"
+        assert (
+            json.loads(rows[0]["completion"])["value"]["body"]["choices"][0]["message"]["content"]
+            == "one"
+        )
+        assert (
+            json.loads(rows[1]["completion"])["value"]["body"]["choices"][0]["message"]["content"]
+            == "two"
+        )
 
         d1 = SysDispatcher({}, writer=conn, run_id=r1.run_id)
         d2 = SysDispatcher({}, writer=conn, run_id=r2.run_id)
@@ -256,11 +260,11 @@ def test_effects_idempotency_is_scoped_per_run(tmp_path: Path) -> None:
                 (r2.run_id,),
             ).fetchone()[0]
         )
-        hit_1 = d1([{"id": "e2", "op": "llm.chat", "args": seen_args_1}])["e2"]
-        hit_2 = d2([{"id": "e2", "op": "llm.chat", "args": seen_args_2}])["e2"]
-        miss_1 = d1([{"id": "e2", "op": "llm.chat", "args": seen_args_2}])["e2"]
-        assert hit_1["value"]["content"] == "one"
-        assert hit_2["value"]["content"] == "two"
+        hit_1 = d1([{"id": "e2", "op": "http.post", "args": seen_args_1}])["e2"]
+        hit_2 = d2([{"id": "e2", "op": "http.post", "args": seen_args_2}])["e2"]
+        miss_1 = d1([{"id": "e2", "op": "http.post", "args": seen_args_2}])["e2"]
+        assert hit_1["value"]["body"]["choices"][0]["message"]["content"] == "one"
+        assert hit_2["value"]["body"]["choices"][0]["message"]["content"] == "two"
         assert miss_1["ok"] is False
 
 
@@ -275,12 +279,7 @@ def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path)
         agent_id="assistant",
         input_data={"prompt": "hello", "meta": 1},
         session_id="sess-42",
-        handlers={
-            "llm.chat": lambda _a: {
-                "ok": True,
-                "value": {"content": "hi there", "usage": {"total_tokens": 15}},
-            }
-        },
+        handlers={"http.post": lambda _a: llm_http_ok("hi there", usage={"total_tokens": 15})},
         on_tick=streamed.append,
     )
 
@@ -336,8 +335,8 @@ def test_run_agent_snapshot_isolation_and_live_observer_mid_run(tmp_path: Path) 
     seen_system_prompts: list[str] = []
 
     def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
-        seen_system_prompts.append(args["messages"][0]["content"])
-        return {"ok": True, "value": {"content": "ok"}}
+        seen_system_prompts.append(args["body"]["messages"][0]["content"])
+        return llm_http_ok("ok")
 
     def on_tick(tick: Tick) -> None:
         # Mutate the agent table mid-run from a separate writer connection.
@@ -361,7 +360,7 @@ def test_run_agent_snapshot_isolation_and_live_observer_mid_run(tmp_path: Path) 
         db_path,
         agent_id="assistant",
         input_data={"prompt": "hello"},
-        handlers={"llm.chat": fake_llm},
+        handlers={"http.post": fake_llm},
         on_tick=on_tick,
     )
 
@@ -387,7 +386,7 @@ def test_run_agent_trace_level_off_skips_trace_rows(tmp_path: Path) -> None:
         db_path,
         agent_id="assistant",
         input_data={"prompt": "hi"},
-        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+        handlers={"http.post": lambda _a: llm_http_ok("ok")},
     )
     assert outcome.status == "done"
 
@@ -409,7 +408,7 @@ def test_run_agent_handler_error_persists_failed_run(tmp_path: Path) -> None:
         db_path,
         agent_id="assistant",
         input_data={"prompt": "hi"},
-        handlers={"llm.chat": lambda _a: {"ok": False, "error": "upstream 502"}},
+        handlers={"http.post": lambda _a: llm_http_err("upstream 502")},
     )
     assert outcome.status == "failed"
     assert outcome.result == {"error": "upstream 502"}
@@ -436,7 +435,7 @@ def test_run_agent_mid_run_exception_marks_run_failed_and_truncates_wal(tmp_path
             db_path,
             agent_id="assistant",
             input_data={"prompt": "hi"},
-            handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "ok"}}},
+            handlers={"http.post": lambda _a: llm_http_ok("ok")},
             on_tick=crashing_observer,
         )
 
@@ -544,8 +543,8 @@ def test_sys_dispatcher_rejects_non_finite_floats_and_dedups_batch(tmp_path: Pat
         assert "mismatch" in default_mismatch["e6"]["error"]
 
 
-def test_run_agent_stubbed_llm_ignores_broken_default_model(tmp_path: Path) -> None:
-    """Stubbed llm.chat runs succeed even when settings.default_model points nowhere."""
+def test_run_agent_enforces_model_preflight_even_with_stubbed_http(tmp_path: Path) -> None:
+    """Preflight still checks default_model when http.post is stubbed because SQL reads models."""
     db_path = tmp_path / "stub_model.db"
     with closing(open_db(db_path)) as conn:
         conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('root', 'llm', NULL)")
@@ -554,11 +553,24 @@ def test_run_agent_stubbed_llm_ignores_broken_default_model(tmp_path: Path) -> N
         )
         conn.commit()
 
+    with pytest.raises(ValueError, match="missing_model"):
+        run_agent(
+            db_path,
+            agent_id="root",
+            input_data={"prompt": "hi"},
+            handlers={"http.post": lambda _a: llm_http_ok("stub ok")},
+            install_sigint=False,
+        )
+
+    with closing(open_db(db_path)) as conn:
+        seed_model(conn, "missing_model")
+        conn.commit()
+
     outcome = run_agent(
         db_path,
         agent_id="root",
         input_data={"prompt": "hi"},
-        handlers={"llm.chat": lambda _a: {"ok": True, "value": {"content": "stub ok"}}},
+        handlers={"http.post": lambda _a: llm_http_ok("stub ok")},
         install_sigint=False,
     )
     assert outcome.status == "done"

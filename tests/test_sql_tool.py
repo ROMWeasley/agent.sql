@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
 from agent_sql.handlers import SqlToolHandler, make_py_call_handler, tool
 from agent_sql.host.cli import main as cli_main
@@ -250,6 +251,7 @@ def test_self_inspecting_llm_sql_tools_and_deterministic_replay(tmp_path: Path) 
             "  'SELECT tick, phase, effect_summary FROM trace_timeline"
             "   WHERE run_id = :run_id AND phase = ''effect'' ORDER BY tick')"
         )
+        seed_model(conn, "demo")
         conn.execute(
             "INSERT INTO agents (id, kind, model_id, instruction)"
             " VALUES ('inspector', 'llm', 'demo', 'Inspect runs with SQL tools.')"
@@ -269,39 +271,37 @@ def test_self_inspecting_llm_sql_tools_and_deterministic_replay(tmp_path: Path) 
     assert seed.status == "done"
 
     def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
-        last_role = args["messages"][-1]["role"]
+        msgs = args["body"]["messages"]
+        last_role = msgs[-1]["role"]
         if last_role == "system":
-            return {
-                "ok": True,
-                "value": {
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "list_runs", "arguments": "{}"},
+            return llm_http_ok(
+                None,
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "list_runs", "arguments": "{}"},
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "run_timeline",
+                            "arguments": json.dumps({"run_id": seed.run_id}),
                         },
-                        {
-                            "id": "c2",
-                            "type": "function",
-                            "function": {
-                                "name": "run_timeline",
-                                "arguments": json.dumps({"run_id": seed.run_id}),
-                            },
-                        },
-                    ],
-                },
-            }
-        tool_rows = [json.loads(m["content"]) for m in args["messages"] if m["role"] == "tool"]
+                    },
+                ],
+            )
+        tool_rows = [json.loads(m["content"]) for m in msgs if m["role"] == "tool"]
         first_agent = tool_rows[0]["rows"][0]["agent_id"]
         first_eff = tool_rows[1]["rows"][0]["effect_summary"]
-        return {"ok": True, "value": {"content": f"{first_agent}:{first_eff}"}}
+        return llm_http_ok(f"{first_agent}:{first_eff}")
 
     recorded: list[Tick] = []
     outcome = run_agent(
         db_path,
         agent_id="inspector",
-        handlers={"llm.chat": fake_llm},
+        handlers={"http.post": fake_llm},
         on_tick=recorded.append,
         install_sigint=False,
     )
@@ -344,6 +344,7 @@ def test_parallel_sql_and_py_batch_with_error_recovery(tmp_path: Path) -> None:
             " ('obs', 'good_sql', 'SELECT 41 AS val'),"
             " ('obs', 'bad_sql', 'SELECT id FROM agents')"
         )
+        seed_model(conn, "demo")
         conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a', 'llm', 'demo')")
         conn.execute(
             "INSERT INTO agent_tools VALUES ('a', 'obs', NULL), ('a', 'python', 'add_one')"
@@ -351,45 +352,43 @@ def test_parallel_sql_and_py_batch_with_error_recovery(tmp_path: Path) -> None:
         conn.commit()
 
     def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
-        if args["messages"][-1]["role"] == "user":
-            return {
-                "ok": True,
-                "value": {
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "good_sql", "arguments": "{}"},
-                        },
-                        {
-                            "id": "c2",
-                            "type": "function",
-                            "function": {"name": "bad_sql", "arguments": "{}"},
-                        },
-                        {
-                            "id": "c3",
-                            "type": "function",
-                            "function": {"name": "add_one", "arguments": '{"n":41}'},
-                        },
-                    ],
-                },
-            }
+        msgs_list = args["body"]["messages"]
+        if msgs_list[-1]["role"] == "user":
+            return llm_http_ok(
+                None,
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "good_sql", "arguments": "{}"},
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {"name": "bad_sql", "arguments": "{}"},
+                    },
+                    {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {"name": "add_one", "arguments": '{"n":41}'},
+                    },
+                ],
+            )
         msgs = {
             m["tool_call_id"]: json.loads(m["content"])
-            for m in args["messages"]
+            for m in msgs_list
             if m["role"] == "tool"
         }
         assert msgs["c1"]["rows"] == [{"val": 41}]
         assert "error" in msgs["c2"]
         assert msgs["c3"] == 42
-        return {"ok": True, "value": {"content": "recovered"}}
+        return llm_http_ok("recovered")
 
     outcome = run_agent(
         db_path,
         agent_id="a",
         input_data={"prompt": "go"},
-        handlers={"llm.chat": fake_llm, "py.call": py_reg},
+        handlers={"http.post": fake_llm, "py.call": py_reg},
         install_sigint=False,
     )
     assert outcome.status == "done"

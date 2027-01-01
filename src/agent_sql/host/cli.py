@@ -92,16 +92,31 @@ def print_table(
         print(_fmt_row(row), file=stream)
 
 
+def _format_effect_label(eff: Mapping[str, Any]) -> str:
+    """Render a concise label for live `--stream` effect output."""
+    op = str(eff.get("op"))
+    args = eff.get("args")
+    if not isinstance(args, dict):
+        return op
+    if op in ("py.call", "sql.query", "mcp.call") and "name" in args:
+        return f"{op}({args.get('name')})"
+    if op == "http.post":
+        body = args.get("body")
+        if isinstance(body, dict):
+            if isinstance(body.get("model"), str) and isinstance(body.get("messages"), list):
+                return f"http.post({body['model']})"
+            if isinstance(body.get("method"), str):
+                params = body.get("params")
+                if isinstance(params, dict) and isinstance(params.get("name"), str):
+                    return f"http.post({body['method']}:{params['name']})"
+                return f"http.post({body['method']})"
+    return op
+
+
 def format_stream_tick(t: Tick, style: Style) -> str | None:
     """Format an effect or halt tick for live `--stream` CLI output."""
     if t.phase == "effect" and t.pending:
-        ops = ", ".join(
-            f"{e.get('op')}({e['args'].get('name')})"
-            if e.get("op") in ("py.call", "sql.query", "mcp.call")
-            and isinstance(e.get("args"), dict)
-            else str(e.get("op"))
-            for e in t.pending
-        )
+        ops = ", ".join(_format_effect_label(e) for e in t.pending)
         tick_prefix = style.dim(f"  tick {t.tick:<3d} ")
         return f"{tick_prefix}{style.cyan('effect  ')}{ops}"
     if t.phase == "halt":

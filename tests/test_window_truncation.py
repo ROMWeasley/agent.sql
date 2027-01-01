@@ -6,6 +6,7 @@ from contextlib import closing
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
 from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.db import open_db
@@ -19,6 +20,7 @@ def _add_llm(
     instruction: str = "sys",
     config: dict[str, Any] | None = None,
 ) -> None:
+    seed_model(conn, "demo")
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, config)"
         " VALUES (?, 'llm', 'demo', ?, ?)",
@@ -88,9 +90,9 @@ def test_tool_output_truncation_py_tool(
         turn += 1
         if turn == 1:
             tc = [_tc("c1", "blob", {"n": payload_len})]
-            return {eff["id"]: {"ok": True, "value": {"content": None, "tool_calls": tc}}}
-        seen_tool.append(eff["args"]["messages"][-1]["content"])
-        return {eff["id"]: {"ok": True, "value": {"content": "done"}}}
+            return {eff["id"]: llm_http_ok(None, tool_calls=tc)}
+        seen_tool.append(eff["args"]["body"]["messages"][-1]["content"])
+        return {eff["id"]: llm_http_ok("done")}
 
     with closing(open_db()) as conn:
         _add_llm(conn)
@@ -114,19 +116,14 @@ def test_tool_output_truncation_applies_to_sql_and_subagents(kind: str) -> None:
         eff = effects[0]
         if eff["op"] == "sql.query":
             return {eff["id"]: {"ok": True, "value": "s" * 20}}
-        if eff["args"]["messages"][0]["content"] == "SUB":
-            return {eff["id"]: {"ok": True, "value": {"content": "x" * 20}}}
+        if eff["args"]["body"]["messages"][0]["content"] == "SUB":
+            return {eff["id"]: llm_http_ok("x" * 20)}
         parent_turns += 1
         if parent_turns == 1:
             target = "q" if kind == "sql" else "sub"
-            return {
-                eff["id"]: {
-                    "ok": True,
-                    "value": {"content": None, "tool_calls": [_tc("c1", target)]},
-                }
-            }
-        seen_tool.append(eff["args"]["messages"][-1]["content"])
-        return {eff["id"]: {"ok": True, "value": {"content": "done"}}}
+            return {eff["id"]: llm_http_ok(None, tool_calls=[_tc("c1", target)])}
+        seen_tool.append(eff["args"]["body"]["messages"][-1]["content"])
+        return {eff["id"]: llm_http_ok("done")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, "parent", instruction="PARENT")
@@ -214,18 +211,16 @@ def test_message_window_react_loop_preserves_pairs_and_pins_prompt(
         nonlocal step
         if effects[0]["op"] == "py.call":
             return {e["id"]: {"ok": True, "value": replies[e["args"]["name"]]} for e in effects}
-        seen_msgs.append(effects[0]["args"]["messages"])
+        seen_msgs.append(effects[0]["args"]["body"]["messages"])
         step += 1
         if step == 1:
-            val = {"content": None, "tool_calls": [_tc("t1", "c1")]}
-            return {effects[0]["id"]: {"ok": True, "value": val}}
+            return {effects[0]["id"]: llm_http_ok(None, tool_calls=[_tc("t1", "c1")])}
         if step == 2:
-            val = {"content": None, "tool_calls": [_tc("t2", "c2")]}
-            return {effects[0]["id"]: {"ok": True, "value": val}}
+            return {effects[0]["id"]: llm_http_ok(None, tool_calls=[_tc("t2", "c2")])}
         if step == 3:
             calls = [_tc("t3a", "c3a"), _tc("t3b", "c3b")]
-            return {effects[0]["id"]: {"ok": True, "value": {"content": None, "tool_calls": calls}}}
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "ok"}}}
+            return {effects[0]["id"]: llm_http_ok(None, tool_calls=calls)}
+        return {effects[0]["id"]: llm_http_ok("ok")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, instruction=instruction, config={"max_turns": max_turns})
@@ -257,7 +252,7 @@ def test_invalid_agent_max_turns_rejected(bad_val: Any) -> None:
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "never"}}}
+        return {effects[0]["id"]: llm_http_ok("never")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, "parent")
@@ -322,8 +317,8 @@ def _seed_multiturn_query(conn: sqlite3.Connection, msgs: list[dict[str, Any]]) 
         "sys",
         1,
         lambda p: (
-            seen.append(json.loads(p)[0]["args"]["messages"])
-            or json.dumps({json.loads(p)[0]["id"]: {"ok": True, "value": {"content": "ok"}}})
+            seen.append(json.loads(p)[0]["args"]["body"]["messages"])
+            or json.dumps({json.loads(p)[0]["id"]: llm_http_ok("ok")})
         ),
     )
     patched = sql[:anchor_start] + anchor + sql[anchor_end:]

@@ -6,6 +6,7 @@ from contextlib import closing
 from typing import Any, Literal
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
 from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.db import open_db
@@ -159,6 +160,7 @@ def test_schema_validation_in_llm_and_call_steps(
 ) -> None:
     """Both tool_dispatch and call_step enforce input_schema with 0 sys() calls on errors."""
     with closing(open_db()) as conn:
+        seed_model(conn, "m")
         _seed_tool(conn, "py", "python", "check", _FULL_SCHEMA)
         conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a_llm', 'llm', 'm')")
         conn.execute("INSERT INTO agent_tools VALUES ('a_llm', 'py', 'check')")
@@ -175,27 +177,24 @@ def test_schema_validation_in_llm_and_call_steps(
             nonlocal tool_sys_calls, turn
             out: dict[str, Any] = {}
             for eff in effects:
-                if eff["op"] == "llm.chat":
+                if eff["op"] == "http.post":
                     turn += 1
                     if turn == 1:
-                        out[eff["id"]] = {
-                            "ok": True,
-                            "value": {
-                                "content": None,
-                                "tool_calls": [
-                                    {
-                                        "id": "c1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "check",
-                                            "arguments": json.dumps(args),
-                                        },
-                                    }
-                                ],
-                            },
-                        }
+                        out[eff["id"]] = llm_http_ok(
+                            None,
+                            tool_calls=[
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "check",
+                                        "arguments": json.dumps(args),
+                                    },
+                                }
+                            ],
+                        )
                     else:
-                        out[eff["id"]] = {"ok": True, "value": {"content": "done"}}
+                        out[eff["id"]] = llm_http_ok("done")
                 else:
                     tool_sys_calls += 1
                     out[eff["id"]] = {"ok": True, "value": "ran"}
@@ -243,12 +242,11 @@ def test_zero_sys_calls_across_python_sql_mcp_and_subagents() -> None:
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for eff in effects:
-            if eff["op"] == "llm.chat":
-                out[eff["id"]] = {
-                    "ok": True,
-                    "value": {
-                        "content": None,
-                        "tool_calls": [
+            if eff["op"] == "http.post":
+                out[eff["id"]] = (
+                    llm_http_ok(
+                        None,
+                        tool_calls=[
                             {
                                 "id": "c_py",
                                 "function": {"name": "py_fn", "arguments": '{"n":true}'},
@@ -273,8 +271,10 @@ def test_zero_sys_calls_across_python_sql_mcp_and_subagents() -> None:
                                 "function": {"name": "sub_default", "arguments": '{"prompt":42}'},
                             },
                         ],
-                    },
-                } if not tool_calls_seen else {"ok": True, "value": {"content": "recovered"}}
+                    )
+                    if not tool_calls_seen
+                    else llm_http_ok("recovered")
+                )
                 tool_calls_seen.append("llm")
             else:
                 tool_calls_seen.append(eff["op"])
@@ -282,6 +282,7 @@ def test_zero_sys_calls_across_python_sql_mcp_and_subagents() -> None:
         return out
 
     with closing(open_db()) as conn:
+        seed_model(conn, "m")
         registry.sync_to_db(conn)
         _seed_tool(conn, "obs", "sql", "sql_fn", schema, body="SELECT :n AS n")
         _seed_tool(

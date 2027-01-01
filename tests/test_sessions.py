@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_cli_views import _local_openai_server
+from helpers import llm_http_err, llm_http_ok, local_http_server, seed_model
 
-from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, make_py_call_handler, tool
+from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
@@ -22,6 +22,7 @@ def _add_llm(
     instruction: str = "SYS",
     config: dict[str, Any] | None = None,
 ) -> None:
+    seed_model(conn, "demo")
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, config)"
         " VALUES (?, 'llm', 'demo', ?, ?)",
@@ -30,12 +31,12 @@ def _add_llm(
 
 
 def _reply(text: str) -> dict[str, Any]:
-    return {"ok": True, "value": {"content": text}}
+    return llm_http_ok(text)
 
 
 def _capture_llm(seen: list[list[dict[str, Any]]], replies: list[str]) -> Any:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        seen.append(args["messages"])
+        seen.append(args["body"]["messages"])
         return _reply(replies[len(seen) - 1])
 
     return _handler
@@ -116,7 +117,7 @@ def test_kernel_session_messages_assembly(
     seen: list[list[dict[str, Any]]] = []
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        seen.append(effects[0]["args"]["messages"])
+        seen.append(effects[0]["args"]["body"]["messages"])
         return {effects[0]["id"]: _reply("ok")}
 
     with closing(open_db()) as conn:
@@ -209,7 +210,7 @@ def test_multiturn_session_persists_across_runs_and_trace_levels(
     for prompt in ("u1", "u2", "u3"):
         res = run_agent(
             db_path, agent_id="assistant", input_data={"prompt": prompt},
-            session_id="chat-1", handlers={"llm.chat": handler}, install_sigint=False,
+            session_id="chat-1", handlers={"http.post": handler}, install_sigint=False,
         )
         assert res.status == "done"
 
@@ -246,7 +247,7 @@ def test_multiturn_session_preserves_tool_turns(tmp_path: Path) -> None:
 
     def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
         nonlocal step
-        seen.append(args["messages"])
+        seen.append(args["body"]["messages"])
         step += 1
         if step == 1:
             tc = {
@@ -254,10 +255,10 @@ def test_multiturn_session_preserves_tool_turns(tmp_path: Path) -> None:
                 "type": "function",
                 "function": {"name": "double", "arguments": '{"n":7}'},
             }
-            return {"ok": True, "value": {"content": None, "tool_calls": [tc]}}
+            return llm_http_ok(None, tool_calls=[tc])
         return _reply("14" if step == 2 else "still 14")
 
-    handlers = {"llm.chat": fake_llm, "py.call": registry}
+    handlers = {"http.post": fake_llm, "py.call": registry}
     for prompt in ("double 7", "what was that?"):
         run_agent(
             db_path, agent_id="assistant", input_data={"prompt": prompt},
@@ -296,11 +297,11 @@ def test_session_scoping_and_isolation(
     handler = _capture_llm(seen, ["a1", "a2"])
     run_agent(
         db_path, agent_id="assistant", input_data={"prompt": "u1"},
-        session_id="s1", handlers={"llm.chat": handler}, install_sigint=False,
+        session_id="s1", handlers={"http.post": handler}, install_sigint=False,
     )
     run_agent(
         db_path, agent_id=second_agent, input_data={"prompt": "u2"},
-        session_id=second_session, handlers={"llm.chat": handler}, install_sigint=False,
+        session_id=second_session, handlers={"http.post": handler}, install_sigint=False,
     )
     assert _pairs(seen[-1]) == [("system", "SYS"), ("user", "u2")]
 
@@ -326,25 +327,25 @@ def test_session_skips_failed_and_limit_runs_and_rejects_empty_id(tmp_path: Path
     with pytest.raises(ValueError, match="non-empty"):
         run_agent(
             db_path, agent_id="assistant", input_data={"prompt": "bad"},
-            session_id="", handlers={"llm.chat": lambda _a: _reply("no")}, install_sigint=False,
+            session_id="", handlers={"http.post": lambda _a: _reply("no")}, install_sigint=False,
         )
     with closing(connect_db(db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
 
     r1 = run_agent(
         db_path, agent_id="assistant", input_data={"prompt": "u1"},
-        session_id="s1", handlers={"llm.chat": lambda _a: _reply("a1")}, install_sigint=False,
+        session_id="s1", handlers={"http.post": lambda _a: _reply("a1")}, install_sigint=False,
     )
     r2 = run_agent(
         db_path, agent_id="assistant", input_data={"prompt": "fail"}, session_id="s1",
-        handlers={"llm.chat": lambda _a: {"ok": False, "error": "boom"}}, install_sigint=False,
+        handlers={"http.post": lambda _a: llm_http_err("boom")}, install_sigint=False,
     )
     with closing(open_db(db_path)) as conn:
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', '2')")
         conn.commit()
     r3 = run_agent(
         db_path, agent_id="assistant", input_data={"prompt": "limit"},
-        session_id="s1", handlers={"llm.chat": lambda _a: _reply("never")}, install_sigint=False,
+        session_id="s1", handlers={"http.post": lambda _a: _reply("never")}, install_sigint=False,
     )
     with closing(open_db(db_path)) as conn:
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', '500')")
@@ -353,7 +354,7 @@ def test_session_skips_failed_and_limit_runs_and_rejects_empty_id(tmp_path: Path
     seen: list[list[dict[str, Any]]] = []
     r4 = run_agent(
         db_path, agent_id="assistant", input_data={"prompt": "u4"},
-        session_id="s1", handlers={"llm.chat": _capture_llm(seen, ["a4"])}, install_sigint=False,
+        session_id="s1", handlers={"http.post": _capture_llm(seen, ["a4"])}, install_sigint=False,
     )
     assert (r1.status, r2.status, r3.status, r4.status) == ("done", "failed", "limit", "done")
     assert _pairs(seen[0]) == [
@@ -374,7 +375,7 @@ def test_session_composes_with_max_turns(tmp_path: Path) -> None:
     for idx in range(1, 5):
         res = run_agent(
             db_path, agent_id="assistant", input_data={"prompt": f"u{idx}"},
-            session_id="w1", handlers={"llm.chat": handler},
+            session_id="w1", handlers={"http.post": handler},
             install_sigint=False,
         )
         run_ids.append(res.run_id)
@@ -397,25 +398,29 @@ def test_cli_multiturn_session_and_sql_filter(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """CLI --session persists turns, queries run_summary, and displays session in `trace`."""
-    monkeypatch.setenv("GEMINI_API_KEY", "cli-session-secret")
+    monkeypatch.setenv("TEST_API_KEY", "cli-session-placeholder")
     db_path = tmp_path / "cli_sess.db"
     seen_payloads: list[list[dict[str, Any]]] = []
 
-    def api_responder(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def api_responder(
+        _path: str, _headers: dict[str, str], payload: dict[str, Any]
+    ) -> tuple[int, dict[str, str], dict[str, Any]]:
         seen_payloads.append(payload["messages"])
         reply = f"reply-{len(seen_payloads)}"
-        return 200, {"choices": [{"message": {"role": "assistant", "content": reply}}]}
+        return 200, {}, {"choices": [{"message": {"role": "assistant", "content": reply}}]}
 
-    with _local_openai_server(api_responder) as base_url:
+    with local_http_server(api_responder) as (base_url, _log):
         with closing(open_db(db_path)) as conn:
-            conn.execute(
-                "INSERT INTO models (id, provider, model_name, base_url, api_key_env)"
-                " VALUES ('gemini', 'google', ?, ?, 'GEMINI_API_KEY')",
-                (GEMINI_HYDROGEN_MODEL, base_url),
+            seed_model(
+                conn,
+                model_id="primary",
+                model_name="test-model",
+                base_url=base_url,
+                api_key_env="TEST_API_KEY",
             )
             conn.execute(
                 "INSERT INTO agents (id, kind, model_id, instruction)"
-                " VALUES ('assistant', 'llm', 'gemini', 'SYS')"
+                " VALUES ('assistant', 'llm', 'primary', 'SYS')"
             )
             conn.commit()
 

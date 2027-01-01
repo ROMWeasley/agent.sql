@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_err, llm_http_ok, seed_model
 
-from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, register_google_model
 from agent_sql.host.db import open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
 
@@ -25,6 +25,8 @@ def _add_agent(
     input_schema: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
+    if kind == "llm" and model_id == "m":
+        seed_model(conn, "m")
     conn.execute(
         "INSERT INTO agents"
         " (id, kind, model_id, instruction, output_key, description, input_schema, config)"
@@ -62,10 +64,7 @@ def _tc(call_id: str, name: str, args: Any) -> dict[str, Any]:
 def _llm_ok(
     content: str | None, *, tool_calls: list[dict[str, Any]] | None = None, tokens: int = 5
 ) -> dict[str, Any]:
-    val: dict[str, Any] = {"content": content, "usage": {"total_tokens": tokens}}
-    if tool_calls is not None:
-        val["tool_calls"] = tool_calls
-    return {"ok": True, "value": val}
+    return llm_http_ok(content, tool_calls=tool_calls, usage={"total_tokens": tokens})
 
 
 def test_subagent_tool_schemas_and_coroutine_plan() -> None:
@@ -78,7 +77,7 @@ def test_subagent_tool_schemas_and_coroutine_plan() -> None:
     }
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        seen_tools.extend(effects[0]["args"]["tools"])
+        seen_tools.extend(effects[0]["args"]["body"]["tools"])
         return {effects[0]["id"]: _llm_ok("done")}
 
     with closing(open_db()) as conn:
@@ -136,8 +135,8 @@ def test_parallel_mixed_dispatch_composite_pruning_and_tokens() -> None:
                 args = eff["args"]["arguments"]
                 val: Any = f"py:{args['x']}" if "x" in args else {"seen": args["flag"]}
                 out[eff["id"]] = {"ok": True, "value": val}
-            elif eff["op"] == "llm.chat":
-                msgs = eff["args"]["messages"]
+            elif eff["op"] == "http.post":
+                msgs = eff["args"]["body"]["messages"]
                 sys_text = msgs[0]["content"]
                 if sys_text == "Parent.":
                     if len(batches) == 1:
@@ -176,7 +175,7 @@ def test_parallel_mixed_dispatch_composite_pruning_and_tokens() -> None:
 
     # Batch 0: parent chat; Batch 1: helper llm + pipe->step_ok + calc; Batch 2: parent final.
     assert len(batches) == 3
-    assert sorted(e["op"] for e in batches[1]) == ["llm.chat", "py.call", "py.call"]
+    assert sorted(e["op"] for e in batches[1]) == ["http.post", "py.call", "py.call"]
     last = ticks[-1]
     assert last.status == "done"
     assert last.usage["tokens"] == 20
@@ -201,8 +200,8 @@ def test_dynamic_subagent_failure_bad_args_and_runtime_collision() -> None:
         nonlocal turn
         out: dict[str, Any] = {}
         for eff in effects:
-            if eff["op"] == "llm.chat":
-                sys_text = eff["args"]["messages"][0]["content"]
+            if eff["op"] == "http.post":
+                sys_text = eff["args"]["body"]["messages"][0]["content"]
                 if sys_text == "Parent.":
                     turn += 1
                     if turn == 1:
@@ -218,7 +217,7 @@ def test_dynamic_subagent_failure_bad_args_and_runtime_collision() -> None:
                     else:
                         out[eff["id"]] = _llm_ok("recovered")
                 elif sys_text == "Flaky.":
-                    out[eff["id"]] = {"ok": False, "error": "upstream down"}
+                    out[eff["id"]] = llm_http_err("upstream down")
                 else:
                     out[eff["id"]] = _llm_ok("alive")
         return out
@@ -257,13 +256,13 @@ def test_self_recursive_subagent_allowed_and_terminates() -> None:
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         eff = effects[0]
-        prompt = eff["args"]["messages"][-1]["content"]
+        prompt = eff["args"]["body"]["messages"][-1]["content"]
         if prompt == "recurse":
             return {eff["id"]: _llm_ok(None, tool_calls=[_tc("c1", "self_a", {"prompt": "base"})])}
         return {eff["id"]: _llm_ok("leaf")}
 
     with closing(open_db()) as conn:
-        register_google_model(conn, model_id="m", model_name=GEMINI_HYDROGEN_MODEL)
+        seed_model(conn, "m")
         _add_agent(conn, "self_a", "llm", instruction="Self.")
         conn.execute(
             "INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('self_a', 'self_a')"
@@ -285,11 +284,11 @@ def test_definition_errors_and_preflight_block_subagent_issues(tmp_path: Path) -
     """definition_errors catches non-llm parents and explicit/wildcard tool/sub-agent collisions."""
     db_path = tmp_path / "sub_err.db"
     with closing(open_db(db_path)) as conn:
-        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
+        seed_model(conn, model_id="primary", model_name="test-model")
         _add_agent(conn, "seq_p", "sequential", model_id=None)
-        _add_agent(conn, "llm_p", "llm", model_id="gemini")
-        _add_agent(conn, "llm_w", "llm", model_id="gemini")
-        _add_agent(conn, "worker", "llm", model_id="gemini")
+        _add_agent(conn, "llm_p", "llm", model_id="primary")
+        _add_agent(conn, "llm_w", "llm", model_id="primary")
+        _add_agent(conn, "worker", "llm", model_id="primary")
         _add_agent(conn, "bad_sub", "llm", model_id="missing")
         conn.execute(
             "INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('seq_p', 'worker')"
@@ -322,6 +321,6 @@ def test_definition_errors_and_preflight_block_subagent_issues(tmp_path: Path) -
             db_path,
             agent_id="llm_p",
             input_data={"prompt": "hi"},
-            handlers={"llm.chat": lambda _a: _llm_ok("ok")},
+            handlers={"http.post": lambda _a: _llm_ok("ok")},
             install_sigint=False,
         )

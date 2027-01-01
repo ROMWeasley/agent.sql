@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_err, llm_http_ok, seed_model
 
 from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.db import SCHEMA_VERSION, init_db, open_db
@@ -21,7 +22,9 @@ def _add_agent(
     model_id: str | None = "demo-model",
     instruction: str = "Be concise.",
 ) -> None:
-    """Insert an agent definition row for kernel tests."""
+    """Insert an agent definition row (and matching model row for llm agents)."""
+    if kind == "llm" and model_id is not None:
+        seed_model(conn, model_id, model_name="demo-model", base_url="http://fake.local/v1")
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction) VALUES (?, ?, ?, ?)",
         (agent_id, kind, model_id, instruction),
@@ -78,15 +81,7 @@ def test_happy_path_heartbeat() -> None:
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         calls.append(effects)
         eff = effects[0]
-        return {
-            eff["id"]: {
-                "ok": True,
-                "value": {
-                    "content": "pong",
-                    "usage": {"total_tokens": 12},
-                },
-            }
-        }
+        return {eff["id"]: llm_http_ok("pong", usage={"total_tokens": 12})}
 
     with closing(open_db()) as conn:
         _add_agent(conn)
@@ -113,13 +108,16 @@ def test_happy_path_heartbeat() -> None:
     assert calls[0] == [
         {
             "id": "e2",
-            "op": "llm.chat",
+            "op": "http.post",
             "args": {
-                "model_id": "demo-model",
-                "messages": [
-                    {"role": "system", "content": "Be concise."},
-                    {"role": "user", "content": "ping"},
-                ],
+                "url": "http://fake.local/v1/chat/completions",
+                "body": {
+                    "model": "demo-model",
+                    "messages": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "ping"},
+                    ],
+                },
             },
         }
     ]
@@ -147,8 +145,8 @@ def test_empty_input_omits_user_turn(input_data: dict[str, Any] | None) -> None:
     seen_messages: list[list[dict[str, Any]]] = []
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        seen_messages.append(effects[0]["args"]["messages"])
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "ready"}}}
+        seen_messages.append(effects[0]["args"]["body"]["messages"])
+        return {effects[0]["id"]: llm_http_ok("ready")}
 
     with closing(open_db()) as conn:
         _add_agent(conn)
@@ -166,8 +164,8 @@ def test_structured_input_without_prompt() -> None:
     seen_messages: list[list[dict[str, Any]]] = []
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        seen_messages.append(effects[0]["args"]["messages"])
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "ok"}}}
+        seen_messages.append(effects[0]["args"]["body"]["messages"])
+        return {effects[0]["id"]: llm_http_ok("ok")}
 
     with closing(open_db()) as conn:
         _add_agent(conn)
@@ -190,8 +188,8 @@ def test_empty_instruction_and_empty_input_gives_empty_messages() -> None:
     seen_messages: list[list[dict[str, Any]]] = []
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        seen_messages.append(effects[0]["args"]["messages"])
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "ok"}}}
+        seen_messages.append(effects[0]["args"]["body"]["messages"])
+        return {effects[0]["id"]: llm_http_ok("ok")}
 
     with closing(open_db()) as conn:
         _add_agent(conn, instruction="")
@@ -275,7 +273,7 @@ def test_kernel_streams_ticks_before_effect_runs() -> None:
 def test_error_completion_fails_task_cleanly() -> None:
     """An ok=false completion settles t1 as failed with the error stored in result."""
     def failing_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        return {effects[0]["id"]: {"ok": False, "error": "rate limited"}}
+        return {effects[0]["id"]: llm_http_err("rate limited")}
 
     with closing(open_db()) as conn:
         _add_agent(conn)
@@ -328,7 +326,7 @@ def test_max_ticks_stops_run_with_limit() -> None:
                 conn,
                 agent_id="assistant",
                 input_data={"prompt": "hi"},
-                sys_fn=lambda e: {e[0]["id"]: {"ok": True, "value": {"content": "ok"}}},
+                sys_fn=lambda e: {e[0]["id"]: llm_http_ok("ok")},
             )
         )
 
@@ -361,7 +359,9 @@ def test_effect_merge_preserves_nested_json_types() -> None:
     """Effect completion merge keeps nested nulls, booleans, arrays, and objects intact."""
     # Guards against json_patch null-stripping and json_each boolean/container coercion.
     payload = {
-        "content": "ok",
+        "status": 200,
+        "headers": {"content-type": "application/json"},
+        "body": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
         "meta": {
             "nullable": None,
             "flag_t": True,
@@ -431,7 +431,7 @@ def test_tasks_omit_cold_payloads_and_contexts_preserve_json_types() -> None:
                 conn,
                 agent_id="assistant",
                 input_data=rich_input,
-                sys_fn=lambda e: {e[0]["id"]: {"ok": True, "value": {"content": "ok"}}},
+                sys_fn=lambda e: {e[0]["id"]: llm_http_ok("ok")},
             )
         )
 
@@ -458,27 +458,24 @@ def test_contexts_stay_jsonb_blob_on_every_tick_across_tool_loop() -> None:
         if turn == 1:
             return json.dumps(
                 {
-                    effects[0]["id"]: {
-                        "ok": True,
-                        "value": {
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "c1",
-                                    "type": "function",
-                                    "function": {"name": "echo", "arguments": '{"text":"hi"}'},
-                                },
-                                {
-                                    "id": "c2",
-                                    "type": "function",
-                                    "function": {"name": "echo", "arguments": '{"text":"bye"}'},
-                                },
-                            ],
-                        },
-                    }
+                    effects[0]["id"]: llm_http_ok(
+                        None,
+                        tool_calls=[
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "echo", "arguments": '{"text":"hi"}'},
+                            },
+                            {
+                                "id": "c2",
+                                "type": "function",
+                                "function": {"name": "echo", "arguments": '{"text":"bye"}'},
+                            },
+                        ],
+                    )
                 }
             )
-        return json.dumps({effects[0]["id"]: {"ok": True, "value": {"content": "done"}}})
+        return json.dumps({effects[0]["id"]: llm_http_ok("done")})
 
     base_sql = load_kernel_sql()
     outer_marker = (
@@ -522,3 +519,50 @@ def test_contexts_stay_jsonb_blob_on_every_tick_across_tool_loop() -> None:
         "tool",
         "assistant",
     ]
+
+
+@pytest.mark.parametrize(
+    ("resp_body", "expected_error"),
+    [
+        ("not-json", "Invalid JSON response from LLM"),
+        ({}, "LLM response missing choices"),
+        ({"choices": []}, "LLM response missing choices"),
+        ({"choices": [{}]}, "LLM response choice missing message"),
+    ],
+)
+def test_malformed_llm_http_body_fails_cleanly(resp_body: Any, expected_error: str) -> None:
+    """Malformed 2xx OpenAI response bodies become task errors inside kernel.sql."""
+    with closing(open_db()) as conn:
+        _add_agent(conn)
+        ticks = list(
+            run_kernel(
+                conn,
+                agent_id="assistant",
+                input_data={"prompt": "hi"},
+                sys_fn=lambda e: {
+                    e[0]["id"]: {
+                        "ok": True,
+                        "value": {"status": 200, "headers": {}, "body": resp_body},
+                    }
+                },
+            )
+        )
+    assert ticks[-1].status == "failed"
+    assert expected_error in ticks[-1].tasks["t1"]["result"]["error"]
+
+
+def test_missing_and_unregistered_model_fail_with_zero_sys_calls() -> None:
+    """Unset default_model and unregistered model_id fail in SQL without calling sys()."""
+    calls: list[Any] = []
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('unset', 'llm', NULL)")
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('ghost', 'llm', 'missing')")
+        for aid, marker in (("unset", "unset"), ("ghost", "not registered")):
+            ticks = list(
+                run_kernel(
+                    conn, agent_id=aid, input_data={}, sys_fn=lambda e: (calls.append(e), {})[1]
+                )
+            )
+            assert ticks[-1].status == "failed"
+            assert marker in ticks[-1].tasks["t1"]["result"]["error"]
+    assert calls == []

@@ -5,6 +5,7 @@ from contextlib import closing
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok
 
 from agent_sql.host.db import open_db
 from agent_sql.host.runner import run_kernel
@@ -18,23 +19,20 @@ def test_kernel_llm_and_call_emit_mcp_effects_and_timeouts() -> None:
         seen_effects.extend(effects)
         out: dict[str, Any] = {}
         for eff in effects:
-            if eff["op"] == "llm.chat":
+            if eff["op"] == "http.post":
                 if len(seen_effects) == 1:
-                    out[eff["id"]] = {
-                        "ok": True,
-                        "value": {
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "c1",
-                                    "type": "function",
-                                    "function": {"name": "ping", "arguments": '{"n":3}'},
-                                }
-                            ],
-                        },
-                    }
+                    out[eff["id"]] = llm_http_ok(
+                        None,
+                        tool_calls=[
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": '{"n":3}'},
+                            }
+                        ],
+                    )
                 else:
-                    out[eff["id"]] = {"ok": True, "value": {"content": "done"}}
+                    out[eff["id"]] = llm_http_ok("done")
             else:
                 out[eff["id"]] = {"ok": True, "value": {"pong": True}}
         return out

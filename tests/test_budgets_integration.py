@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
-from agent_sql.handlers import make_py_call_handler, register_model, tool
+from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import run_agent
@@ -16,7 +17,7 @@ from agent_sql.host.runner import run_agent
 
 def _setup_db(db_path: Path, *, settings: dict[str, str] | None = None) -> None:
     with closing(open_db(db_path)) as conn:
-        register_model(
+        seed_model(
             conn,
             model_id="priced",
             model_name="m-1",
@@ -60,20 +61,17 @@ def test_run_agent_persists_cap_stops_and_summary_columns(
     _setup_db(db_path, settings={cap_key: cap_val})
 
     def stub_llm(_args: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "value": {
-                "content": "step",
-                "usage": {"prompt_tokens": 1000, "completion_tokens": 100},
-            },
-            "meta": {"ms": 60},
-        }
+        return llm_http_ok(
+            "step",
+            usage={"prompt_tokens": 1000, "completion_tokens": 100},
+            meta={"ms": 60},
+        )
 
     res = run_agent(
         db_path,
         agent_id="lp",
         input_data={"prompt": "go"},
-        handlers={"llm.chat": stub_llm},
+        handlers={"http.post": stub_llm},
         install_sigint=False,
     )
     assert res.status == expected_status
@@ -127,20 +125,17 @@ def test_cli_stream_and_trace_display_cost_and_wall_ms(
     _setup_db(db_path)
 
     def stub_llm(_args: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "value": {
-                "content": "done!",
-                "usage": {"prompt_tokens": 500, "completion_tokens": 100},
-            },
-            "meta": {"ms": 42},
-        }
+        return llm_http_ok(
+            "done!",
+            usage={"prompt_tokens": 500, "completion_tokens": 100},
+            meta={"ms": 42},
+        )
 
     res = run_agent(
         db_path,
         agent_id="worker",
         input_data={"prompt": "hi"},
-        handlers={"llm.chat": stub_llm},
+        handlers={"http.post": stub_llm},
         on_tick=lambda t: None,
         install_sigint=False,
     )
@@ -178,7 +173,7 @@ def test_combined_guards_keep_large_react_loop_under_world_cap(tmp_path: Path) -
 
     def _run_loop(db_path: Path, guarded: bool) -> str:
         with closing(open_db(db_path)) as conn:
-            register_model(
+            seed_model(
                 conn, model_id="m", model_name="m-1",
                 base_url="http://127.0.0.1:9999/v1", api_key_env=None,
             )
@@ -209,14 +204,14 @@ def test_combined_guards_keep_large_react_loop_under_world_cap(tmp_path: Path) -
                     "type": "function",
                     "function": {"name": "fetch_page", "arguments": json.dumps({"i": turn})},
                 }
-                return {"ok": True, "value": {"content": None, "tool_calls": [tc]}}
-            return {"ok": True, "value": {"content": "all done"}}
+                return llm_http_ok(None, tool_calls=[tc])
+            return llm_http_ok("all done")
 
         return run_agent(
             db_path,
             agent_id="a",
             input_data={"prompt": "scan"},
-            handlers={"llm.chat": stub_llm, "py.call": registry},
+            handlers={"http.post": stub_llm, "py.call": registry},
             install_sigint=False,
         ).status
 

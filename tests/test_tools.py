@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import pytest
+from helpers import llm_http_ok, seed_model
 
 from agent_sql.handlers import ToolRegistry, make_py_call_handler, tool
 from agent_sql.host.db import connect_db, open_db
@@ -15,7 +16,8 @@ from agent_sql.host.sys import SysDispatcher
 
 
 def _seed_agent(conn: sqlite3.Connection, agent_id: str = "assistant") -> None:
-    """Insert a basic llm agent row for tool tests."""
+    """Insert a basic llm agent row (and model row) for tool tests."""
+    seed_model(conn, "demo-model")
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction) VALUES (?, 'llm', ?, ?)",
         (agent_id, "demo-model", "Use tools when helpful."),
@@ -205,8 +207,8 @@ def test_bound_tool_schemas_deduplicated_across_wildcard_and_explicit() -> None:
     seen_tools: list[list[dict[str, Any]]] = []
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
-        seen_tools.append(effects[0]["args"]["tools"])
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "done"}}}
+        seen_tools.append(effects[0]["args"]["body"]["tools"])
+        return {effects[0]["id"]: llm_http_ok("done")}
 
     with closing(open_db()) as conn:
         _seed_agent(conn)
@@ -248,38 +250,32 @@ def test_react_loop_handles_typed_tool_returns_and_openai_messages() -> None:
         for eff in effects:
             if eff["op"] == "py.call":
                 out[eff["id"]] = registry(eff["args"])
-            elif eff["op"] == "llm.chat":
+            elif eff["op"] == "http.post":
                 turn += 1
                 if turn == 1:
-                    out[eff["id"]] = {
-                        "ok": True,
-                        "value": {
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {"name": "get_num", "arguments": "{}"},
-                                },
-                                {
-                                    "id": "call_2",
-                                    "type": "function",
-                                    "function": {"name": "get_obj", "arguments": ""},
-                                },
-                                {
-                                    "id": "call_3",
-                                    "type": "function",
-                                    "function": {"name": "get_none", "arguments": {}},
-                                },
-                            ],
-                            "usage": {"total_tokens": 20},
-                        },
-                    }
+                    out[eff["id"]] = llm_http_ok(
+                        None,
+                        tool_calls=[
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_num", "arguments": "{}"},
+                            },
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {"name": "get_obj", "arguments": ""},
+                            },
+                            {
+                                "id": "call_3",
+                                "type": "function",
+                                "function": {"name": "get_none", "arguments": {}},
+                            },
+                        ],
+                        usage={"total_tokens": 20},
+                    )
                 else:
-                    out[eff["id"]] = {
-                        "ok": True,
-                        "value": {"content": "all done", "usage": {"total_tokens": 10}},
-                    }
+                    out[eff["id"]] = llm_http_ok("all done", usage={"total_tokens": 10})
         return out
 
     with closing(open_db()) as conn:
@@ -332,35 +328,32 @@ def test_parallel_tool_calls_batch_into_single_effect_and_preserve_order() -> No
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal turn
         batches.append(effects)
-        if effects[0]["op"] == "llm.chat":
+        if effects[0]["op"] == "http.post":
             turn += 1
             if turn == 1:
                 return {
-                    effects[0]["id"]: {
-                        "ok": True,
-                        "value": {
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "c_first",
-                                    "type": "function",
-                                    "function": {"name": "mul", "arguments": '{"a":2,"b":3}'},
-                                },
-                                {
-                                    "id": "c_second",
-                                    "type": "function",
-                                    "function": {"name": "mul", "arguments": '{"a":4,"b":5}'},
-                                },
-                                {
-                                    "id": "c_third",
-                                    "type": "function",
-                                    "function": {"name": "mul", "arguments": '{"a":6,"b":7}'},
-                                },
-                            ],
-                        },
-                    }
+                    effects[0]["id"]: llm_http_ok(
+                        "",
+                        tool_calls=[
+                            {
+                                "id": "c_first",
+                                "type": "function",
+                                "function": {"name": "mul", "arguments": '{"a":2,"b":3}'},
+                            },
+                            {
+                                "id": "c_second",
+                                "type": "function",
+                                "function": {"name": "mul", "arguments": '{"a":4,"b":5}'},
+                            },
+                            {
+                                "id": "c_third",
+                                "type": "function",
+                                "function": {"name": "mul", "arguments": '{"a":6,"b":7}'},
+                            },
+                        ],
+                    )
                 }
-            return {effects[0]["id"]: {"ok": True, "value": {"content": "6, 20, 42"}}}
+            return {effects[0]["id"]: llm_http_ok("6, 20, 42")}
         return {eff["id"]: registry(eff["args"]) for eff in effects}
 
     with closing(open_db()) as conn:
@@ -406,35 +399,32 @@ def test_untrusted_tool_calls_and_handler_errors_feed_back_for_recovery() -> Non
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal turn
-        if effects[0]["op"] == "llm.chat":
+        if effects[0]["op"] == "http.post":
             turn += 1
             if turn == 1:
                 return {
-                    effects[0]["id"]: {
-                        "ok": True,
-                        "value": {
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call.1$['x']",
-                                    "type": "function",
-                                    "function": {"name": "secret_admin", "arguments": "{}"},
-                                },
-                                {
-                                    "id": "call.2$['y']",
-                                    "type": "function",
-                                    "function": {"name": "divide", "arguments": "{oops"},
-                                },
-                                {
-                                    "id": "call.3$['z']",
-                                    "type": "function",
-                                    "function": {"name": "divide", "arguments": '{"a":10,"b":0}'},
-                                },
-                            ],
-                        },
-                    }
+                    effects[0]["id"]: llm_http_ok(
+                        None,
+                        tool_calls=[
+                            {
+                                "id": "call.1$['x']",
+                                "type": "function",
+                                "function": {"name": "secret_admin", "arguments": "{}"},
+                            },
+                            {
+                                "id": "call.2$['y']",
+                                "type": "function",
+                                "function": {"name": "divide", "arguments": "{oops"},
+                            },
+                            {
+                                "id": "call.3$['z']",
+                                "type": "function",
+                                "function": {"name": "divide", "arguments": '{"a":10,"b":0}'},
+                            },
+                        ],
+                    )
                 }
-            return {effects[0]["id"]: {"ok": True, "value": {"content": "recovered"}}}
+            return {effects[0]["id"]: llm_http_ok("recovered")}
 
         out: dict[str, Any] = {}
         for eff in effects:
@@ -490,33 +480,28 @@ def test_run_agent_with_tools_journals_effects_and_replays_from_cache(tmp_path: 
         conn.commit()
 
     def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
-        if args["messages"][-1]["role"] == "user":
-            return {
-                "ok": True,
-                "value": {
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_dbl",
-                            "type": "function",
-                            "function": {"name": "double", "arguments": '{"n":21}'},
-                        }
-                    ],
-                    "usage": {"total_tokens": 9},
-                },
-            }
-        answer = args["messages"][-1]["content"]
-        return {
-            "ok": True,
-            "value": {"content": f"Result is {answer}", "usage": {"total_tokens": 5}},
-        }
+        msgs = args["body"]["messages"]
+        if msgs[-1]["role"] == "user":
+            return llm_http_ok(
+                None,
+                tool_calls=[
+                    {
+                        "id": "call_dbl",
+                        "type": "function",
+                        "function": {"name": "double", "arguments": '{"n":21}'},
+                    }
+                ],
+                usage={"total_tokens": 9},
+            )
+        answer = msgs[-1]["content"]
+        return llm_http_ok(f"Result is {answer}", usage={"total_tokens": 5})
 
     recorded: list[Tick] = []
     outcome = run_agent(
         db_path,
         agent_id="assistant",
         input_data={"prompt": "double 21"},
-        handlers={"llm.chat": fake_llm, "py.call": registry},
+        handlers={"http.post": fake_llm, "py.call": registry},
         on_tick=recorded.append,
     )
 
@@ -534,7 +519,7 @@ def test_run_agent_with_tools_journals_effects_and_replays_from_cache(tmp_path: 
                 "SELECT op FROM effects WHERE run_id = ? ORDER BY effect_id", (outcome.run_id,)
             ).fetchall()
         ]
-        assert sorted(ops) == ["llm.chat", "llm.chat", "py.call"]
+        assert sorted(ops) == ["http.post", "http.post", "py.call"]
 
         replay_sys = SysDispatcher({}, writer=conn, run_id=outcome.run_id)
         replayed = list(
@@ -570,8 +555,8 @@ def test_tool_micro_steps_respect_max_ticks(max_ticks: int) -> None:
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for eff in effects:
-            if eff["op"] == "llm.chat":
-                out[eff["id"]] = {"ok": True, "value": {"content": None, "tool_calls": tool_calls}}
+            if eff["op"] == "http.post":
+                out[eff["id"]] = llm_http_ok(None, tool_calls=tool_calls)
             else:
                 out[eff["id"]] = registry(eff["args"])
         return out

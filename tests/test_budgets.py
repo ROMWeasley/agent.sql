@@ -6,8 +6,8 @@ from contextlib import closing
 from typing import Any
 
 import pytest
+from helpers import llm_http_err, llm_http_ok, seed_model
 
-from agent_sql.handlers import register_model
 from agent_sql.host.db import open_db
 from agent_sql.host.runner import load_kernel_sql, run_kernel
 
@@ -33,7 +33,7 @@ def _add_model(
     config: dict[str, Any] | None = None,
     set_default: bool = False,
 ) -> None:
-    register_model(
+    seed_model(
         conn,
         model_id=model_id,
         model_name="m-1",
@@ -105,13 +105,7 @@ def test_token_and_cost_accounting(
         ticks = _run(
             conn,
             "assistant",
-            lambda e: {
-                e[0]["id"]: {
-                    "ok": True,
-                    "value": {"content": "ok", "usage": llm_usage},
-                    "meta": {"ms": 12},
-                }
-            },
+            lambda e: {e[0]["id"]: llm_http_ok("ok", usage=llm_usage, meta={"ms": 12})},
         )
 
     assert ticks[-1].status == "done"
@@ -125,16 +119,22 @@ def test_failed_retry_excluded_from_tokens_and_cost_but_wall_ms_sums_batch_max()
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for eff in effects:
-            tag = eff["args"]["messages"][0]["content"]
+            tag = eff["args"]["body"]["messages"][0]["content"]
             calls[tag] += 1
             if tag == "a" and calls["a"] == 1:
-                out[eff["id"]] = {"ok": False, "error": "retry me", "meta": {"ms": 100}}
+                out[eff["id"]] = llm_http_err("retry me", meta={"ms": 100})
             elif tag == "b":
-                val = {"content": "b_ok", "usage": {"prompt_tokens": 100, "completion_tokens": 50}}
-                out[eff["id"]] = {"ok": True, "value": val, "meta": {"ms": 40}}
+                out[eff["id"]] = llm_http_ok(
+                    "b_ok",
+                    usage={"prompt_tokens": 100, "completion_tokens": 50},
+                    meta={"ms": 40},
+                )
             else:
-                val = {"content": "a_ok", "usage": {"prompt_tokens": 200, "completion_tokens": 100}}
-                out[eff["id"]] = {"ok": True, "value": val, "meta": {"ms": 25}}
+                out[eff["id"]] = llm_http_ok(
+                    "a_ok",
+                    usage={"prompt_tokens": 200, "completion_tokens": 100},
+                    meta={"ms": 25},
+                )
         return out
 
     with closing(open_db()) as conn:
@@ -176,11 +176,13 @@ def test_budget_caps_halt_with_limit_status_after_step(
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        val = {
-            "content": f"step-{calls}",
-            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+        return {
+            effects[0]["id"]: llm_http_ok(
+                f"step-{calls}",
+                usage={"prompt_tokens": 100, "completion_tokens": 50},
+                meta={"ms": 60},
+            )
         }
-        return {effects[0]["id"]: {"ok": True, "value": val, "meta": {"ms": 60}}}
 
     with closing(open_db()) as conn:
         _add_model(conn, config={"input_cost_per_1m": 4.0, "output_cost_per_1m": 4.0})
@@ -202,14 +204,11 @@ def test_done_wins_on_token_and_cost_boundary_while_wall_ms_stops_before_deliver
     """Root status='done' beats token/cost caps; max_wall_ms stops on sched right after effect."""
     def reply(content: str, ms: int) -> Any:
         return lambda e: {
-            e[0]["id"]: {
-                "ok": True,
-                "value": {
-                    "content": content,
-                    "usage": {"prompt_tokens": 500, "completion_tokens": 500},
-                },
-                "meta": {"ms": ms},
-            }
+            e[0]["id"]: llm_http_ok(
+                content,
+                usage={"prompt_tokens": 500, "completion_tokens": 500},
+                meta={"ms": ms},
+            )
         }
 
     with closing(open_db()) as conn:
@@ -254,7 +253,7 @@ def test_max_world_bytes_fails_cleanly(mode: str) -> None:
             ticks = _run(
                 conn,
                 "assistant",
-                lambda e: {e[0]["id"]: {"ok": True, "value": {"content": "z" * 1200}}},
+                lambda e: {e[0]["id"]: llm_http_ok("z" * 1200)},
             )
 
     assert ticks[-1].status == "failed"

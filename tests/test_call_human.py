@@ -7,13 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import seed_model
 
 from agent_sql.handlers import (
-    GEMINI_HYDROGEN_MODEL,
     HumanAskHandler,
     IoEmitHandler,
     make_py_call_handler,
-    register_google_model,
     tool,
 )
 from agent_sql.host.cli import main as cli_main
@@ -259,12 +258,7 @@ def test_call_builtin_io_emit_precedence_and_no_default_model_snapshot(tmp_path:
     emitted: list[str] = []
     db_path = tmp_path / "emit.db"
     with closing(open_db(db_path)) as conn:
-        register_google_model(
-            conn,
-            model_id="gemini",
-            model_name=GEMINI_HYDROGEN_MODEL,
-            set_default=True,
-        )
+        seed_model(conn, model_id="primary", model_name="test-model", set_default=True)
         _add_call_agent(
             conn,
             "emit_args",

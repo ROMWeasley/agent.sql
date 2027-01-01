@@ -12,7 +12,6 @@ from typing import Any
 
 from agent_sql.handlers.http import HttpPostHandler
 from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
-from agent_sql.handlers.llm import OpenAIChatHandler
 from agent_sql.handlers.mcp import McpToolHandler
 from agent_sql.handlers.sql_tool import DEFAULT_TIMEOUT_S, SqlToolHandler
 from agent_sql.host.db import (
@@ -178,11 +177,10 @@ def _build_handlers(
     timeout_s: float,
     cancel_event: threading.Event,
 ) -> tuple[dict[str, EffectHandler], McpToolHandler | None]:
-    """Combine default live handlers (`llm.chat`, `sql.query`, `mcp.call`, `io.emit`, `human`)."""
+    """Combine default live handlers (`http.post`, `sql.query`, `mcp.call`, `io.emit`, `human`)."""
     mcp_handler: McpToolHandler | None = None
     merged: dict[str, EffectHandler] = {
         "http.post": HttpPostHandler(timeout_s=timeout_s, cancel_event=cancel_event),
-        "llm.chat": OpenAIChatHandler(timeout_s=timeout_s, cancel_event=cancel_event),
         "sql.query": SqlToolHandler(
             db_path,
             timeout_s=min(timeout_s, DEFAULT_TIMEOUT_S),
@@ -236,20 +234,12 @@ def run_agent(
         mcp_handler: McpToolHandler | None = None
         try:
             # 0. Fail fast on invalid definitions for this agent/settings before opening a run.
-            # Unrelated broken rows in the DB must not block running a valid agent; skip model
-            # checks when the caller overrides `llm.chat` directly.
+            # Unrelated broken rows in the DB must not block running a valid agent.
             err_rows = writer.execute(
                 "SELECT kind, entity_id, message FROM agent_definition_errors"
                 " WHERE root_agent_id = :agent_id",
                 {"agent_id": agent_id},
             ).fetchall()
-            if handlers is not None and "llm.chat" in handlers:
-                err_rows = [
-                    r
-                    for r in err_rows
-                    if r["kind"] not in ("agent_missing_model", "agent_unknown_model")
-                    and not (r["kind"] == "invalid_setting" and r["entity_id"] == "default_model")
-                ]
             if err_rows:
                 summary = "; ".join(f"{r['entity_id']}: {r['message']}" for r in err_rows)
                 raise ValueError(f"Invalid definitions: {summary}")

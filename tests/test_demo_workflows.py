@@ -146,8 +146,9 @@ def test_demo_02_triage_and_fanout(
         models_used = {
             row[0]
             for row in conn.execute(
-                "SELECT json_extract(args, '$.model.model') FROM effects"
-                " WHERE run_id = ? AND op = 'llm.chat'",
+                "SELECT json_extract(args, '$.body.model') FROM effects"
+                " WHERE run_id = ? AND op = 'http.post'"
+                "   AND json_type(args, '$.body.messages') = 'array'",
                 (outcome.run_id,),
             ).fetchall()
         }
@@ -176,7 +177,9 @@ def test_demo_03_self_inspector_sql_tools_and_session(tmp_path: Path) -> None:
             )
             conn.execute(
                 "INSERT INTO effects (run_id, effect_id, op, args, completion)"
-                " VALUES (1, 'e1', 'llm.chat', '{}',"
+                " VALUES (1, 'e1', 'http.post',"
+                " '{\"url\":\"http://127.0.0.1/v1/chat/completions\","
+                "\"body\":{\"model\":\"mock-fast\",\"messages\":[]}}',"
                 " '{\"ok\":true,\"value\":{},\"meta\":{\"ms\":15}}')"
             )
             conn.commit()

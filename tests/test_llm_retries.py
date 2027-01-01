@@ -1,23 +1,15 @@
-"""Tests for pure-SQL logical llm.chat retries and max_retries validation."""
+"""Tests for pure-SQL logical http.post LLM retries and max_retries validation."""
 
 import json
 import sqlite3
-import threading
-from collections.abc import Generator
-from contextlib import closing, contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import llm_http_err, llm_http_ok, local_http_server, seed_model
 
-from agent_sql.handlers import (
-    GEMINI_HYDROGEN_MODEL,
-    make_py_call_handler,
-    register_google_model,
-    register_model,
-    tool,
-)
+from agent_sql.handlers import make_py_call_handler, tool
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
 
@@ -30,6 +22,8 @@ def _add_llm(
     model_id: str = "demo",
     instruction: str = "Be brief.",
 ) -> None:
+    if conn.execute("SELECT 1 FROM models WHERE id = ?", (model_id,)).fetchone() is None:
+        seed_model(conn, model_id)
     conn.execute(
         "INSERT INTO agents (id, kind, model_id, instruction, config) VALUES (?, 'llm', ?, ?, ?)",
         (agent_id, model_id, instruction, json.dumps({} if config is None else config)),
@@ -63,9 +57,9 @@ def test_llm_retry_recovers_with_fresh_effect_ids_and_clears_counter() -> None:
     """Two transient failures recover on attempt 3 with monotonic e<seq> and identical messages."""
     seen: list[dict[str, Any]] = []
     responses = [
-        {"ok": False, "error": "transient 1"},
-        {"ok": False, "error": "transient 2"},
-        {"ok": True, "value": {"content": "recovered", "usage": {"total_tokens": 9}}},
+        llm_http_err("transient 1"),
+        llm_http_err("transient 2"),
+        llm_http_ok("recovered", usage={"total_tokens": 9}),
     ]
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
@@ -77,7 +71,11 @@ def test_llm_retry_recovers_with_fresh_effect_ids_and_clears_counter() -> None:
         ticks = _run(conn, "assistant", fake_sys)
 
     assert [e["id"] for e in seen] == ["e2", "e3", "e4"]
-    assert seen[0]["args"]["messages"] == seen[1]["args"]["messages"] == seen[2]["args"]["messages"]
+    assert (
+        seen[0]["args"]["body"]["messages"]
+        == seen[1]["args"]["body"]["messages"]
+        == seen[2]["args"]["body"]["messages"]
+    )
     assert [
         t.tasks["t1"].get("retries")
         for t in ticks
@@ -130,8 +128,8 @@ def test_llm_retry_precedence_and_defaults(
         nonlocal calls
         calls += 1
         if calls < 3:
-            return {effects[0]["id"]: {"ok": False, "error": f"fail {calls}"}}
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "ok"}}}
+            return {effects[0]["id"]: llm_http_err(f"fail {calls}")}
+        return {effects[0]["id"]: llm_http_ok("ok")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, config=agent_cfg)
@@ -143,7 +141,7 @@ def test_llm_retry_precedence_and_defaults(
 
 
 def test_llm_retry_resets_per_turn_in_tool_loop() -> None:
-    """Successful llm.chat turn resets retry counter before the next tool-loop turn."""
+    """Successful http.post LLM turn resets retry counter before the next tool-loop turn."""
 
     @tool
     def inc(n: int) -> int:
@@ -159,15 +157,15 @@ def test_llm_retry_resets_per_turn_in_tool_loop() -> None:
             return {eff["id"]: registry(eff["args"])}
         llm_calls += 1
         if llm_calls in (1, 3):
-            return {eff["id"]: {"ok": False, "error": f"blip {llm_calls}"}}
+            return {eff["id"]: llm_http_err(f"blip {llm_calls}")}
         if llm_calls == 2:
             tc = {
                 "id": "c1",
                 "type": "function",
                 "function": {"name": "inc", "arguments": '{"n":41}'},
             }
-            return {eff["id"]: {"ok": True, "value": {"content": None, "tool_calls": [tc]}}}
-        return {eff["id"]: {"ok": True, "value": {"content": "42"}}}
+            return {eff["id"]: llm_http_ok(None, tool_calls=[tc])}
+        return {eff["id"]: llm_http_ok("42")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, config={"max_retries": 1})
@@ -203,7 +201,7 @@ def test_invalid_agent_max_retries_rejected_in_views_and_kernel(bad_value: Any) 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return {effects[0]["id"]: {"ok": True, "value": {"content": "never"}}}
+        return {effects[0]["id"]: llm_http_ok("never")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, "parent")
@@ -245,41 +243,13 @@ def test_explain_query_plan_stays_streaming_with_retries() -> None:
     assert "MATERIALIZE" not in top_level
 
 
-@contextmanager
-def _local_openai_server(handler_fn: Any) -> Generator[str, None, None]:
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            status, body = handler_fn(payload)
-            encoded = json.dumps(body).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
-
-        def log_message(self, format: str, *args: object) -> None:
-            del format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/v1beta/openai"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
-
-
 def test_run_agent_journal_views_and_preflight(tmp_path: Path) -> None:
     """run_agent persists retried effects/timeline rows and blocks invalid max_retries."""
     db_path = tmp_path / "retry_journal.db"
     with closing(open_db(db_path)) as conn:
-        register_google_model(conn, model_id="gemini", model_name=GEMINI_HYDROGEN_MODEL)
-        _add_llm(conn, "worker", model_id="gemini", config={"max_retries": 2})
-        _add_llm(conn, "bad", model_id="gemini", config={"max_retries": -1})
+        seed_model(conn, model_id="primary", model_name="test-model")
+        _add_llm(conn, "worker", model_id="primary", config={"max_retries": 2})
+        _add_llm(conn, "bad", model_id="primary", config={"max_retries": -1})
         conn.commit()
 
     calls = 0
@@ -288,14 +258,14 @@ def test_run_agent_journal_views_and_preflight(tmp_path: Path) -> None:
         nonlocal calls
         calls += 1
         if calls < 3:
-            return {"ok": False, "error": f"err {calls}"}
-        return {"ok": True, "value": {"content": "ok", "usage": {"total_tokens": 5}}}
+            return llm_http_err(f"err {calls}")
+        return llm_http_ok("ok", usage={"total_tokens": 5})
 
     res = run_agent(
         db_path,
         agent_id="worker",
         input_data={"prompt": "go"},
-        handlers={"llm.chat": flaky_llm},
+        handlers={"http.post": flaky_llm},
         install_sigint=False,
     )
     assert res.status == "done" and res.result == "ok" and res.usage["tokens"] == 5
@@ -316,7 +286,11 @@ def test_run_agent_journal_views_and_preflight(tmp_path: Path) -> None:
                 (res.run_id,),
             ).fetchall()
         ]
-        assert summaries == ["e2 llm.chat -> err", "e3 llm.chat -> err", "e4 llm.chat -> ok"]
+        assert summaries == [
+            "e2 http.post(test-model) -> err",
+            "e3 http.post(test-model) -> err",
+            "e4 http.post(test-model) -> ok",
+        ]
         row = conn.execute(
             "SELECT llm_calls FROM run_summary WHERE run_id = ?", (res.run_id,)
         ).fetchone()
@@ -350,15 +324,16 @@ def test_parallel_retry_recovers_without_fail_fast(
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for eff in effects:
-            tag = eff["args"]["messages"][0]["content"]
+            tag = eff["args"]["body"]["messages"][0]["content"]
             counts[tag] += 1
             if tag == "b" and counts[tag] <= b_fails:
-                out[eff["id"]] = {"ok": False, "error": "temp"}
+                out[eff["id"]] = llm_http_err("temp")
             else:
-                out[eff["id"]] = {"ok": True, "value": {"content": f"ok_{tag}"}}
+                out[eff["id"]] = llm_http_ok(f"ok_{tag}")
         return out
 
     with closing(open_db()) as conn:
+        seed_model(conn, "demo")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('par', 'parallel')")
         conn.execute(
             "INSERT INTO agents (id, kind, model_id, instruction, output_key, config)"
@@ -384,12 +359,13 @@ def test_parallel_fail_fast_cancels_retrying_sibling() -> None:
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for eff in effects:
-            tag = eff["args"]["messages"][0]["content"]
+            tag = eff["args"]["body"]["messages"][0]["content"]
             counts[tag] += 1
-            out[eff["id"]] = {"ok": False, "error": f"{tag}_err"}
+            out[eff["id"]] = llm_http_err(f"{tag}_err")
         return out
 
     with closing(open_db()) as conn:
+        seed_model(conn, "demo")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('par', 'parallel')")
         conn.execute(
             "INSERT INTO agents (id, kind, model_id, instruction, output_key, config)"
@@ -419,11 +395,11 @@ def test_subagent_retry_and_exhaustion(fail_times: int, expected_sub: str) -> No
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal sub_calls, parent_calls
         eff = effects[0]
-        if eff["args"]["messages"][0]["content"] == "SUB":
+        if eff["args"]["body"]["messages"][0]["content"] == "SUB":
             sub_calls += 1
             if sub_calls <= fail_times:
-                return {eff["id"]: {"ok": False, "error": "boom"}}
-            return {eff["id"]: {"ok": True, "value": {"content": "sub_ok"}}}
+                return {eff["id"]: llm_http_err("boom")}
+            return {eff["id"]: llm_http_ok("sub_ok")}
         parent_calls += 1
         if parent_calls == 1:
             tc = {
@@ -431,9 +407,9 @@ def test_subagent_retry_and_exhaustion(fail_times: int, expected_sub: str) -> No
                 "type": "function",
                 "function": {"name": "sub", "arguments": '{"prompt":"work"}'},
             }
-            return {eff["id"]: {"ok": True, "value": {"content": None, "tool_calls": [tc]}}}
-        seen_tool_content.append(eff["args"]["messages"][-1]["content"])
-        return {eff["id"]: {"ok": True, "value": {"content": "parent_done"}}}
+            return {eff["id"]: llm_http_ok(None, tool_calls=[tc])}
+        seen_tool_content.append(eff["args"]["body"]["messages"][-1]["content"])
+        return {eff["id"]: llm_http_ok("parent_done")}
 
     with closing(open_db()) as conn:
         _add_llm(conn, "parent", instruction="PARENT")
@@ -466,28 +442,34 @@ def test_live_http_sql_retry_after_transport_retries_exhausted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With transport_retries=0, HTTP 500 returns ok=false and SQL retries with a new effect_id."""
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("TEST_API_KEY", "test-placeholder-key")
     hits = 0
 
-    def responder(_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def responder(
+        _path: str, _headers: dict[str, str], _payload: dict[str, Any]
+    ) -> tuple[int, dict[str, str], dict[str, Any]]:
         nonlocal hits
         hits += 1
         if hits == 1:
-            return 500, {"error": {"message": "server oops"}}
-        return 200, {"choices": [{"message": {"content": "http ok"}}], "usage": {"total_tokens": 4}}
+            return 500, {}, {"error": {"message": "server oops"}}
+        return (
+            200,
+            {},
+            {"choices": [{"message": {"content": "http ok"}}], "usage": {"total_tokens": 4}},
+        )
 
-    with _local_openai_server(responder) as base_url:
+    with local_http_server(responder) as (base_url, _log):
         db_path = tmp_path / "http_retry.db"
         with closing(open_db(db_path)) as conn:
-            register_model(
+            seed_model(
                 conn,
-                model_id="gemini",
-                model_name=GEMINI_HYDROGEN_MODEL,
+                model_id="primary",
+                model_name="test-model",
                 base_url=base_url,
-                api_key_env="GEMINI_API_KEY",
+                api_key_env="TEST_API_KEY",
                 config={"transport_retries": 0},
             )
-            _add_llm(conn, "assistant", model_id="gemini", config={"max_retries": 2})
+            _add_llm(conn, "assistant", model_id="primary", config={"max_retries": 2})
             conn.commit()
         res = run_agent(
             db_path, agent_id="assistant", input_data={"prompt": "hi"}, install_sigint=False
