@@ -452,7 +452,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
     JOIN json_each(json_array(
-        COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+        CASE
+            WHEN COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.model_idx') AS INTEGER), 0) = 0
+                THEN COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+            WHEN json_type(a.config) = 'object'
+             AND json_type(a.config, '$.fallback_models') = 'array'
+                THEN a.config ->> (
+                    '$.fallback_models['
+                    || (CAST(w.tasks ->> ('$.' || w.active_task || '.model_idx') AS INTEGER) - 1)
+                    || ']'
+                )
+        END
     )) AS active_model_id
     LEFT JOIN models AS m
       ON m.id = active_model_id.value
@@ -472,6 +482,22 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                  OR CAST(a.config ->> '$.max_turns' AS INTEGER) <= 0
              )
                 THEN 'llm config.max_turns must be a positive integer'
+            WHEN json_type(a.config, '$.fallback_models') IS NOT NULL
+             AND (
+                 json_type(a.config, '$.fallback_models') != 'array'
+                 OR EXISTS (
+                     SELECT 1
+                     FROM json_each(
+                         CASE
+                             WHEN json_type(a.config, '$.fallback_models') = 'array'
+                                 THEN a.config -> '$.fallback_models'
+                             ELSE '[]'
+                         END
+                     ) AS fm
+                     WHERE fm.type != 'text' OR fm.value = ''
+                 )
+             )
+                THEN 'llm config.fallback_models must be an array of non-empty strings'
             WHEN active_model_id.value IS NULL
                 THEN 'llm agent has no model_id and settings.default_model is unset'
             WHEN m.id IS NULL
@@ -709,7 +735,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     UNION ALL
 
     -- REDUCE (llm_step, chat waiting): parse OpenAI http.post response.
-    -- Non-cancelled errors retry with a fresh e<seq> up to max_retries; final text settles `done`.
+    -- Non-cancelled errors retry with a fresh e<seq> up to max_retries, then advance
+    -- `model_idx` through `config.fallback_models`; success resets both counters.
     SELECT
         w.tick + 1,
         w.seq,
@@ -724,6 +751,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.waiting_on', json('[]'),
                     '$.' || w.active_task || '.retries',
                     COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.retries') AS INTEGER), 0) + 1
+                )
+            WHEN should_failover.value = 1 THEN
+                json_remove(
+                    json_set(
+                        w.tasks,
+                        '$.' || w.active_task || '.status', 'ready',
+                        '$.' || w.active_task || '.waiting_on', json('[]'),
+                        '$.' || w.active_task || '.model_idx',
+                        COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.model_idx') AS INTEGER), 0) + 1
+                    ),
+                    '$.' || w.active_task || '.retries'
                 )
             WHEN call_err.value IS NOT NULL THEN
                 json_set(
@@ -740,7 +778,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         '$.' || w.active_task || '.mode', 'tool_dispatch',
                         '$.' || w.active_task || '.waiting_on', json('[]')
                     ),
-                    '$.' || w.active_task || '.retries'
+                    '$.' || w.active_task || '.retries',
+                    '$.' || w.active_task || '.model_idx'
                 )
             ELSE
                 json_remove(
@@ -751,7 +790,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         '$.' || w.active_task || '.result',
                         w.completions ->> ('$.' || eff.value || '.value.body.choices[0].message.content')
                     ),
-                    '$.' || w.active_task || '.retries'
+                    '$.' || w.active_task || '.retries',
+                    '$.' || w.active_task || '.model_idx'
                 )
         END,
         CASE
@@ -815,7 +855,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     FROM world AS w
     JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
     LEFT JOIN models AS m
-      ON m.id = COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+      ON m.id = CASE
+          WHEN COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.model_idx') AS INTEGER), 0) = 0
+              THEN COALESCE(a.model_id, (SELECT value FROM settings WHERE key = 'default_model'))
+          WHEN json_type(a.config) = 'object'
+           AND json_type(a.config, '$.fallback_models') = 'array'
+              THEN a.config ->> (
+                  '$.fallback_models['
+                  || (CAST(w.tasks ->> ('$.' || w.active_task || '.model_idx') AS INTEGER) - 1)
+                  || ']'
+              )
+      END
     -- Bind waiting_on[0], error check, retry policy, token/cost usage, and normalized tool_calls once.
     JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS eff
     JOIN json_each(json_array(
@@ -921,6 +971,19 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             ELSE 0
         END
     )) AS should_retry
+    JOIN json_each(json_array(
+        CASE
+            WHEN call_err.value IS NOT NULL
+             AND call_err.value != 'cancelled'
+             AND should_retry.value = 0
+             AND json_type(a.config) = 'object'
+             AND json_type(a.config, '$.fallback_models') = 'array'
+             AND COALESCE(CAST(w.tasks ->> ('$.' || w.active_task || '.model_idx') AS INTEGER), 0)
+                 < json_array_length(a.config -> '$.fallback_models')
+                THEN 1
+            ELSE 0
+        END
+    )) AS should_failover
     JOIN json_each(json_array(
         CASE
             WHEN call_err.value IS NULL

@@ -714,6 +714,53 @@ WHERE a.kind = 'llm'
 UNION ALL
 
 SELECT
+    'llm_invalid_config' AS kind,
+    a.id AS entity_id,
+    'llm config.fallback_models must be an array of non-empty strings' AS message
+FROM agents AS a
+WHERE a.kind = 'llm'
+  AND json_type(a.config) = 'object'
+  AND json_type(a.config, '$.fallback_models') IS NOT NULL
+  AND (
+      json_type(a.config, '$.fallback_models') != 'array'
+      OR EXISTS (
+          SELECT 1
+          FROM json_each(
+              CASE
+                  WHEN json_type(a.config, '$.fallback_models') = 'array'
+                      THEN a.config -> '$.fallback_models'
+                  ELSE '[]'
+              END
+          ) AS fm
+          WHERE fm.type != 'text' OR fm.value = ''
+      )
+  )
+
+UNION ALL
+
+SELECT DISTINCT
+    'agent_unknown_model' AS kind,
+    a.id AS entity_id,
+    'llm agent references unknown fallback model: ' || fm.value AS message
+FROM agents AS a
+JOIN json_each(
+    CASE
+        WHEN a.kind = 'llm'
+         AND json_type(a.config) = 'object'
+         AND json_type(a.config, '$.fallback_models') = 'array'
+            THEN a.config -> '$.fallback_models'
+        ELSE '[]'
+    END
+) AS fm
+WHERE fm.type = 'text'
+  AND fm.value != ''
+  AND NOT EXISTS (
+      SELECT 1 FROM models AS m WHERE m.id = fm.value
+  )
+
+UNION ALL
+
+SELECT
     'model_invalid_config' AS kind,
     m.id AS entity_id,
     'model config.timeout_s must be a positive number' AS message
@@ -1208,10 +1255,21 @@ JOIN definition_errors AS de
           JOIN agents AS a ON a.id = r.agent_id
           WHERE r.root_agent_id = root.id
             AND a.kind = 'llm'
-            AND COALESCE(
-                a.model_id,
-                (SELECT s.value FROM settings AS s WHERE s.key = 'default_model')
-            ) = de.entity_id
+            AND (
+                COALESCE(
+                    a.model_id,
+                    (SELECT s.value FROM settings AS s WHERE s.key = 'default_model')
+                ) = de.entity_id
+                OR (
+                    json_type(a.config) = 'object'
+                    AND json_type(a.config, '$.fallback_models') = 'array'
+                    AND EXISTS (
+                        SELECT 1
+                        FROM json_each(a.config -> '$.fallback_models') AS fm
+                        WHERE fm.type = 'text' AND fm.value = de.entity_id
+                    )
+                )
+            )
       )
   )
   OR (
