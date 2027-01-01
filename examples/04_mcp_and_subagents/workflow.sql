@@ -1,14 +1,12 @@
 -- 04_mcp_and_subagents: least-privilege MCP approval gate + dynamic sub-agents.
--- Requires models 'default' and 'strong' (examples/models*.sql), then:
---   agent-sql discover ops_mcp
---   INSERT INTO agent_tools (agent_id, server_id, tool_name)
---   VALUES ('triage_agent', 'ops_mcp', 'get_service_status') ON CONFLICT DO NOTHING;
+-- Requires models 'default' and 'strong' (examples/models*.sql) and mcp_server.py running.
+-- Tool schemas are discovered lazily inside kernel.sql over Streamable HTTP (no tools rows needed).
 
 INSERT OR REPLACE INTO tool_servers (id, kind, config)
 VALUES (
     'ops_mcp',
     'mcp',
-    '{"command": ["python3", "examples/04_mcp_and_subagents/mcp_server.py"], "timeout_s": 10}'
+    '{"url": "http://127.0.0.1:8766/mcp", "timeout_s": 10}'
 );
 
 INSERT OR REPLACE INTO agents (id, kind, model_id, instruction, output_key, description, config)
@@ -69,6 +67,10 @@ VALUES ('ops_assistant', 'sequential', NULL, '', NULL, NULL, '{}');
 INSERT OR IGNORE INTO agent_subagents (agent_id, subagent_id) VALUES
     ('triage_agent', 'diagnose_agent'),
     ('triage_agent', 'rollback_agent');
+
+-- Grant triage_agent read-only access to get_service_status only (restart_service stays behind gate).
+INSERT OR IGNORE INTO agent_tools (agent_id, server_id, tool_name) VALUES
+    ('triage_agent', 'ops_mcp', 'get_service_status');
 
 DELETE FROM agent_children WHERE parent_id IN ('gate', 'ops_assistant');
 INSERT INTO agent_children (parent_id, position, child_id, condition) VALUES

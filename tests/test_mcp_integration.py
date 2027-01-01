@@ -1,194 +1,255 @@
-"""End-to-end tests for SQL MCP discovery, pooled runtime execution, CLI, and views."""
+"""End-to-end tests for pure-SQL Streamable HTTP MCP over loopback HTTP, views, and CLI."""
 
 import json
-import os
-import sys
-from contextlib import closing
+import threading
+import uuid
+from collections.abc import Generator
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 from helpers import llm_http_ok
 
+from agent_sql.handlers.http import HttpPostHandler
 from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import open_db
-from agent_sql.host.discover import discover_mcp_tools
 from agent_sql.host.runner import run_agent
 
-_MCP_SERVER_SCRIPT = r"""
-import json, os, sys
-
-TOOLS = [
-    {
-        "name": "get_pid",
-        "description": "Return server PID",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
+_TOOLS = [
     {
         "name": "double",
         "description": "Double an integer",
         "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}},
     },
     {
+        "name": "echo_sess",
+        "description": "Return active session id and auth presence",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "maybe_fail",
         "description": "Fail when requested",
         "inputSchema": {"type": "object", "properties": {"fail": {"type": "boolean"}}},
     },
+    {
+        "name": "sse_ok",
+        "description": "Reply via multi-frame SSE",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
-for raw in sys.stdin:
-    if not raw.strip():
-        continue
-    msg = json.loads(raw)
-    meth, mid = msg.get("method"), msg.get("id")
-    if meth == "notifications/initialized":
-        continue
-    if meth == "initialize":
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26"}}
-    elif meth == "tools/list":
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
-    elif meth == "tools/call":
-        p = msg.get("params") or {}
-        name, args = p.get("name"), p.get("arguments") or {}
-        if name == "get_pid":
-            res = {"structuredContent": {"pid": os.getpid()}}
-        elif name == "double":
-            res = {"structuredContent": args["n"] * 2}
-        elif name == "maybe_fail" and args.get("fail"):
-            res = {"isError": True, "content": [{"type": "text", "text": "boom"}]}
-        elif name == "maybe_fail":
-            res = {"content": [{"type": "text", "text": "recovered"}]}
-        else:
-            res = {"isError": True, "content": [{"type": "text", "text": f"unknown: {name}"}]}
-        resp = {"jsonrpc": "2.0", "id": mid, "result": res}
-    else:
-        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "nope"}}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"""
 
+@contextmanager
+def _streamable_mcp_server(expected_token: str) -> Generator[tuple[str, list[str]], None, None]:
+    sessions: set[str] = set()
+    lock = threading.Lock()
+    methods_seen: list[str] = []
 
-@pytest.fixture
-def mcp_db(tmp_path: Path) -> Path:
-    script = tmp_path / "srv.py"
-    script.write_text(_MCP_SERVER_SCRIPT, encoding="utf-8")
-    db_path = tmp_path / "mcp.db"
-    cfg = json.dumps({"command": [sys.executable, str(script)], "timeout_s": 5})
-    with closing(open_db(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO models (id, model_name, base_url) VALUES ('m', 'stub', 'http://localhost')"
-        )
-        conn.execute("INSERT INTO tool_servers (id, kind, config) VALUES ('srv', 'mcp', ?)", (cfg,))
-        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a_llm', 'llm', 'm')")
-        conn.execute(
-            "INSERT INTO agents (id, kind, config) VALUES ('a_call', 'call', ?)",
-            (json.dumps({"tool": "double", "arguments": {"n": {"$ref": "$.n"}}}),),
-        )
-        conn.commit()
-    return db_path
+    class _Handler(BaseHTTPRequestHandler):
+        def _send_json(
+            self, code: int, payload: dict[str, Any], extra: dict[str, str] | None = None
+        ) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if extra:
+                for k, v in extra.items():
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
+        def do_POST(self) -> None:  # noqa: N802
+            if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                self._send_json(401, {"error": f"unauthorized {expected_token}"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(length).decode("utf-8"))
+            method, mid = msg.get("method"), msg.get("id")
+            with lock:
+                methods_seen.append(str(method))
 
-def test_cli_discover_and_error_handling(
-    mcp_db: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    rc = cli_main(["--db", str(mcp_db), "discover", "srv", "--agent", "a_llm", "--json"])
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["errors"] == {}
-    assert [t["name"] for t in payload["discovered"]] == ["get_pid", "double", "maybe_fail"]
-
-    # Re-discovering stays idempotent and binds remain unique.
-    with closing(open_db(mcp_db)) as conn:
-        res = discover_mcp_tools(conn, server_id="srv", agent_id="a_llm")
-        conn.commit()
-        assert len(res.discovered) == 3
-        bound = conn.execute(
-            "SELECT COUNT(*) FROM agent_tools WHERE agent_id = 'a_llm'"
-        ).fetchone()[0]
-        assert bound == 3
-        assert cli_main(["--db", str(mcp_db), "check"]) == 0
-        capsys.readouterr()
-
-    # Unknown server fails cleanly with exit code 1.
-    assert cli_main(["--db", str(mcp_db), "discover", "missing"]) == 1
-    assert "Unknown tool server" in capsys.readouterr().err
-
-    # Broken MCP server reports per-server error without crashing discovery.
-    bad_cfg = json.dumps({"command": [sys.executable, "-c", "import sys; sys.exit(2)"]})
-    with closing(open_db(mcp_db)) as conn:
-        conn.execute(
-            "INSERT INTO tool_servers (id, kind, config) VALUES ('bad_srv', 'mcp', ?)", (bad_cfg,)
-        )
-        conn.commit()
-    rc_bad = cli_main(["--db", str(mcp_db), "discover", "bad_srv", "--json"])
-    out_bad = json.loads(capsys.readouterr().out)
-    assert rc_bad == 1
-    assert out_bad["discovered"] == []
-    assert "bad_srv" in out_bad["errors"]
-
-
-def test_run_agent_mcp_pooling_parallel_recovery_and_trace(
-    mcp_db: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert cli_main(["--db", str(mcp_db), "discover", "srv", "--agent", "a_llm"]) == 0
-    capsys.readouterr()
-
-    # `call` step resolves $ref and runs against the real MCP server.
-    call_res = run_agent(mcp_db, agent_id="a_call", input_data={"n": 21})
-    assert call_res.status == "done"
-    assert call_res.result == 42
-
-    # `llm` step runs parallel MCP calls + isError recovery across two turns on one pooled PID.
-    turn = 0
-    observed_msgs: list[dict[str, Any]] = []
-
-    def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
-        nonlocal turn
-        turn += 1
-        observed_msgs.clear()
-        observed_msgs.extend(args["body"]["messages"])
-        if turn == 1:
-            return llm_http_ok(
-                None,
-                tool_calls=[
-                    {"id": "t1", "function": {"name": "get_pid", "arguments": "{}"}},
+            if method == "initialize":
+                sid = uuid.uuid4().hex
+                with lock:
+                    sessions.add(sid)
+                self._send_json(
+                    200,
                     {
-                        "id": "t2",
-                        "function": {"name": "maybe_fail", "arguments": '{"fail":true}'},
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}},
                     },
-                ],
+                    extra={"Mcp-Session-Id": sid},
+                )
+                return
+
+            sid = self.headers.get("Mcp-Session-Id")
+            with lock:
+                valid = sid is not None and sid in sessions
+            if not valid:
+                self._send_json(400, {"error": "invalid session"})
+                return
+
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "tools/list":
+                self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": _TOOLS}})
+                return
+            if method == "tools/call":
+                params = msg.get("params") or {}
+                name, args = params.get("name"), params.get("arguments") or {}
+                if name == "sse_ok":
+                    final_frame = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": mid,
+                            "result": {"structuredContent": {"sse": True}},
+                        }
+                    ).encode("utf-8")
+                    sse = (
+                        b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+                        b"data: " + final_frame + b"\n\n"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                if name == "double":
+                    res: dict[str, Any] = {"structuredContent": args["n"] * 2}
+                elif name == "echo_sess":
+                    res = {"structuredContent": {"sid": sid}}
+                elif name == "maybe_fail" and args.get("fail"):
+                    res = {"isError": True, "content": [{"type": "text", "text": "boom"}]}
+                else:
+                    res = {"content": [{"type": "text", "text": "recovered"}]}
+                self._send_json(200, {"jsonrpc": "2.0", "id": mid, "result": res})
+                return
+            self._send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"message": "nope"}})
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/mcp", methods_seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_run_agent_streamable_http_mcp_auth_sse_recovery_and_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = "mcp-secret-placeholder-99"  # noqa: S105
+    monkeypatch.setenv("TEST_MCP_TOKEN", secret)
+    db_path = tmp_path / "mcp.db"
+
+    with _streamable_mcp_server(secret) as (mcp_url, methods_seen):
+        cfg = json.dumps({"url": mcp_url, "auth_env": "TEST_MCP_TOKEN", "timeout_s": 5})
+        with closing(open_db(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO models (id, model_name, base_url) VALUES ('m', 'stub', 'http://local')"
             )
-        if turn == 2:
-            return llm_http_ok(
-                None,
-                tool_calls=[
-                    {"id": "t3", "function": {"name": "get_pid", "arguments": "{}"}},
-                ],
+            conn.execute(
+                "INSERT INTO tool_servers (id, kind, config) VALUES ('srv', 'mcp', ?)", (cfg,)
             )
-        return llm_http_ok("all good")
+            conn.execute("INSERT INTO agents (id, model_id) VALUES ('a_llm', 'm')")
+            conn.execute("INSERT INTO agent_tools VALUES ('a_llm', 'srv', NULL)")
+            conn.execute(
+                "INSERT INTO agents (id, kind, config) VALUES ('a_call', 'call', ?)",
+                (
+                    json.dumps(
+                        {"server": "srv", "tool": "double", "arguments": {"n": {"$ref": "$.n"}}}
+                    ),
+                ),
+            )
+            conn.commit()
+            assert conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
 
-    llm_res = run_agent(mcp_db, agent_id="a_llm", handlers={"http.post": fake_llm})
-    assert llm_res.status == "done"
-    assert llm_res.result == "all good"
+        # `call` step resolves $ref and runs against the live session-enforced MCP server.
+        call_res = run_agent(db_path, agent_id="a_call", input_data={"n": 21})
+        assert call_res.status == "done"
+        assert call_res.result == 42
 
-    tool_msgs = [m for m in observed_msgs if m["role"] == "tool"]
-    pid1 = json.loads(tool_msgs[0]["content"])["pid"]
-    err_payload = json.loads(tool_msgs[1]["content"])
-    pid2 = json.loads(tool_msgs[2]["content"])["pid"]
-    assert pid1 == pid2
-    assert err_payload == {"error": "boom"}
+        # `llm` step runs parallel tools/call, SSE unwrapping, isError recovery, and session reuse.
+        turn = 0
+        observed_msgs: list[dict[str, Any]] = []
 
-    # Pooled child process must be terminated once run_agent returns.
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid1, 0)
+        def fake_llm(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal turn
+            turn += 1
+            observed_msgs.clear()
+            observed_msgs.extend(args["body"]["messages"])
+            if turn == 1:
+                return llm_http_ok(
+                    None,
+                    tool_calls=[
+                        {"id": "t1", "function": {"name": "echo_sess", "arguments": "{}"}},
+                        {
+                            "id": "t2",
+                            "function": {"name": "maybe_fail", "arguments": '{"fail":true}'},
+                        },
+                        {"id": "t3", "function": {"name": "sse_ok", "arguments": "{}"}},
+                    ],
+                )
+            if turn == 2:
+                return llm_http_ok(
+                    None,
+                    tool_calls=[{"id": "t4", "function": {"name": "echo_sess", "arguments": "{}"}}],
+                )
+            return llm_http_ok("all good")
 
-    # Trace and summary reflect MCP calls cleanly.
-    assert cli_main(["--db", str(mcp_db), "trace", str(llm_res.run_id), "--json"]) == 0
+        live_http = HttpPostHandler()
+
+        def route_http(args: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(args.get("body"), dict) and "messages" in args["body"]:
+                return fake_llm(args)
+            return live_http(args)
+
+        llm_res = run_agent(db_path, agent_id="a_llm", handlers={"http.post": route_http})
+        assert llm_res.status == "done"
+        assert llm_res.result == "all good"
+
+        tool_msgs = [m for m in observed_msgs if m["role"] == "tool"]
+        sid1 = json.loads(tool_msgs[0]["content"])["sid"]
+        err_payload = json.loads(tool_msgs[1]["content"])
+        sse_payload = json.loads(tool_msgs[2]["content"])
+        sid2 = json.loads(tool_msgs[3]["content"])["sid"]
+        assert sid1 == sid2
+        assert err_payload == {"error": "boom"}
+        assert sse_payload == {"sse": True}
+        assert methods_seen.count("initialize") == 2
+
+    # Auth secret must never appear in `effects`, and views reflect MCP `http.post` calls.
+    with closing(open_db(db_path)) as conn:
+        for row in conn.execute("SELECT args, completion FROM effects").fetchall():
+            assert secret not in row["args"]
+            assert secret not in row["completion"]
+
+    assert cli_main(["--db", str(db_path), "trace", str(llm_res.run_id), "--json"]) == 0
     trace_out = json.loads(capsys.readouterr().out)
-    assert trace_out["summary"]["tool_calls"] == 3
+    assert trace_out["summary"]["tool_calls"] == 4
     summaries = [r["effect_summary"] for r in trace_out["timeline"] if r["effect_summary"]]
+    assert any("http.post(initialize) -> ok" in s for s in summaries)
+    assert any("http.post(notifications/initialized) -> ok" in s for s in summaries)
+    assert any("http.post(tools/list) -> ok" in s for s in summaries)
     assert any(
-        "mcp.call(get_pid) -> ok" in s and "mcp.call(maybe_fail) -> err" in s for s in summaries
+        "http.post(tools/call:echo_sess) -> ok" in s
+        and "http.post(tools/call:maybe_fail) -> ok" in s
+        and "http.post(tools/call:sse_ok) -> ok" in s
+        for s in summaries
     )
 
 
@@ -199,9 +260,9 @@ def test_run_agent_rejects_invalid_mcp_and_duplicate_tool_name(tmp_path: Path) -
             "INSERT INTO models (id, model_name, base_url) VALUES ('m', 'stub', 'http://localhost')"
         )
         conn.execute("INSERT INTO tool_servers (id, kind, config) VALUES ('bad_mcp', 'mcp', '{}')")
-        conn.execute("INSERT INTO tools (server_id, name) VALUES ('bad_mcp', 't')")
         conn.execute(
-            "INSERT INTO agents (id, kind, config) VALUES ('c_bad', 'call', '{\"tool\":\"t\"}')"
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('c_bad', 'call', '{\"server\":\"bad_mcp\",\"tool\":\"t\"}')"
         )
         conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('p1', 'python')")
         conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('p2', 'python')")
@@ -212,7 +273,7 @@ def test_run_agent_rejects_invalid_mcp_and_duplicate_tool_name(tmp_path: Path) -
         )
         conn.commit()
 
-    with pytest.raises(ValueError, match="mcp tool_server config.command"):
+    with pytest.raises(ValueError, match="mcp tool_server config.url"):
         run_agent(db_path, agent_id="c_bad")
     with pytest.raises(ValueError, match="duplicate tool name"):
         run_agent(db_path, agent_id="l_dup", handlers={"http.post": lambda _: llm_http_ok("ok")})

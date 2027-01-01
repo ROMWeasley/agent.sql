@@ -487,6 +487,26 @@ WHERE a.kind = 'call'
             OR t.server_id = (a.config ->> '$.server')
         )
   )
+  AND NOT (
+      json_type(a.config, '$.server') = 'text'
+      AND EXISTS (
+          SELECT 1
+          FROM tool_servers AS ts
+          WHERE ts.id = (a.config ->> '$.server')
+            AND ts.kind = 'mcp'
+      )
+  )
+  AND NOT (
+      json_type(a.config, '$.server') IS NULL
+      AND EXISTS (
+          SELECT 1
+          FROM agent_tools AS at_mcp
+          JOIN tool_servers AS ts_mcp ON ts_mcp.id = at_mcp.server_id
+          WHERE at_mcp.agent_id = a.id
+            AND ts_mcp.kind = 'mcp'
+            AND (at_mcp.tool_name IS NULL OR at_mcp.tool_name = (a.config ->> '$.tool'))
+      )
+  )
 
 UNION ALL
 
@@ -503,28 +523,55 @@ WHERE a.kind = 'call'
   AND json_type(a.config, '$.server') IS NULL
   AND (
       (
-          SELECT COUNT(DISTINCT at_m.server_id)
-          FROM agent_tools AS at_m
-          JOIN tools AS t_m
-            ON t_m.server_id = at_m.server_id
-           AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
-          WHERE at_m.agent_id = a.id
-            AND t_m.name = (a.config ->> '$.tool')
+          SELECT COUNT(DISTINCT m.server_id)
+          FROM (
+              SELECT at_m.server_id
+              FROM agent_tools AS at_m
+              JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
+              JOIN tools AS t_m
+                ON t_m.server_id = at_m.server_id
+               AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+              WHERE at_m.agent_id = a.id
+                AND ts_m.kind != 'mcp'
+                AND t_m.name = (a.config ->> '$.tool')
+              UNION ALL
+              SELECT at_m.server_id
+              FROM agent_tools AS at_m
+              JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
+              WHERE at_m.agent_id = a.id
+                AND ts_m.kind = 'mcp'
+                AND at_m.tool_name = (a.config ->> '$.tool')
+          ) AS m
       ) > 1
       OR (
           NOT EXISTS (
               SELECT 1
               FROM agent_tools AS at_m
-              JOIN tools AS t_m
-                ON t_m.server_id = at_m.server_id
-               AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+              JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
               WHERE at_m.agent_id = a.id
-                AND t_m.name = (a.config ->> '$.tool')
+                AND (
+                    (
+                        ts_m.kind != 'mcp'
+                        AND EXISTS (
+                            SELECT 1
+                            FROM tools AS t_m
+                            WHERE t_m.server_id = at_m.server_id
+                              AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+                              AND t_m.name = (a.config ->> '$.tool')
+                        )
+                    )
+                    OR (
+                        ts_m.kind = 'mcp'
+                        AND (at_m.tool_name IS NULL OR at_m.tool_name = (a.config ->> '$.tool'))
+                    )
+                )
           )
           AND (
               SELECT COUNT(*)
               FROM tools AS t2
-              WHERE t2.name = (a.config ->> '$.tool')
+              JOIN tool_servers AS ts2 ON ts2.id = t2.server_id
+              WHERE ts2.kind != 'mcp'
+                AND t2.name = (a.config ->> '$.tool')
           ) > 1
       )
   )
@@ -917,23 +964,22 @@ UNION ALL
 SELECT
     'mcp_server_invalid_config' AS kind,
     ts.id AS entity_id,
-    'mcp tool_server config.command must be a non-empty array of non-empty strings' AS message
+    'mcp tool_server config.url must be a valid http(s) URL without whitespace' AS message
 FROM tool_servers AS ts
 WHERE ts.kind = 'mcp'
   AND (
       json_type(ts.config) != 'object'
-      OR COALESCE(json_type(ts.config, '$.command'), '') != 'array'
-      OR json_array_length(
-          CASE WHEN json_type(ts.config, '$.command') = 'array' THEN ts.config -> '$.command' ELSE '[]' END
-      ) = 0
-      OR EXISTS (
-          SELECT 1
-          FROM json_each(
-              CASE WHEN json_type(ts.config, '$.command') = 'array' THEN ts.config -> '$.command' ELSE '[]' END
-          ) AS elem
-          WHERE elem.type != 'text'
-             OR elem.value = ''
+      OR COALESCE(json_type(ts.config, '$.url'), '') != 'text'
+      OR NOT (
+          (ts.config ->> '$.url') GLOB 'http://?*'
+          OR (ts.config ->> '$.url') GLOB 'https://?*'
       )
+      OR (ts.config ->> '$.url') GLOB 'http:///*'
+      OR (ts.config ->> '$.url') GLOB 'https:///*'
+      OR INSTR(ts.config ->> '$.url', ' ') > 0
+      OR INSTR(ts.config ->> '$.url', CHAR(9)) > 0
+      OR INSTR(ts.config ->> '$.url', CHAR(10)) > 0
+      OR INSTR(ts.config ->> '$.url', CHAR(13)) > 0
   )
 
 UNION ALL
@@ -941,14 +987,16 @@ UNION ALL
 SELECT
     'mcp_server_invalid_config' AS kind,
     ts.id AS entity_id,
-    'mcp tool_server config.cwd must be a non-empty string' AS message
+    'mcp tool_server config.auth_env must be an uppercase env var name' AS message
 FROM tool_servers AS ts
 WHERE ts.kind = 'mcp'
   AND json_type(ts.config) = 'object'
-  AND json_type(ts.config, '$.cwd') IS NOT NULL
+  AND json_type(ts.config, '$.auth_env') IS NOT NULL
   AND (
-      json_type(ts.config, '$.cwd') != 'text'
-      OR (ts.config ->> '$.cwd') = ''
+      json_type(ts.config, '$.auth_env') != 'text'
+      OR (ts.config ->> '$.auth_env') = ''
+      OR (ts.config ->> '$.auth_env') NOT GLOB '[A-Z_]*'
+      OR (ts.config ->> '$.auth_env') GLOB '*[^A-Z0-9_]*'
   )
 
 UNION ALL
@@ -956,22 +1004,25 @@ UNION ALL
 SELECT
     'mcp_server_invalid_config' AS kind,
     ts.id AS entity_id,
-    'mcp tool_server config.env_vars must be an array of uppercase env var names' AS message
+    'mcp tool_server config.headers must map non-empty strings (no Authorization or CR/LF) to strings' AS message
 FROM tool_servers AS ts
 WHERE ts.kind = 'mcp'
   AND json_type(ts.config) = 'object'
-  AND json_type(ts.config, '$.env_vars') IS NOT NULL
+  AND json_type(ts.config, '$.headers') IS NOT NULL
   AND (
-      json_type(ts.config, '$.env_vars') != 'array'
+      json_type(ts.config, '$.headers') != 'object'
       OR EXISTS (
           SELECT 1
           FROM json_each(
-              CASE WHEN json_type(ts.config, '$.env_vars') = 'array' THEN ts.config -> '$.env_vars' ELSE '[]' END
-          ) AS elem
-          WHERE elem.type != 'text'
-             OR elem.value = ''
-             OR elem.value NOT GLOB '[A-Z_]*'
-             OR elem.value GLOB '*[^A-Z0-9_]*'
+              CASE WHEN json_type(ts.config, '$.headers') = 'object' THEN ts.config -> '$.headers' ELSE '{}' END
+          ) AS h
+          WHERE h.key = ''
+             OR h.type != 'text'
+             OR LOWER(h.key) = 'authorization'
+             OR INSTR(h.key, CHAR(10)) > 0
+             OR INSTR(h.key, CHAR(13)) > 0
+             OR INSTR(h.value, CHAR(10)) > 0
+             OR INSTR(h.value, CHAR(13)) > 0
       )
   )
 
@@ -994,16 +1045,29 @@ UNION ALL
 
 SELECT
     'llm_duplicate_tool_name' AS kind,
-    a.id AS entity_id,
-    'llm agent binds duplicate tool name across multiple servers: ' || t.name AS message
-FROM agents AS a
-JOIN agent_tools AS at ON at.agent_id = a.id
-JOIN tools AS t
-  ON t.server_id = at.server_id
- AND (at.tool_name IS NULL OR at.tool_name = t.name)
-WHERE a.kind = 'llm'
-GROUP BY a.id, t.name
-HAVING COUNT(DISTINCT t.server_id) > 1
+    dup.agent_id AS entity_id,
+    'llm agent binds duplicate tool name across multiple servers: ' || dup.tool_name AS message
+FROM (
+    SELECT a.id AS agent_id, t.name AS tool_name, at.server_id AS server_id
+    FROM agents AS a
+    JOIN agent_tools AS at ON at.agent_id = a.id
+    JOIN tool_servers AS ts ON ts.id = at.server_id
+    JOIN tools AS t
+      ON t.server_id = at.server_id
+     AND (at.tool_name IS NULL OR at.tool_name = t.name)
+    WHERE a.kind = 'llm'
+      AND ts.kind != 'mcp'
+    UNION ALL
+    SELECT a.id AS agent_id, at.tool_name AS tool_name, at.server_id AS server_id
+    FROM agents AS a
+    JOIN agent_tools AS at ON at.agent_id = a.id
+    JOIN tool_servers AS ts ON ts.id = at.server_id
+    WHERE a.kind = 'llm'
+      AND ts.kind = 'mcp'
+      AND at.tool_name IS NOT NULL
+) AS dup
+GROUP BY dup.agent_id, dup.tool_name
+HAVING COUNT(DISTINCT dup.server_id) > 1
 
 UNION ALL
 
@@ -1059,11 +1123,16 @@ JOIN agent_subagents AS asub ON asub.agent_id = a.id
 WHERE EXISTS (
     SELECT 1
     FROM agent_tools AS at
-    JOIN tools AS t
-      ON t.server_id = at.server_id
+    JOIN tool_servers AS ts ON ts.id = at.server_id
+    LEFT JOIN tools AS t
+      ON ts.kind != 'mcp'
+     AND t.server_id = at.server_id
      AND (at.tool_name IS NULL OR at.tool_name = t.name)
     WHERE at.agent_id = a.id
-      AND t.name = asub.subagent_id
+      AND (
+          (ts.kind != 'mcp' AND t.name = asub.subagent_id)
+          OR (ts.kind = 'mcp' AND at.tool_name = asub.subagent_id)
+      )
 )
 
 UNION ALL
@@ -1346,18 +1415,27 @@ JOIN definition_errors AS de
               SELECT 1
               FROM reachable AS r
               JOIN agents AS a ON a.id = r.agent_id
-              JOIN tools AS t
-                ON a.kind = 'call'
-               AND json_type(a.config) = 'object'
-               AND json_type(a.config, '$.op') IS NULL
-               AND json_type(a.config, '$.tool') = 'text'
-               AND t.name = (a.config ->> '$.tool')
-               AND (
-                   json_type(a.config, '$.server') IS NULL
-                   OR t.server_id = (a.config ->> '$.server')
-               )
               WHERE r.root_agent_id = root.id
-                AND t.server_id = de.entity_id
+                AND a.kind = 'call'
+                AND json_type(a.config) = 'object'
+                AND json_type(a.config, '$.op') IS NULL
+                AND json_type(a.config, '$.tool') = 'text'
+                AND (
+                    (
+                        json_type(a.config, '$.server') = 'text'
+                        AND (a.config ->> '$.server') = de.entity_id
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM tools AS t
+                        WHERE t.server_id = de.entity_id
+                          AND t.name = (a.config ->> '$.tool')
+                          AND (
+                              json_type(a.config, '$.server') IS NULL
+                              OR t.server_id = (a.config ->> '$.server')
+                          )
+                    )
+                )
           )
       )
   );

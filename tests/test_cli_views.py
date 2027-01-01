@@ -461,7 +461,7 @@ def test_schema_v4_tables_and_constraints() -> None:
         # while still enforcing identifier safety and flagging unknown python/sql tools.
         conn.execute(
             "INSERT INTO tool_servers (id, kind, config)"
-            " VALUES ('mcp_srv', 'mcp', '{\"command\":[\"py\",\"s.py\"]}')"
+            " VALUES ('mcp_srv', 'mcp', '{\"url\":\"http://mcp.local/mcp\"}')"
         )
         conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('py_srv', 'python')")
         conn.execute(

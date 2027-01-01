@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
-import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -16,19 +15,21 @@ from agent_sql import open_db, run_agent
 from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import split_sql_statements
-from agent_sql.host.discover import discover_mcp_tools
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES_DIR = REPO_ROOT / "examples"
 
 
-def _load_mock_llm() -> Any:
-    path = EXAMPLES_DIR / "mock_llm.py"
-    spec = importlib.util.spec_from_file_location("agent_sql_example_mock_llm", path)
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_mock_llm() -> Any:
+    return _load_module("agent_sql_example_mock_llm", EXAMPLES_DIR / "mock_llm.py")
 
 
 def _load_sql_file(conn: sqlite3.Connection, path: Path) -> None:
@@ -224,9 +225,9 @@ def test_demo_04_mcp_subagents_and_human(
     demo_dir = EXAMPLES_DIR / "04_mcp_and_subagents"
     db_path = tmp_path / f"demo04_{answer}.db"
     emitted: list[str] = []
-    mcp_cfg = json.dumps({"command": [sys.executable, str(demo_dir / "mcp_server.py")]})
+    demo_mcp = _load_module("agent_sql_example_ops_mcp", demo_dir / "mcp_server.py")
 
-    with mock_llm.start_mock_server() as base_url:
+    with mock_llm.start_mock_server() as base_url, demo_mcp.start_mcp_server() as mcp_url:
         with closing(open_db(db_path)) as conn:
             _load_sql_file(conn, EXAMPLES_DIR / "models_mock.sql")
             conn.execute(
@@ -234,19 +235,12 @@ def test_demo_04_mcp_subagents_and_human(
                 (base_url,),
             )
             _load_sql_file(conn, demo_dir / "workflow.sql")
-            conn.execute("UPDATE tool_servers SET config = ? WHERE id = 'ops_mcp'", (mcp_cfg,))
-            discovered = discover_mcp_tools(conn, server_id="ops_mcp")
             conn.execute(
-                "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
-                " VALUES ('triage_agent', 'ops_mcp', 'get_service_status')"
-                " ON CONFLICT DO NOTHING"
+                "UPDATE tool_servers SET config = ? WHERE id = 'ops_mcp'",
+                (json.dumps({"url": mcp_url, "timeout_s": 10}),),
             )
             conn.commit()
-            assert not discovered.errors
-            assert {name for _, name in discovered.discovered} == {
-                "get_service_status",
-                "restart_service",
-            }
+            assert conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0] == 0
             assert conn.execute("SELECT COUNT(*) FROM definition_errors").fetchone()[0] == 0
 
         outcome = run_agent(
@@ -265,8 +259,9 @@ def test_demo_04_mcp_subagents_and_human(
         mcp_calls = {
             name: ok
             for name, ok in conn.execute(
-                "SELECT json_extract(args, '$.name'), json_extract(completion, '$.ok')"
-                " FROM effects WHERE run_id = ? AND op = 'mcp.call'",
+                "SELECT json_extract(args, '$.body.params.name'), json_extract(completion, '$.ok')"
+                " FROM effects WHERE run_id = ? AND op = 'http.post'"
+                "   AND json_extract(args, '$.body.method') = 'tools/call'",
                 (outcome.run_id,),
             ).fetchall()
         }

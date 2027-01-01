@@ -243,7 +243,33 @@ def test_zero_sys_calls_across_python_sql_mcp_and_subagents() -> None:
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for eff in effects:
-            if eff["op"] == "http.post":
+            body = eff["args"].get("body") or {}
+            method = body.get("method")
+            if method == "initialize":
+                out[eff["id"]] = {
+                    "ok": True,
+                    "value": {
+                        "status": 200,
+                        "headers": {},
+                        "body": {"jsonrpc": "2.0", "id": body.get("id"), "result": {}},
+                    },
+                }
+            elif method == "notifications/initialized":
+                out[eff["id"]] = {"ok": True, "value": {"status": 202, "headers": {}, "body": None}}
+            elif method == "tools/list":
+                out[eff["id"]] = {
+                    "ok": True,
+                    "value": {
+                        "status": 200,
+                        "headers": {},
+                        "body": {
+                            "jsonrpc": "2.0",
+                            "id": body.get("id"),
+                            "result": {"tools": [{"name": "mcp_fn", "inputSchema": schema}]},
+                        },
+                    },
+                }
+            elif eff["op"] == "http.post" and "messages" in body:
                 out[eff["id"]] = (
                     llm_http_ok(
                         None,
@@ -278,7 +304,7 @@ def test_zero_sys_calls_across_python_sql_mcp_and_subagents() -> None:
                 )
                 tool_calls_seen.append("llm")
             else:
-                tool_calls_seen.append(eff["op"])
+                tool_calls_seen.append(method or eff["op"])
                 out[eff["id"]] = {"ok": True, "value": "should-not-run"}
         return out
 
@@ -286,13 +312,9 @@ def test_zero_sys_calls_across_python_sql_mcp_and_subagents() -> None:
         seed_model(conn, "m")
         registry.sync_to_db(conn)
         _seed_tool(conn, "obs", "sql", "sql_fn", schema, body="SELECT :n AS n")
-        _seed_tool(
-            conn,
-            "srv",
-            "mcp",
-            "mcp_fn",
-            schema,
-            config={"command": ["python3", "x.py"]},
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://mcp.local/mcp\"}')"
         )
         conn.execute(
             "INSERT INTO agents (id, kind, model_id, input_schema) VALUES"

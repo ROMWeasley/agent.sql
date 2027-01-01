@@ -1,11 +1,11 @@
--- Single-query agent loop (v1: llm ReAct + subagents + call/human/io.emit + sequential/router/loop/parallel/map): every tick is one row in `world`.
+-- Single-query agent loop (llm ReAct + subagents + call/human/io.emit + sequential/router/loop/parallel/map + Streamable HTTP MCP): every tick is one row in `world`.
 --
 -- Pure read-only SELECT: `kernel.sql` never mutates tables itself; the host streams rows
 -- and writes `runs`, `effects`, and `trace` on a separate writer connection.
 -- Hot scheduling state (`tasks`, JSON text) is split from cold payloads (`contexts`, JSONB
 -- inside the CTE and converted to JSON text in the outer SELECT) so `sched` and `effect`
 -- ticks pass `contexts` through untouched.
--- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`, `call_step`, `step`, `fanout`) and batched
+-- Execution alternates between pure REDUCE ticks (`sched`, `llm_step`, `call_step`, `step`, `fanout`, `mcp_step`) and batched
 -- impure EFFECT ticks (`effect`, the sole place `sys()` is invoked). Each recursive
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
@@ -237,6 +237,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                            FROM json_each(t.value -> '$.waiting_on') AS dep
                            WHERE json_type(w.completions, '$.' || dep.value) IS NULL
                              AND COALESCE(w.tasks ->> ('$.' || dep.value || '.status'), '') NOT IN ('done', 'failed')
+                             AND NOT (
+                                 dep.value GLOB 'm_*'
+                                 AND COALESCE(w.contexts ->> ('$._mcp.' || SUBSTR(dep.value, 3) || '.status'), '') IN ('ready', 'failed')
+                             )
                        )
                        OR (
                            ta.kind IN ('parallel', 'map')
@@ -268,6 +272,20 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         LIMIT 1
     ))) AS pick
     LEFT JOIN agents AS a ON a.id = (w.tasks ->> ('$.' || pick.value || '.agent'))
+    JOIN json_each(json_array((
+        SELECT srv.key
+        FROM json_each(
+            CASE
+                WHEN json_type(w.contexts, '$._mcp') = 'object'
+                    THEN w.contexts -> '$._mcp'
+                ELSE '{}'
+            END
+        ) AS srv
+        WHERE (srv.value ->> '$.status') IN ('init_sent', 'initialized_sent', 'list_sent')
+          AND json_type(w.completions, '$.' || (srv.value ->> '$.effect_id')) IS NOT NULL
+        ORDER BY srv.key ASC
+        LIMIT 1
+    ))) AS mcp_ready_srv
     JOIN json_each(json_array(json_object(
         'world_bytes',
         LENGTH(CAST(w.tasks AS BLOB))
@@ -372,6 +390,11 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         'max_wall_ms', CAST(caps.value ->> '$.max_wall_ms' AS INTEGER)
                     )
                 )
+            WHEN mcp_ready_srv.value IS NOT NULL
+                THEN json_object('status', 'running', 'phase', 'mcp_step', 'active', 'm_' || mcp_ready_srv.value)
+            WHEN pick.value IS NOT NULL
+             AND COALESCE(w.tasks ->> ('$.' || pick.value || '.mode'), '') = 'mcp_wait'
+                THEN json_object('status', 'running', 'phase', 'mcp_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind = 'llm'
                 THEN json_object('status', 'running', 'phase', 'llm_step', 'active', pick.value)
             WHEN pick.value IS NOT NULL AND a.kind IN ('call', 'human')
@@ -391,22 +414,45 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (llm_step, chat ready): assign monotonic run-local e<seq> effect id and enqueue http.post.
+    -- REDUCE (llm_step, chat ready): lazily initialize bound Streamable HTTP MCP servers
+    -- into world.contexts._mcp, else assign monotonic run-local e<seq> and enqueue http.post.
     -- Builds the OpenAI-compatible /chat/completions payload in pure SQL; includes `tools` only
     -- when the agent has at least one bound tool, and passes `auth_env` (never secrets).
     SELECT
         w.tick + 1,
-        CASE WHEN cfg_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
+        CASE
+            WHEN early_err.value IS NOT NULL THEN w.seq
+            WHEN uninit_mcp.value IS NOT NULL THEN w.seq + 1
+            WHEN json_array_length(waiting_mcp_ids.value) > 0 THEN w.seq
+            WHEN post_mcp_err.value IS NOT NULL THEN w.seq
+            ELSE w.seq + 1
+        END,
         'running',
         'sched',
         NULL,
         CASE
-            WHEN cfg_err.value IS NOT NULL THEN
+            WHEN early_err.value IS NOT NULL THEN
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'failed',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', json_object('error', cfg_err.value)
+                    '$.' || w.active_task || '.result', json_object('error', early_err.value)
+                )
+            WHEN uninit_mcp.value IS NOT NULL AND more_uninit_mcp.value = 1 THEN
+                w.tasks
+            WHEN uninit_mcp.value IS NOT NULL OR json_array_length(waiting_mcp_ids.value) > 0 THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'waiting',
+                    '$.' || w.active_task || '.mode', 'mcp_wait',
+                    '$.' || w.active_task || '.waiting_on', json(waiting_mcp_ids.value)
+                )
+            WHEN post_mcp_err.value IS NOT NULL THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object('error', post_mcp_err.value)
                 )
             ELSE
                 json_set(
@@ -416,7 +462,39 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 )
         END,
         CASE
-            WHEN cfg_err.value IS NULL AND max_turns.value IS NOT NULL THEN
+            WHEN early_err.value IS NULL AND uninit_mcp.value IS NOT NULL THEN
+                CASE
+                    WHEN json_type(w.contexts, '$._mcp') = 'object' THEN
+                        jsonb_set(
+                            w.contexts,
+                            '$._mcp.' || (uninit_mcp.value ->> '$.id'),
+                            jsonb_object(
+                                'status', 'init_sent',
+                                'effect_id', 'e' || (w.seq + 1),
+                                'session_id', NULL,
+                                'tools', jsonb('[]')
+                            )
+                        )
+                    ELSE
+                        jsonb_set(
+                            w.contexts,
+                            '$._mcp',
+                            jsonb_object(
+                                uninit_mcp.value ->> '$.id',
+                                jsonb_object(
+                                    'status', 'init_sent',
+                                    'effect_id', 'e' || (w.seq + 1),
+                                    'session_id', NULL,
+                                    'tools', jsonb('[]')
+                                )
+                            )
+                        )
+                END
+            WHEN early_err.value IS NULL
+             AND uninit_mcp.value IS NULL
+             AND json_array_length(waiting_mcp_ids.value) = 0
+             AND post_mcp_err.value IS NULL
+             AND max_turns.value IS NOT NULL THEN
                 jsonb_set(
                     w.contexts,
                     '$.' || w.active_task || '.messages',
@@ -425,7 +503,29 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             ELSE w.contexts
         END,
         CASE
-            WHEN cfg_err.value IS NULL THEN
+            WHEN early_err.value IS NULL AND uninit_mcp.value IS NOT NULL THEN
+                json_insert(
+                    w.pending,
+                    '$[#]',
+                    CASE
+                        WHEN json_type(uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
+                         AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0 THEN json_object(
+                            'id', 'e' || (w.seq + 1),
+                            'op', 'http.post',
+                            'timeout_s', json(uninit_mcp.value -> '$.config.timeout_s'),
+                            'args', json(mcp_init_args.value)
+                        )
+                        ELSE json_object(
+                            'id', 'e' || (w.seq + 1),
+                            'op', 'http.post',
+                            'args', json(mcp_init_args.value)
+                        )
+                    END
+                )
+            WHEN early_err.value IS NULL
+             AND uninit_mcp.value IS NULL
+             AND json_array_length(waiting_mcp_ids.value) = 0
+             AND post_mcp_err.value IS NULL THEN
                 json_insert(
                     w.pending,
                     '$[#]',
@@ -505,6 +605,301 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END
     )) AS cfg_err
     JOIN json_each(json_array(
+        CASE
+            WHEN cfg_err.value IS NULL THEN (
+                SELECT CASE
+                        WHEN json_type(ts.config) != 'object'
+                          OR COALESCE(json_type(ts.config, '$.url'), '') != 'text'
+                          OR NOT (
+                              (ts.config ->> '$.url') GLOB 'http://?*'
+                              OR (ts.config ->> '$.url') GLOB 'https://?*'
+                          )
+                          OR (ts.config ->> '$.url') GLOB 'http:///*'
+                          OR (ts.config ->> '$.url') GLOB 'https:///*'
+                          OR INSTR(ts.config ->> '$.url', ' ') > 0
+                          OR INSTR(ts.config ->> '$.url', CHAR(9)) > 0
+                          OR INSTR(ts.config ->> '$.url', CHAR(10)) > 0
+                          OR INSTR(ts.config ->> '$.url', CHAR(13)) > 0
+                            THEN 'mcp tool_server ' || ts.id || ' config.url must be a valid http(s) URL without whitespace'
+                        WHEN json_type(ts.config, '$.auth_env') IS NOT NULL
+                         AND (
+                             json_type(ts.config, '$.auth_env') != 'text'
+                             OR (ts.config ->> '$.auth_env') = ''
+                             OR (ts.config ->> '$.auth_env') NOT GLOB '[A-Z_]*'
+                             OR (ts.config ->> '$.auth_env') GLOB '*[^A-Z0-9_]*'
+                         )
+                            THEN 'mcp tool_server ' || ts.id || ' config.auth_env must be an uppercase env var name'
+                        WHEN json_type(ts.config, '$.headers') IS NOT NULL
+                         AND (
+                             json_type(ts.config, '$.headers') != 'object'
+                             OR EXISTS (
+                                 SELECT 1
+                                 FROM json_each(
+                                     CASE WHEN json_type(ts.config, '$.headers') = 'object' THEN ts.config -> '$.headers' ELSE '{}' END
+                                 ) AS h
+                                 WHERE h.key = ''
+                                    OR h.type != 'text'
+                                    OR LOWER(h.key) = 'authorization'
+                                    OR INSTR(h.key, CHAR(10)) > 0
+                                    OR INSTR(h.key, CHAR(13)) > 0
+                                    OR INSTR(h.value, CHAR(10)) > 0
+                                    OR INSTR(h.value, CHAR(13)) > 0
+                             )
+                         )
+                            THEN 'mcp tool_server ' || ts.id || ' config.headers must map non-empty strings (no Authorization or CR/LF) to strings'
+                        WHEN json_type(ts.config, '$.timeout_s') IS NOT NULL
+                         AND (
+                             json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
+                             OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
+                         )
+                            THEN 'mcp tool_server ' || ts.id || ' config.timeout_s must be a positive number'
+                        WHEN COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'failed'
+                            THEN COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.error'), 'MCP server failed: ' || ts.id)
+                    END
+                FROM (
+                    SELECT DISTINCT ts_inner.id, ts_inner.config
+                    FROM agent_tools AS at_inner
+                    JOIN tool_servers AS ts_inner ON ts_inner.id = at_inner.server_id
+                    WHERE at_inner.agent_id = a.id
+                      AND ts_inner.kind = 'mcp'
+                ) AS ts
+                WHERE json_type(ts.config) != 'object'
+                   OR COALESCE(json_type(ts.config, '$.url'), '') != 'text'
+                   OR NOT ((ts.config ->> '$.url') GLOB 'http://?*' OR (ts.config ->> '$.url') GLOB 'https://?*')
+                   OR (ts.config ->> '$.url') GLOB 'http:///*'
+                   OR (ts.config ->> '$.url') GLOB 'https:///*'
+                   OR INSTR(ts.config ->> '$.url', ' ') > 0
+                   OR INSTR(ts.config ->> '$.url', CHAR(9)) > 0
+                   OR INSTR(ts.config ->> '$.url', CHAR(10)) > 0
+                   OR INSTR(ts.config ->> '$.url', CHAR(13)) > 0
+                   OR (
+                       json_type(ts.config, '$.auth_env') IS NOT NULL
+                       AND (
+                           json_type(ts.config, '$.auth_env') != 'text'
+                           OR (ts.config ->> '$.auth_env') = ''
+                           OR (ts.config ->> '$.auth_env') NOT GLOB '[A-Z_]*'
+                           OR (ts.config ->> '$.auth_env') GLOB '*[^A-Z0-9_]*'
+                       )
+                   )
+                   OR (
+                       json_type(ts.config, '$.headers') IS NOT NULL
+                       AND (
+                           json_type(ts.config, '$.headers') != 'object'
+                           OR EXISTS (
+                               SELECT 1
+                               FROM json_each(
+                                   CASE WHEN json_type(ts.config, '$.headers') = 'object' THEN ts.config -> '$.headers' ELSE '{}' END
+                               ) AS h
+                               WHERE h.key = ''
+                                  OR h.type != 'text'
+                                  OR LOWER(h.key) = 'authorization'
+                                  OR INSTR(h.key, CHAR(10)) > 0
+                                  OR INSTR(h.key, CHAR(13)) > 0
+                                  OR INSTR(h.value, CHAR(10)) > 0
+                                  OR INSTR(h.value, CHAR(13)) > 0
+                           )
+                       )
+                   )
+                   OR (
+                       json_type(ts.config, '$.timeout_s') IS NOT NULL
+                       AND (
+                           json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
+                           OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
+                       )
+                   )
+                   OR COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'failed'
+                ORDER BY ts.id ASC
+                LIMIT 1
+            )
+        END
+    )) AS mcp_err
+    JOIN json_each(json_array(COALESCE(cfg_err.value, mcp_err.value))) AS early_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN early_err.value IS NULL THEN (
+                SELECT json_object('id', ts.id, 'config', json(ts.config))
+                FROM (
+                    SELECT DISTINCT ts_inner.id, ts_inner.config
+                    FROM agent_tools AS at_inner
+                    JOIN tool_servers AS ts_inner ON ts_inner.id = at_inner.server_id
+                    WHERE at_inner.agent_id = a.id
+                      AND ts_inner.kind = 'mcp'
+                ) AS ts
+                WHERE COALESCE(json_type(w.contexts, '$._mcp.' || ts.id), '') = ''
+                ORDER BY ts.id ASC
+                LIMIT 1
+            )
+        END
+    )) AS uninit_mcp
+    JOIN json_each(json_array(
+        CASE
+            WHEN early_err.value IS NULL AND uninit_mcp.value IS NOT NULL THEN EXISTS (
+                SELECT 1
+                FROM agent_tools AS at_inner
+                JOIN tool_servers AS ts_inner ON ts_inner.id = at_inner.server_id
+                WHERE at_inner.agent_id = a.id
+                  AND ts_inner.kind = 'mcp'
+                  AND ts_inner.id != (uninit_mcp.value ->> '$.id')
+                  AND COALESCE(json_type(w.contexts, '$._mcp.' || ts_inner.id), '') = ''
+            )
+            ELSE 0
+        END
+    )) AS more_uninit_mcp
+    JOIN json_each(json_array(
+        CASE
+            WHEN early_err.value IS NULL THEN COALESCE((
+                SELECT json_group_array('m_' || sub.id ORDER BY sub.id ASC)
+                FROM (
+                    SELECT DISTINCT ts_inner.id
+                    FROM agent_tools AS at_inner
+                    JOIN tool_servers AS ts_inner ON ts_inner.id = at_inner.server_id
+                    WHERE at_inner.agent_id = a.id
+                      AND ts_inner.kind = 'mcp'
+                      AND COALESCE(w.contexts ->> ('$._mcp.' || ts_inner.id || '.status'), '') != 'ready'
+                ) AS sub
+            ), '[]')
+            ELSE '[]'
+        END
+    )) AS waiting_mcp_ids
+    JOIN json_each(json_array(
+        CASE
+            WHEN early_err.value IS NULL AND uninit_mcp.value IS NOT NULL THEN (
+                SELECT json_group_object(
+                    kv.k,
+                    CASE kv.t
+                        WHEN 'object'  THEN json(kv.v)
+                        WHEN 'array'   THEN json(kv.v)
+                        WHEN 'integer' THEN CAST(kv.v AS INTEGER)
+                        WHEN 'real'    THEN CAST(kv.v AS REAL)
+                        WHEN 'true'    THEN json('true')
+                        WHEN 'false'   THEN json('false')
+                        WHEN 'null'    THEN NULL
+                        ELSE kv.v
+                    END
+                )
+                FROM (
+                    SELECT 'url' AS k, 'text' AS t, uninit_mcp.value ->> '$.config.url' AS v
+                    UNION ALL
+                    SELECT 'headers', 'object', (
+                        SELECT json_group_object(hk.k, hk.v)
+                        FROM (
+                            SELECT h.key AS k, h.value AS v
+                            FROM json_each(
+                                CASE WHEN json_type(uninit_mcp.value, '$.config.headers') = 'object'
+                                     THEN uninit_mcp.value -> '$.config.headers' ELSE '{}' END
+                            ) AS h
+                            WHERE h.type = 'text'
+                            UNION ALL
+                            SELECT 'Accept', 'application/json, text/event-stream'
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(
+                                    CASE WHEN json_type(uninit_mcp.value, '$.config.headers') = 'object'
+                                         THEN uninit_mcp.value -> '$.config.headers' ELSE '{}' END
+                                ) AS h
+                                WHERE LOWER(h.key) = 'accept'
+                            )
+                        ) AS hk
+                    )
+                    UNION ALL
+                    SELECT 'body', 'object', json_object(
+                        'jsonrpc', '2.0',
+                        'id', w.seq + 1,
+                        'method', 'initialize',
+                        'params', json_object(
+                            'protocolVersion', '2025-03-26',
+                            'capabilities', json_object(),
+                            'clientInfo', json_object('name', 'agent.sql', 'version', '0.0.1')
+                        )
+                    )
+                    UNION ALL
+                    SELECT 'auth_env', 'text', uninit_mcp.value ->> '$.config.auth_env'
+                    WHERE json_type(uninit_mcp.value, '$.config.auth_env') = 'text'
+                    UNION ALL
+                    SELECT 'timeout_s', json_type(uninit_mcp.value, '$.config.timeout_s'), uninit_mcp.value ->> '$.config.timeout_s'
+                    WHERE json_type(uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
+                      AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                ) AS kv
+            )
+        END
+    )) AS mcp_init_args
+    JOIN json_each(json_array(
+        CASE
+            WHEN early_err.value IS NULL
+             AND uninit_mcp.value IS NULL
+             AND json_array_length(waiting_mcp_ids.value) = 0 THEN
+                COALESCE(
+                    (
+                        SELECT 'MCP server ' || at_m.server_id || ' does not expose bound tool: ' || at_m.tool_name
+                        FROM agent_tools AS at_m
+                        JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
+                        WHERE at_m.agent_id = a.id
+                          AND ts_m.kind = 'mcp'
+                          AND at_m.tool_name IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM json_each(
+                                  CASE WHEN json_type(w.contexts, '$._mcp.' || at_m.server_id || '.tools') = 'array'
+                                       THEN w.contexts -> ('$._mcp.' || at_m.server_id || '.tools') ELSE '[]' END
+                              ) AS mt
+                              WHERE (mt.value ->> '$.name') = at_m.tool_name
+                          )
+                        ORDER BY at_m.server_id ASC, at_m.tool_name ASC
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT 'llm agent binds duplicate tool name across multiple servers: ' || d.name
+                        FROM (
+                            SELECT t.name AS name, at_d.server_id AS server_id, 0 AS is_mcp
+                            FROM agent_tools AS at_d
+                            JOIN tool_servers AS ts_d ON ts_d.id = at_d.server_id
+                            JOIN tools AS t
+                              ON t.server_id = at_d.server_id
+                             AND (at_d.tool_name IS NULL OR at_d.tool_name = t.name)
+                            WHERE at_d.agent_id = a.id
+                              AND ts_d.kind != 'mcp'
+                            UNION ALL
+                            SELECT mt.value ->> '$.name' AS name, at_d.server_id AS server_id, 1 AS is_mcp
+                            FROM agent_tools AS at_d
+                            JOIN tool_servers AS ts_d ON ts_d.id = at_d.server_id
+                            JOIN json_each(
+                                CASE WHEN json_type(w.contexts, '$._mcp.' || at_d.server_id || '.tools') = 'array'
+                                     THEN w.contexts -> ('$._mcp.' || at_d.server_id || '.tools') ELSE '[]' END
+                            ) AS mt
+                            WHERE at_d.agent_id = a.id
+                              AND ts_d.kind = 'mcp'
+                              AND (at_d.tool_name IS NULL OR at_d.tool_name = (mt.value ->> '$.name'))
+                        ) AS d
+                        GROUP BY d.name
+                        HAVING COUNT(DISTINCT d.server_id) > 1
+                           AND MAX(d.is_mcp) = 1
+                        ORDER BY d.name ASC
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT 'agent binds both a tool and a sub-agent named: ' || asub_c.subagent_id
+                        FROM agent_subagents AS asub_c
+                        WHERE asub_c.agent_id = a.id
+                          AND EXISTS (
+                              SELECT 1
+                              FROM agent_tools AS at_c
+                              JOIN tool_servers AS ts_c ON ts_c.id = at_c.server_id
+                              JOIN json_each(
+                                  CASE WHEN json_type(w.contexts, '$._mcp.' || at_c.server_id || '.tools') = 'array'
+                                       THEN w.contexts -> ('$._mcp.' || at_c.server_id || '.tools') ELSE '[]' END
+                              ) AS mt_c
+                              WHERE at_c.agent_id = a.id
+                                AND ts_c.kind = 'mcp'
+                                AND (at_c.tool_name IS NULL OR at_c.tool_name = (mt_c.value ->> '$.name'))
+                                AND (mt_c.value ->> '$.name') = asub_c.subagent_id
+                          )
+                        ORDER BY asub_c.subagent_id ASC
+                        LIMIT 1
+                    )
+                )
+        END
+    )) AS post_mcp_err
+    JOIN json_each(json_array(
         COALESCE(
             CASE
                 WHEN json_type(a.config) = 'object'
@@ -527,7 +922,11 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     -- message whenever the cut lands on assistant to avoid system->assistant sequences.
     JOIN json_each(json_array(
         CASE
-            WHEN cfg_err.value IS NOT NULL OR max_turns.value IS NULL
+            WHEN early_err.value IS NOT NULL
+              OR uninit_mcp.value IS NOT NULL
+              OR json_array_length(waiting_mcp_ids.value) > 0
+              OR post_mcp_err.value IS NOT NULL
+              OR max_turns.value IS NULL
                 THEN json(w.contexts -> ('$.' || w.active_task || '.messages'))
             ELSE COALESCE((
                 SELECT json_group_array(json(elem_val) ORDER BY idx ASC)
@@ -608,10 +1007,36 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END AS priority,
                     t.server_id AS tie_key
                 FROM agent_tools AS at
+                JOIN tool_servers AS ts ON ts.id = at.server_id
                 JOIN tools AS t
                   ON t.server_id = at.server_id
                  AND (at.tool_name IS NULL OR at.tool_name = t.name)
                 WHERE at.agent_id = a.id
+                  AND ts.kind != 'mcp'
+                UNION ALL
+                SELECT
+                    mt.value ->> '$.name' AS name,
+                    COALESCE(mt.value ->> '$.description', '') AS description,
+                    CASE
+                        WHEN json_type(mt.value, '$.input_schema') = 'object'
+                            THEN mt.value -> '$.input_schema'
+                        ELSE '{"type":"object","properties":{}}'
+                    END AS input_schema,
+                    CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END AS priority,
+                    at.server_id AS tie_key
+                FROM agent_tools AS at
+                JOIN tool_servers AS ts ON ts.id = at.server_id
+                JOIN json_each(
+                    CASE
+                        WHEN json_type(w.contexts, '$._mcp.' || at.server_id || '.tools') = 'array'
+                            THEN w.contexts -> ('$._mcp.' || at.server_id || '.tools')
+                        ELSE '[]'
+                    END
+                ) AS mt
+                WHERE at.agent_id = a.id
+                  AND ts.kind = 'mcp'
+                  AND COALESCE(w.contexts ->> ('$._mcp.' || at.server_id || '.status'), '') = 'ready'
+                  AND (at.tool_name IS NULL OR at.tool_name = (mt.value ->> '$.name'))
                 UNION ALL
                 SELECT
                     sub.id AS name,
@@ -634,7 +1059,11 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     ), '[]'))) AS bound_tools
     JOIN json_each(json_array(
         CASE
-            WHEN cfg_err.value IS NULL AND m.id IS NOT NULL THEN (
+            WHEN early_err.value IS NULL
+             AND uninit_mcp.value IS NULL
+             AND json_array_length(waiting_mcp_ids.value) = 0
+             AND post_mcp_err.value IS NULL
+             AND m.id IS NOT NULL THEN (
                 SELECT json_group_object(
                     kv.k,
                     CASE kv.t
@@ -1177,6 +1606,12 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 jsonb_object(
                     'call_id', tc.value ->> '$.id',
                     'dep_id', dep_id.value,
+                    'is_mcp', CASE
+                        WHEN dep_id.value GLOB 'e*'
+                         AND (resolved.value ->> '$.server_kind') = 'mcp'
+                            THEN jsonb('true')
+                        ELSE jsonb('false')
+                    END,
                     'error', CASE
                         WHEN dep_id.value IS NOT NULL THEN NULL
                         WHEN resolved.value IS NOT NULL AND sub.id IS NOT NULL
@@ -1239,25 +1674,15 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                          AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN
                             json_object(
                                 'id', dep_id.value,
-                                'op', 'mcp.call',
+                                'op', 'http.post',
                                 'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
-                                'args', json_object(
-                                    'server', resolved.value ->> '$.server_id',
-                                    'name', resolved.value ->> '$.name',
-                                    'config', json(resolved.value -> '$.server_config'),
-                                    'arguments', json(parsed_args.value)
-                                )
+                                'args', json(mcp_call_args.value)
                             )
                         WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN
                             json_object(
                                 'id', dep_id.value,
-                                'op', 'mcp.call',
-                                'args', json_object(
-                                    'server', resolved.value ->> '$.server_id',
-                                    'name', resolved.value ->> '$.name',
-                                    'config', json(resolved.value -> '$.server_config'),
-                                    'arguments', json(parsed_args.value)
-                                )
+                                'op', 'http.post',
+                                'args', json(mcp_call_args.value)
                             )
                         ELSE
                             json_object(
@@ -1279,21 +1704,65 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(w.contexts -> ('$.' || w.active_task || '.tool_queue[0]'))) AS tc
     JOIN json_each(json_array((
         SELECT json_object(
-            'server_id', ts.id,
-            'server_kind', ts.kind,
-            'name', t.name,
-            'body', t.body,
-            'input_schema', json(t.input_schema),
-            'server_config', json(ts.config)
+            'server_id', cand.server_id,
+            'server_kind', cand.server_kind,
+            'name', cand.name,
+            'body', cand.body,
+            'input_schema', json(cand.input_schema),
+            'server_config', json(cand.server_config),
+            'session_id', cand.session_id
         )
-        FROM agent_tools AS at
-        JOIN tools AS t
-          ON t.server_id = at.server_id
-         AND (at.tool_name IS NULL OR at.tool_name = t.name)
-        JOIN tool_servers AS ts ON ts.id = t.server_id
-        WHERE at.agent_id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
-          AND t.name = (tc.value ->> '$.function.name')
-        ORDER BY CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END, ts.id ASC
+        FROM (
+            SELECT
+                ts.id AS server_id,
+                ts.kind AS server_kind,
+                t.name AS name,
+                t.body AS body,
+                t.input_schema AS input_schema,
+                ts.config AS server_config,
+                NULL AS session_id,
+                CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END AS priority
+            FROM agent_tools AS at
+            JOIN tool_servers AS ts ON ts.id = at.server_id
+            JOIN tools AS t
+              ON t.server_id = at.server_id
+             AND (at.tool_name IS NULL OR at.tool_name = t.name)
+            WHERE at.agent_id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+              AND ts.kind != 'mcp'
+              AND t.name = (tc.value ->> '$.function.name')
+            UNION ALL
+            SELECT
+                ts.id AS server_id,
+                ts.kind AS server_kind,
+                mt.value ->> '$.name' AS name,
+                NULL AS body,
+                CASE
+                    WHEN json_type(mt.value, '$.input_schema') = 'object'
+                        THEN mt.value -> '$.input_schema'
+                    ELSE '{"type":"object","properties":{}}'
+                END AS input_schema,
+                ts.config AS server_config,
+                CASE
+                    WHEN json_type(w.contexts, '$._mcp.' || ts.id || '.session_id') = 'text'
+                        THEN w.contexts ->> ('$._mcp.' || ts.id || '.session_id')
+                END AS session_id,
+                CASE WHEN at.tool_name IS NOT NULL THEN 0 ELSE 1 END AS priority
+            FROM agent_tools AS at
+            JOIN tool_servers AS ts ON ts.id = at.server_id
+            JOIN json_each(
+                CASE
+                    WHEN json_type(w.contexts, '$._mcp.' || ts.id || '.tools') = 'array'
+                        THEN w.contexts -> ('$._mcp.' || ts.id || '.tools')
+                    ELSE '[]'
+                END
+            ) AS mt
+            WHERE at.agent_id = (w.tasks ->> ('$.' || w.active_task || '.agent'))
+              AND ts.kind = 'mcp'
+              AND COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'ready'
+              AND (at.tool_name IS NULL OR at.tool_name = (mt.value ->> '$.name'))
+              AND (mt.value ->> '$.name') = (tc.value ->> '$.function.name')
+        ) AS cand
+        ORDER BY cand.priority ASC, cand.server_id ASC
         LIMIT 1
     ))) AS resolved
     LEFT JOIN agent_subagents AS asub
@@ -1739,6 +2208,78 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS dep_id
     JOIN json_each(json_array(
         CASE
+            WHEN dep_id.value GLOB 'e*'
+             AND (resolved.value ->> '$.server_kind') = 'mcp' THEN (
+                SELECT json_group_object(
+                    kv.k,
+                    CASE kv.t
+                        WHEN 'object'  THEN json(kv.v)
+                        WHEN 'array'   THEN json(kv.v)
+                        WHEN 'integer' THEN CAST(kv.v AS INTEGER)
+                        WHEN 'real'    THEN CAST(kv.v AS REAL)
+                        WHEN 'true'    THEN json('true')
+                        WHEN 'false'   THEN json('false')
+                        WHEN 'null'    THEN NULL
+                        ELSE kv.v
+                    END
+                )
+                FROM (
+                    SELECT 'url' AS k, 'text' AS t, resolved.value ->> '$.server_config.url' AS v
+                    UNION ALL
+                    SELECT 'headers', 'object', (
+                        SELECT json_group_object(hk.k, hk.v)
+                        FROM (
+                            SELECT h.key AS k, h.value AS v
+                            FROM json_each(
+                                CASE WHEN json_type(resolved.value, '$.server_config.headers') = 'object'
+                                     THEN resolved.value -> '$.server_config.headers' ELSE '{}' END
+                            ) AS h
+                            WHERE h.type = 'text'
+                              AND NOT (
+                                  json_type(resolved.value, '$.session_id') = 'text'
+                                  AND LOWER(h.key) = 'mcp-session-id'
+                              )
+                            UNION ALL
+                            SELECT 'Accept', 'application/json, text/event-stream'
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(
+                                    CASE WHEN json_type(resolved.value, '$.server_config.headers') = 'object'
+                                         THEN resolved.value -> '$.server_config.headers' ELSE '{}' END
+                                ) AS h
+                                WHERE LOWER(h.key) = 'accept'
+                            )
+                            UNION ALL
+                            SELECT 'Mcp-Session-Id', resolved.value ->> '$.session_id'
+                            WHERE json_type(resolved.value, '$.session_id') = 'text'
+                        ) AS hk
+                    )
+                    UNION ALL
+                    SELECT 'body', 'object', json_object(
+                        'jsonrpc', '2.0',
+                        'id', w.seq + 1,
+                        'method', 'tools/call',
+                        'params', json_object(
+                            'name', resolved.value ->> '$.name',
+                            'arguments', json(parsed_args.value)
+                        )
+                    )
+                    UNION ALL
+                    SELECT 'auth_env', 'text', resolved.value ->> '$.server_config.auth_env'
+                    WHERE json_type(resolved.value, '$.server_config.auth_env') = 'text'
+                    UNION ALL
+                    SELECT
+                        'timeout_s',
+                        json_type(resolved.value, '$.server_config.timeout_s'),
+                        resolved.value ->> '$.server_config.timeout_s'
+                    WHERE json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
+                      AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0
+                ) AS kv
+            )
+        END
+    )) AS mcp_call_args
+    JOIN json_each(json_array(
+        CASE
             WHEN dep_id.value GLOB 't*' AND sub.kind = 'llm' AND sub.instruction != '' THEN
                 CASE
                     WHEN INSTR(sub.instruction, '{') = 0 THEN sub.instruction
@@ -1896,6 +2437,48 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(json_array_length(w.contexts, '$.' || w.active_task || '.inflight_calls') > 1)) AS more
     JOIN json_each(json_array(
         CASE
+            WHEN (item.value ->> '$.dep_id') GLOB 'e*'
+             AND COALESCE(json_type(item.value, '$.is_mcp'), '') = 'true'
+             AND json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.ok') = 'true'
+            THEN COALESCE(
+                CASE
+                    WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.value.events') = 'array'
+                    THEN (
+                        SELECT json(ev.value)
+                        FROM json_each(w.completions -> ('$.' || (item.value ->> '$.dep_id') || '.value.events')) AS ev
+                        WHERE ev.type = 'object'
+                          AND (
+                              json_type(ev.value, '$.result') IS NOT NULL
+                              OR json_type(ev.value, '$.error') IS NOT NULL
+                          )
+                        ORDER BY CAST(ev.key AS INTEGER) DESC
+                        LIMIT 1
+                    )
+                END,
+                w.completions -> ('$.' || (item.value ->> '$.dep_id') || '.value.body')
+            )
+        END
+    )) AS mcp_rpc
+    JOIN json_each(json_array(
+        CASE
+            WHEN COALESCE(json_type(mcp_rpc.value, '$.result.content'), '') = 'array'
+             AND json_array_length(mcp_rpc.value -> '$.result.content') > 0
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM json_each(mcp_rpc.value -> '$.result.content') AS cb
+                 WHERE cb.type != 'object'
+                    OR COALESCE(json_type(cb.value, '$.type'), '') != 'text'
+                    OR (cb.value ->> '$.type') != 'text'
+                    OR COALESCE(json_type(cb.value, '$.text'), '') != 'text'
+             )
+            THEN (
+                SELECT group_concat(cb.value ->> '$.text', CHAR(10) ORDER BY CAST(cb.key AS INTEGER) ASC)
+                FROM json_each(mcp_rpc.value -> '$.result.content') AS cb
+            )
+        END
+    )) AS mcp_text
+    JOIN json_each(json_array(
+        CASE
             WHEN (item.value ->> '$.dep_id') IS NULL THEN
                 '' || json_object('error', COALESCE(item.value ->> '$.error', 'tool call rejected'))
             WHEN (item.value ->> '$.dep_id') GLOB 't*' THEN
@@ -1913,6 +2496,51 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         'error',
                         COALESCE(w.tasks ->> ('$.' || (item.value ->> '$.dep_id') || '.result'), 'subagent failed')
                     )
+                END
+            WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.ok') = 'true'
+             AND COALESCE(json_type(item.value, '$.is_mcp'), '') = 'true' THEN
+                CASE
+                    WHEN COALESCE(json_type(mcp_rpc.value), '') != 'object'
+                        THEN '' || json_object('error', 'Invalid JSON-RPC response from MCP server')
+                    WHEN json_type(mcp_rpc.value, '$.error') IS NOT NULL
+                     AND json_type(mcp_rpc.value, '$.error') != 'null'
+                        THEN '' || json_object(
+                            'error',
+                            'MCP error: ' || CASE
+                                WHEN json_type(mcp_rpc.value, '$.error') = 'object'
+                                 AND json_type(mcp_rpc.value, '$.error.message') = 'text'
+                                    THEN mcp_rpc.value ->> '$.error.message'
+                                WHEN json_type(mcp_rpc.value, '$.error') = 'text'
+                                    THEN mcp_rpc.value ->> '$.error'
+                                ELSE '' || (mcp_rpc.value -> '$.error')
+                            END
+                        )
+                    WHEN COALESCE(json_type(mcp_rpc.value, '$.result'), '') != 'object'
+                        THEN '' || json_object('error', 'MCP tools/call result must be a JSON object')
+                    WHEN COALESCE(json_type(mcp_rpc.value, '$.result.isError'), '') = 'true'
+                        THEN '' || json_object(
+                            'error',
+                            COALESCE(
+                                mcp_text.value,
+                                CASE
+                                    WHEN json_type(mcp_rpc.value, '$.result.content') IS NOT NULL
+                                        THEN '' || (mcp_rpc.value -> '$.result.content')
+                                    ELSE '' || (mcp_rpc.value -> '$.result')
+                                END
+                            )
+                        )
+                    WHEN json_type(mcp_rpc.value, '$.result.structuredContent') IS NOT NULL
+                     AND json_type(mcp_rpc.value, '$.result.structuredContent') != 'null'
+                        THEN CASE
+                            WHEN json_type(mcp_rpc.value, '$.result.structuredContent') = 'text'
+                                THEN mcp_rpc.value ->> '$.result.structuredContent'
+                            ELSE '' || (mcp_rpc.value -> '$.result.structuredContent')
+                        END
+                    WHEN mcp_text.value IS NOT NULL
+                        THEN mcp_text.value
+                    WHEN json_type(mcp_rpc.value, '$.result.content') = 'array'
+                        THEN '' || (mcp_rpc.value -> '$.result.content')
+                    ELSE '' || (mcp_rpc.value -> '$.result')
                 END
             WHEN json_type(w.completions, '$.' || (item.value ->> '$.dep_id') || '.ok') = 'true' THEN
                 CASE
@@ -1956,21 +2584,59 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (call_step, ready): validate config/tool/input_schema and enqueue py.call, sql.query, mcp.call, io.emit, or human.ask.
+    -- REDUCE (call_step, ready): lazily initialize needed Streamable HTTP MCP servers,
+    -- validate config/tool/input_schema, and enqueue py.call, sql.query, http.post (MCP), io.emit, or human.ask.
     -- Config and schema errors fail the task cleanly with zero sys() calls.
     SELECT
         w.tick + 1,
-        CASE WHEN final_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
+        CASE
+            WHEN base_call_err.value IS NOT NULL THEN w.seq
+            WHEN call_mcp_err.value IS NOT NULL THEN w.seq
+            WHEN call_uninit_mcp.value IS NOT NULL THEN w.seq + 1
+            WHEN json_array_length(call_waiting_mcp_ids.value) > 0 THEN w.seq
+            WHEN final_err.value IS NULL THEN w.seq + 1
+            ELSE w.seq
+        END,
         'running',
         'sched',
         NULL,
         CASE
+            WHEN base_call_err.value IS NOT NULL THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object('error', base_call_err.value)
+                )
+            WHEN call_mcp_err.value IS NOT NULL THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'failed',
+                    '$.' || w.active_task || '.waiting_on', json('[]'),
+                    '$.' || w.active_task || '.result', json_object('error', call_mcp_err.value)
+                )
+            WHEN call_uninit_mcp.value IS NOT NULL AND call_more_uninit_mcp.value = 1 THEN
+                w.tasks
+            WHEN call_uninit_mcp.value IS NOT NULL OR json_array_length(call_waiting_mcp_ids.value) > 0 THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'waiting',
+                    '$.' || w.active_task || '.mode', 'mcp_wait',
+                    '$.' || w.active_task || '.waiting_on', json(call_waiting_mcp_ids.value)
+                )
             WHEN final_err.value IS NOT NULL THEN
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'failed',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
                     '$.' || w.active_task || '.result', json_object('error', final_err.value)
+                )
+            WHEN resolved.value IS NOT NULL AND (resolved.value ->> '$.server_kind') = 'mcp' THEN
+                json_set(
+                    w.tasks,
+                    '$.' || w.active_task || '.status', 'waiting',
+                    '$.' || w.active_task || '.mode', 'mcp_call',
+                    '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
                 )
             ELSE
                 json_set(
@@ -1979,9 +2645,66 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$.' || w.active_task || '.waiting_on', json_array('e' || (w.seq + 1))
                 )
         END,
-        w.contexts,
         CASE
-            WHEN final_err.value IS NULL
+            WHEN base_call_err.value IS NULL
+             AND call_mcp_err.value IS NULL
+             AND call_uninit_mcp.value IS NOT NULL THEN
+                CASE
+                    WHEN json_type(w.contexts, '$._mcp') = 'object' THEN
+                        jsonb_set(
+                            w.contexts,
+                            '$._mcp.' || (call_uninit_mcp.value ->> '$.id'),
+                            jsonb_object(
+                                'status', 'init_sent',
+                                'effect_id', 'e' || (w.seq + 1),
+                                'session_id', NULL,
+                                'tools', jsonb('[]')
+                            )
+                        )
+                    ELSE
+                        jsonb_set(
+                            w.contexts,
+                            '$._mcp',
+                            jsonb_object(
+                                call_uninit_mcp.value ->> '$.id',
+                                jsonb_object(
+                                    'status', 'init_sent',
+                                    'effect_id', 'e' || (w.seq + 1),
+                                    'session_id', NULL,
+                                    'tools', jsonb('[]')
+                                )
+                            )
+                        )
+                END
+            ELSE w.contexts
+        END,
+        CASE
+            WHEN base_call_err.value IS NULL
+             AND call_mcp_err.value IS NULL
+             AND call_uninit_mcp.value IS NOT NULL THEN
+                json_insert(
+                    w.pending,
+                    '$[#]',
+                    CASE
+                        WHEN json_type(call_uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
+                         AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0 THEN json_object(
+                            'id', 'e' || (w.seq + 1),
+                            'op', 'http.post',
+                            'timeout_s', json(call_uninit_mcp.value -> '$.config.timeout_s'),
+                            'args', json(call_mcp_init_args.value)
+                        )
+                        ELSE json_object(
+                            'id', 'e' || (w.seq + 1),
+                            'op', 'http.post',
+                            'args', json(call_mcp_init_args.value)
+                        )
+                    END
+                )
+            WHEN base_call_err.value IS NULL
+             AND call_mcp_err.value IS NULL
+             AND call_uninit_mcp.value IS NULL
+             AND json_array_length(call_waiting_mcp_ids.value) = 0
+             AND final_err.value IS NULL
                 THEN json_insert(w.pending, '$[#]', json(eff_spec.value))
             ELSE w.pending
         END,
@@ -2003,69 +2726,199 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                      AND (a.config ->> '$.server') != ''
                  )
              )
+            THEN COALESCE((
+                SELECT json_group_array(json_object('id', sub.id, 'config', json(sub.config)) ORDER BY sub.id ASC)
+                FROM (
+                    SELECT ts.id, ts.config
+                    FROM tool_servers AS ts
+                    WHERE json_type(a.config, '$.server') = 'text'
+                      AND ts.id = (a.config ->> '$.server')
+                      AND ts.kind = 'mcp'
+                    UNION
+                    SELECT ts.id, ts.config
+                    FROM agent_tools AS at_m
+                    JOIN tool_servers AS ts ON ts.id = at_m.server_id
+                    WHERE json_type(a.config, '$.server') IS NULL
+                      AND at_m.agent_id = a.id
+                      AND ts.kind = 'mcp'
+                      AND (at_m.tool_name IS NULL OR at_m.tool_name = (a.config ->> '$.tool'))
+                ) AS sub
+            ), '[]')
+            ELSE '[]'
+        END
+    )) AS call_needed_mcp
+    JOIN json_each(json_array(
+        CASE
+            WHEN a.kind = 'call'
+             AND json_type(a.config) = 'object'
+             AND json_type(a.config, '$.op') IS NULL
+             AND json_type(a.config, '$.tool') = 'text'
+             AND (a.config ->> '$.tool') != ''
+             AND (
+                 json_type(a.config, '$.server') IS NULL
+                 OR (
+                     json_type(a.config, '$.server') = 'text'
+                     AND (a.config ->> '$.server') != ''
+                 )
+             )
             THEN (
                 SELECT json_object(
-                    'server_id', ts.id,
-                    'server_kind', ts.kind,
-                    'name', t.name,
-                    'body', t.body,
-                    'input_schema', json(t.input_schema),
-                    'server_config', json(ts.config),
+                    'server_id', chosen.server_id,
+                    'server_kind', chosen.server_kind,
+                    'name', chosen.name,
+                    'body', chosen.body,
+                    'input_schema', json(chosen.input_schema),
+                    'server_config', json(chosen.server_config),
+                    'session_id', chosen.session_id,
                     'ambiguous', CASE
                         WHEN json_type(a.config, '$.server') IS NULL AND (
                             (
-                                (
-                                    SELECT COUNT(DISTINCT at_m.server_id)
+                                SELECT COUNT(DISTINCT m_c.server_id)
+                                FROM (
+                                    SELECT at_m.server_id
                                     FROM agent_tools AS at_m
+                                    JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
                                     JOIN tools AS t_m
                                       ON t_m.server_id = at_m.server_id
                                      AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
                                     WHERE at_m.agent_id = a.id
-                                      AND t_m.name = t.name
-                                ) > 1
-                            )
+                                      AND ts_m.kind != 'mcp'
+                                      AND t_m.name = chosen.name
+                                    UNION ALL
+                                    SELECT at_m.server_id
+                                    FROM agent_tools AS at_m
+                                    JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
+                                    JOIN json_each(
+                                        CASE WHEN json_type(w.contexts, '$._mcp.' || ts_m.id || '.tools') = 'array'
+                                             THEN w.contexts -> ('$._mcp.' || ts_m.id || '.tools') ELSE '[]' END
+                                    ) AS mt_m
+                                    WHERE at_m.agent_id = a.id
+                                      AND ts_m.kind = 'mcp'
+                                      AND COALESCE(w.contexts ->> ('$._mcp.' || ts_m.id || '.status'), '') = 'ready'
+                                      AND (at_m.tool_name IS NULL OR at_m.tool_name = (mt_m.value ->> '$.name'))
+                                      AND (mt_m.value ->> '$.name') = chosen.name
+                                ) AS m_c
+                            ) > 1
                             OR (
                                 NOT EXISTS (
                                     SELECT 1
                                     FROM agent_tools AS at_m
-                                    JOIN tools AS t_m
-                                      ON t_m.server_id = at_m.server_id
-                                     AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+                                    JOIN tool_servers AS ts_m ON ts_m.id = at_m.server_id
                                     WHERE at_m.agent_id = a.id
-                                      AND t_m.name = t.name
+                                      AND (
+                                          (
+                                              ts_m.kind != 'mcp'
+                                              AND EXISTS (
+                                                  SELECT 1
+                                                  FROM tools AS t_m
+                                                  WHERE t_m.server_id = at_m.server_id
+                                                    AND (at_m.tool_name IS NULL OR at_m.tool_name = t_m.name)
+                                                    AND t_m.name = chosen.name
+                                              )
+                                          )
+                                          OR (
+                                              ts_m.kind = 'mcp'
+                                              AND COALESCE(w.contexts ->> ('$._mcp.' || ts_m.id || '.status'), '') = 'ready'
+                                              AND EXISTS (
+                                                  SELECT 1
+                                                  FROM json_each(
+                                                      CASE WHEN json_type(w.contexts, '$._mcp.' || ts_m.id || '.tools') = 'array'
+                                                           THEN w.contexts -> ('$._mcp.' || ts_m.id || '.tools') ELSE '[]' END
+                                                  ) AS mt_m
+                                                  WHERE (at_m.tool_name IS NULL OR at_m.tool_name = (mt_m.value ->> '$.name'))
+                                                    AND (mt_m.value ->> '$.name') = chosen.name
+                                              )
+                                          )
+                                      )
                                 )
                                 AND (
                                     SELECT COUNT(*)
                                     FROM tools AS t2
-                                    WHERE t2.name = t.name
+                                    JOIN tool_servers AS ts2 ON ts2.id = t2.server_id
+                                    WHERE ts2.kind != 'mcp'
+                                      AND t2.name = chosen.name
                                 ) > 1
                             )
                         ) THEN 1
                         ELSE 0
                     END
                 )
-                FROM tools AS t
-                JOIN tool_servers AS ts ON ts.id = t.server_id
-                LEFT JOIN agent_tools AS at_exact
-                  ON at_exact.agent_id = a.id
-                 AND at_exact.server_id = t.server_id
-                 AND at_exact.tool_name = t.name
-                LEFT JOIN agent_tools AS at_wild
-                  ON at_wild.agent_id = a.id
-                 AND at_wild.server_id = t.server_id
-                 AND at_wild.tool_name IS NULL
-                WHERE t.name = (a.config ->> '$.tool')
-                  AND (
-                      json_type(a.config, '$.server') IS NULL
-                      OR ts.id = (a.config ->> '$.server')
-                  )
-                ORDER BY
-                    CASE
-                        WHEN at_exact.server_id IS NOT NULL THEN 0
-                        WHEN at_wild.server_id IS NOT NULL THEN 1
-                        ELSE 2
-                    END,
-                    ts.id ASC
+                FROM (
+                    SELECT
+                        ts.id AS server_id,
+                        ts.kind AS server_kind,
+                        t.name AS name,
+                        t.body AS body,
+                        t.input_schema AS input_schema,
+                        ts.config AS server_config,
+                        NULL AS session_id,
+                        CASE
+                            WHEN at_exact.server_id IS NOT NULL THEN 0
+                            WHEN at_wild.server_id IS NOT NULL THEN 1
+                            ELSE 2
+                        END AS priority
+                    FROM tools AS t
+                    JOIN tool_servers AS ts ON ts.id = t.server_id
+                    LEFT JOIN agent_tools AS at_exact
+                      ON at_exact.agent_id = a.id
+                     AND at_exact.server_id = t.server_id
+                     AND at_exact.tool_name = t.name
+                    LEFT JOIN agent_tools AS at_wild
+                      ON at_wild.agent_id = a.id
+                     AND at_wild.server_id = t.server_id
+                     AND at_wild.tool_name IS NULL
+                    WHERE ts.kind != 'mcp'
+                      AND t.name = (a.config ->> '$.tool')
+                      AND (
+                          json_type(a.config, '$.server') IS NULL
+                          OR ts.id = (a.config ->> '$.server')
+                      )
+                    UNION ALL
+                    SELECT
+                        ts.id AS server_id,
+                        ts.kind AS server_kind,
+                        mt.value ->> '$.name' AS name,
+                        NULL AS body,
+                        CASE
+                            WHEN json_type(mt.value, '$.input_schema') = 'object'
+                                THEN mt.value -> '$.input_schema'
+                            ELSE '{"type":"object","properties":{}}'
+                        END AS input_schema,
+                        ts.config AS server_config,
+                        CASE
+                            WHEN json_type(w.contexts, '$._mcp.' || ts.id || '.session_id') = 'text'
+                                THEN w.contexts ->> ('$._mcp.' || ts.id || '.session_id')
+                        END AS session_id,
+                        CASE
+                            WHEN at_exact.server_id IS NOT NULL THEN 0
+                            WHEN at_wild.server_id IS NOT NULL THEN 1
+                            ELSE 2
+                        END AS priority
+                    FROM tool_servers AS ts
+                    JOIN json_each(
+                        CASE WHEN json_type(w.contexts, '$._mcp.' || ts.id || '.tools') = 'array'
+                             THEN w.contexts -> ('$._mcp.' || ts.id || '.tools') ELSE '[]' END
+                    ) AS mt
+                    LEFT JOIN agent_tools AS at_exact
+                      ON at_exact.agent_id = a.id
+                     AND at_exact.server_id = ts.id
+                     AND at_exact.tool_name = (mt.value ->> '$.name')
+                    LEFT JOIN agent_tools AS at_wild
+                      ON at_wild.agent_id = a.id
+                     AND at_wild.server_id = ts.id
+                     AND at_wild.tool_name IS NULL
+                    WHERE ts.kind = 'mcp'
+                      AND COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'ready'
+                      AND (mt.value ->> '$.name') = (a.config ->> '$.tool')
+                      AND (
+                          ts.id = (a.config ->> '$.server')
+                          OR (
+                              json_type(a.config, '$.server') IS NULL
+                              AND (at_exact.server_id IS NOT NULL OR at_wild.server_id IS NOT NULL)
+                          )
+                      )
+                ) AS chosen
+                ORDER BY chosen.priority ASC, chosen.server_id ASC
                 LIMIT 1
             )
         END
@@ -2193,6 +3046,211 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                  OR (a.config ->> '$.server') = ''
              )
                 THEN 'call config.server must be a non-empty string'
+            ELSE NULL
+        END
+    )) AS base_call_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN base_call_err.value IS NULL AND json_array_length(call_needed_mcp.value) > 0 THEN (
+                SELECT CASE
+                    WHEN json_type(nm.value, '$.config') != 'object'
+                      OR COALESCE(json_type(nm.value, '$.config.url'), '') != 'text'
+                      OR NOT (
+                          (nm.value ->> '$.config.url') GLOB 'http://?*'
+                          OR (nm.value ->> '$.config.url') GLOB 'https://?*'
+                      )
+                      OR (nm.value ->> '$.config.url') GLOB 'http:///*'
+                      OR (nm.value ->> '$.config.url') GLOB 'https:///*'
+                      OR INSTR(nm.value ->> '$.config.url', ' ') > 0
+                      OR INSTR(nm.value ->> '$.config.url', CHAR(9)) > 0
+                      OR INSTR(nm.value ->> '$.config.url', CHAR(10)) > 0
+                      OR INSTR(nm.value ->> '$.config.url', CHAR(13)) > 0
+                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.url must be a valid http(s) URL without whitespace'
+                    WHEN json_type(nm.value, '$.config.auth_env') IS NOT NULL
+                     AND (
+                         json_type(nm.value, '$.config.auth_env') != 'text'
+                         OR (nm.value ->> '$.config.auth_env') = ''
+                         OR (nm.value ->> '$.config.auth_env') NOT GLOB '[A-Z_]*'
+                         OR (nm.value ->> '$.config.auth_env') GLOB '*[^A-Z0-9_]*'
+                     )
+                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.auth_env must be an uppercase env var name'
+                    WHEN json_type(nm.value, '$.config.headers') IS NOT NULL
+                     AND (
+                         json_type(nm.value, '$.config.headers') != 'object'
+                         OR EXISTS (
+                             SELECT 1
+                             FROM json_each(
+                                 CASE WHEN json_type(nm.value, '$.config.headers') = 'object' THEN nm.value -> '$.config.headers' ELSE '{}' END
+                             ) AS h
+                             WHERE h.key = ''
+                                OR h.type != 'text'
+                                OR LOWER(h.key) = 'authorization'
+                                OR INSTR(h.key, CHAR(10)) > 0
+                                OR INSTR(h.key, CHAR(13)) > 0
+                                OR INSTR(h.value, CHAR(10)) > 0
+                                OR INSTR(h.value, CHAR(13)) > 0
+                         )
+                     )
+                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.headers must map non-empty strings (no Authorization or CR/LF) to strings'
+                    WHEN json_type(nm.value, '$.config.timeout_s') IS NOT NULL
+                     AND (
+                         json_type(nm.value, '$.config.timeout_s') NOT IN ('integer', 'real')
+                         OR CAST(nm.value ->> '$.config.timeout_s' AS REAL) <= 0.0
+                     )
+                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.timeout_s must be a positive number'
+                    WHEN COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.status'), '') = 'failed'
+                        THEN COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.error'), 'MCP server failed: ' || (nm.value ->> '$.id'))
+                END
+                FROM json_each(call_needed_mcp.value) AS nm
+                WHERE json_type(nm.value, '$.config') != 'object'
+                   OR COALESCE(json_type(nm.value, '$.config.url'), '') != 'text'
+                   OR NOT ((nm.value ->> '$.config.url') GLOB 'http://?*' OR (nm.value ->> '$.config.url') GLOB 'https://?*')
+                   OR (nm.value ->> '$.config.url') GLOB 'http:///*'
+                   OR (nm.value ->> '$.config.url') GLOB 'https:///*'
+                   OR INSTR(nm.value ->> '$.config.url', ' ') > 0
+                   OR INSTR(nm.value ->> '$.config.url', CHAR(9)) > 0
+                   OR INSTR(nm.value ->> '$.config.url', CHAR(10)) > 0
+                   OR INSTR(nm.value ->> '$.config.url', CHAR(13)) > 0
+                   OR (
+                       json_type(nm.value, '$.config.auth_env') IS NOT NULL
+                       AND (
+                           json_type(nm.value, '$.config.auth_env') != 'text'
+                           OR (nm.value ->> '$.config.auth_env') = ''
+                           OR (nm.value ->> '$.config.auth_env') NOT GLOB '[A-Z_]*'
+                           OR (nm.value ->> '$.config.auth_env') GLOB '*[^A-Z0-9_]*'
+                       )
+                   )
+                   OR (
+                       json_type(nm.value, '$.config.headers') IS NOT NULL
+                       AND (
+                           json_type(nm.value, '$.config.headers') != 'object'
+                           OR EXISTS (
+                               SELECT 1
+                               FROM json_each(
+                                   CASE WHEN json_type(nm.value, '$.config.headers') = 'object' THEN nm.value -> '$.config.headers' ELSE '{}' END
+                               ) AS h
+                               WHERE h.key = ''
+                                  OR h.type != 'text'
+                                  OR LOWER(h.key) = 'authorization'
+                                  OR INSTR(h.key, CHAR(10)) > 0
+                                  OR INSTR(h.key, CHAR(13)) > 0
+                                  OR INSTR(h.value, CHAR(10)) > 0
+                                  OR INSTR(h.value, CHAR(13)) > 0
+                           )
+                       )
+                   )
+                   OR (
+                       json_type(nm.value, '$.config.timeout_s') IS NOT NULL
+                       AND (
+                           json_type(nm.value, '$.config.timeout_s') NOT IN ('integer', 'real')
+                           OR CAST(nm.value ->> '$.config.timeout_s' AS REAL) <= 0.0
+                       )
+                   )
+                   OR COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.status'), '') = 'failed'
+                ORDER BY nm.value ->> '$.id' ASC
+                LIMIT 1
+            )
+        END
+    )) AS call_mcp_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN base_call_err.value IS NULL AND call_mcp_err.value IS NULL THEN (
+                SELECT json(nm.value)
+                FROM json_each(call_needed_mcp.value) AS nm
+                WHERE COALESCE(json_type(w.contexts, '$._mcp.' || (nm.value ->> '$.id')), '') = ''
+                ORDER BY nm.value ->> '$.id' ASC
+                LIMIT 1
+            )
+        END
+    )) AS call_uninit_mcp
+    JOIN json_each(json_array(
+        CASE
+            WHEN base_call_err.value IS NULL AND call_mcp_err.value IS NULL AND call_uninit_mcp.value IS NOT NULL THEN EXISTS (
+                SELECT 1
+                FROM json_each(call_needed_mcp.value) AS nm
+                WHERE (nm.value ->> '$.id') != (call_uninit_mcp.value ->> '$.id')
+                  AND COALESCE(json_type(w.contexts, '$._mcp.' || (nm.value ->> '$.id')), '') = ''
+            )
+            ELSE 0
+        END
+    )) AS call_more_uninit_mcp
+    JOIN json_each(json_array(
+        CASE
+            WHEN base_call_err.value IS NULL AND call_mcp_err.value IS NULL THEN COALESCE((
+                SELECT json_group_array('m_' || (nm.value ->> '$.id') ORDER BY nm.value ->> '$.id' ASC)
+                FROM json_each(call_needed_mcp.value) AS nm
+                WHERE COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.status'), '') != 'ready'
+            ), '[]')
+            ELSE '[]'
+        END
+    )) AS call_waiting_mcp_ids
+    JOIN json_each(json_array(
+        CASE
+            WHEN base_call_err.value IS NULL AND call_mcp_err.value IS NULL AND call_uninit_mcp.value IS NOT NULL THEN (
+                SELECT json_group_object(
+                    kv.k,
+                    CASE kv.t
+                        WHEN 'object'  THEN json(kv.v)
+                        WHEN 'array'   THEN json(kv.v)
+                        WHEN 'integer' THEN CAST(kv.v AS INTEGER)
+                        WHEN 'real'    THEN CAST(kv.v AS REAL)
+                        WHEN 'true'    THEN json('true')
+                        WHEN 'false'   THEN json('false')
+                        WHEN 'null'    THEN NULL
+                        ELSE kv.v
+                    END
+                )
+                FROM (
+                    SELECT 'url' AS k, 'text' AS t, call_uninit_mcp.value ->> '$.config.url' AS v
+                    UNION ALL
+                    SELECT 'headers', 'object', (
+                        SELECT json_group_object(hk.k, hk.v)
+                        FROM (
+                            SELECT h.key AS k, h.value AS v
+                            FROM json_each(
+                                CASE WHEN json_type(call_uninit_mcp.value, '$.config.headers') = 'object'
+                                     THEN call_uninit_mcp.value -> '$.config.headers' ELSE '{}' END
+                            ) AS h
+                            WHERE h.type = 'text'
+                            UNION ALL
+                            SELECT 'Accept', 'application/json, text/event-stream'
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(
+                                    CASE WHEN json_type(call_uninit_mcp.value, '$.config.headers') = 'object'
+                                         THEN call_uninit_mcp.value -> '$.config.headers' ELSE '{}' END
+                                ) AS h
+                                WHERE LOWER(h.key) = 'accept'
+                            )
+                        ) AS hk
+                    )
+                    UNION ALL
+                    SELECT 'body', 'object', json_object(
+                        'jsonrpc', '2.0',
+                        'id', w.seq + 1,
+                        'method', 'initialize',
+                        'params', json_object(
+                            'protocolVersion', '2025-03-26',
+                            'capabilities', json_object(),
+                            'clientInfo', json_object('name', 'agent.sql', 'version', '0.0.1')
+                        )
+                    )
+                    UNION ALL
+                    SELECT 'auth_env', 'text', call_uninit_mcp.value ->> '$.config.auth_env'
+                    WHERE json_type(call_uninit_mcp.value, '$.config.auth_env') = 'text'
+                    UNION ALL
+                    SELECT 'timeout_s', json_type(call_uninit_mcp.value, '$.config.timeout_s'), call_uninit_mcp.value ->> '$.config.timeout_s'
+                    WHERE json_type(call_uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
+                      AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                ) AS kv
+            )
+        END
+    )) AS call_mcp_init_args
+    JOIN json_each(json_array(
+        CASE
+            WHEN base_call_err.value IS NOT NULL THEN base_call_err.value
+            WHEN call_mcp_err.value IS NOT NULL THEN call_mcp_err.value
+            WHEN call_uninit_mcp.value IS NOT NULL OR json_array_length(call_waiting_mcp_ids.value) > 0 THEN NULL
             WHEN a.kind = 'call'
              AND json_type(a.config, '$.tool') IS NOT NULL
              AND resolved.value IS NULL
@@ -2268,7 +3326,10 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS resolved_args
     JOIN json_each(json_array(
         CASE
-            WHEN call_err.value IS NULL AND resolved.value IS NOT NULL THEN
+            WHEN call_err.value IS NULL
+             AND call_uninit_mcp.value IS NULL
+             AND json_array_length(call_waiting_mcp_ids.value) = 0
+             AND resolved.value IS NOT NULL THEN
                 CASE
                     WHEN json_type(a.config, '$.arguments') = 'object'
                         THEN resolved_args.value
@@ -2781,11 +3842,83 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'config', json(resolved.value -> '$.server_config'),
                 'arguments', json(call_args.value)
             )
-            WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN json_object(
-                'server', resolved.value ->> '$.server_id',
-                'name', resolved.value ->> '$.name',
-                'config', json(resolved.value -> '$.server_config'),
-                'arguments', json(call_args.value)
+            WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN (
+                SELECT json_group_object(
+                    kv.k,
+                    CASE kv.t
+                        WHEN 'object'  THEN json(kv.v)
+                        WHEN 'array'   THEN json(kv.v)
+                        WHEN 'integer' THEN CAST(kv.v AS INTEGER)
+                        WHEN 'real'    THEN CAST(kv.v AS REAL)
+                        WHEN 'true'    THEN json('true')
+                        WHEN 'false'   THEN json('false')
+                        WHEN 'null'    THEN NULL
+                        ELSE kv.v
+                    END
+                )
+                FROM (
+                    SELECT 'url' AS k, 'text' AS t, resolved.value ->> '$.server_config.url' AS v
+                    UNION ALL
+                    SELECT 'headers', 'object', (
+                        SELECT json_group_object(hk.k, hk.v)
+                        FROM (
+                            SELECT h.key AS k, h.value AS v
+                            FROM json_each(
+                                CASE WHEN json_type(resolved.value, '$.server_config.headers') = 'object'
+                                     THEN resolved.value -> '$.server_config.headers' ELSE '{}' END
+                            ) AS h
+                            WHERE h.type = 'text'
+                              AND NOT (
+                                  json_type(resolved.value, '$.session_id') = 'text'
+                                  AND LOWER(h.key) = 'mcp-session-id'
+                              )
+                            UNION ALL
+                            SELECT 'Accept', 'application/json, text/event-stream'
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(
+                                    CASE WHEN json_type(resolved.value, '$.server_config.headers') = 'object'
+                                         THEN resolved.value -> '$.server_config.headers' ELSE '{}' END
+                                ) AS h
+                                WHERE LOWER(h.key) = 'accept'
+                            )
+                            UNION ALL
+                            SELECT 'Mcp-Session-Id', resolved.value ->> '$.session_id'
+                            WHERE json_type(resolved.value, '$.session_id') = 'text'
+                        ) AS hk
+                    )
+                    UNION ALL
+                    SELECT 'body', 'object', json_object(
+                        'jsonrpc', '2.0',
+                        'id', w.seq + 1,
+                        'method', 'tools/call',
+                        'params', json_object(
+                            'name', resolved.value ->> '$.name',
+                            'arguments', json(call_args.value)
+                        )
+                    )
+                    UNION ALL
+                    SELECT 'auth_env', 'text', resolved.value ->> '$.server_config.auth_env'
+                    WHERE json_type(resolved.value, '$.server_config.auth_env') = 'text'
+                    UNION ALL
+                    SELECT
+                        'timeout_s',
+                        CASE
+                            WHEN json_type(a.config, '$.timeout_s') IN ('integer', 'real')
+                                THEN json_type(a.config, '$.timeout_s')
+                            ELSE json_type(resolved.value, '$.server_config.timeout_s')
+                        END,
+                        CASE
+                            WHEN json_type(a.config, '$.timeout_s') IN ('integer', 'real')
+                                THEN a.config ->> '$.timeout_s'
+                            ELSE resolved.value ->> '$.server_config.timeout_s'
+                        END
+                    WHERE json_type(a.config, '$.timeout_s') IN ('integer', 'real')
+                       OR (
+                           json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
+                           AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0
+                       )
+                ) AS kv
             )
             ELSE json_object(
                 'server', resolved.value ->> '$.server_id',
@@ -2803,7 +3936,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     WHEN a.kind = 'human' THEN 'human.ask'
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
                     WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN 'sql.query'
-                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'mcp.call'
+                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'http.post'
                     ELSE 'py.call'
                 END,
                 'timeout_s', json(a.config -> '$.timeout_s'),
@@ -2814,7 +3947,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
              AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN json_object(
                 'id', 'e' || (w.seq + 1),
                 'op', CASE
-                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'mcp.call'
+                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'http.post'
                     ELSE 'sql.query'
                 END,
                 'timeout_s', json(resolved.value -> '$.server_config.timeout_s'),
@@ -2826,7 +3959,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     WHEN a.kind = 'human' THEN 'human.ask'
                     WHEN (a.config ->> '$.op') = 'io.emit' THEN 'io.emit'
                     WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN 'sql.query'
-                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'mcp.call'
+                    WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'http.post'
                     ELSE 'py.call'
                 END,
                 'args', json(eff_args.value)
@@ -2839,7 +3972,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (call_step, waiting): consume call/human/io.emit completion with strict JSON types.
+    -- REDUCE (call_step, waiting): consume call/human/io.emit or MCP tools/call completion with strict JSON types.
     SELECT
         w.tick + 1,
         w.seq,
@@ -2847,6 +3980,44 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         'sched',
         NULL,
         CASE
+            WHEN COALESCE(w.tasks ->> ('$.' || w.active_task || '.mode'), '') = 'mcp_call' THEN
+                CASE
+                    WHEN mcp_call_err.value IS NOT NULL THEN
+                        json_remove(
+                            json_set(
+                                w.tasks,
+                                '$.' || w.active_task || '.status', 'failed',
+                                '$.' || w.active_task || '.waiting_on', json('[]'),
+                                '$.' || w.active_task || '.result', json_object('error', mcp_call_err.value)
+                            ),
+                            '$.' || w.active_task || '.mode'
+                        )
+                    ELSE
+                        json_remove(
+                            json_set(
+                                w.tasks,
+                                '$.' || w.active_task || '.status', 'done',
+                                '$.' || w.active_task || '.waiting_on', json('[]'),
+                                '$.' || w.active_task || '.result',
+                                CASE
+                                    WHEN json_type(mcp_rpc.value, '$.result.structuredContent') IS NOT NULL
+                                     AND json_type(mcp_rpc.value, '$.result.structuredContent') != 'null' THEN
+                                        CASE json_type(mcp_rpc.value, '$.result.structuredContent')
+                                            WHEN 'object' THEN json(mcp_rpc.value -> '$.result.structuredContent')
+                                            WHEN 'array'  THEN json(mcp_rpc.value -> '$.result.structuredContent')
+                                            WHEN 'true'   THEN json('true')
+                                            WHEN 'false'  THEN json('false')
+                                            ELSE mcp_rpc.value ->> '$.result.structuredContent'
+                                        END
+                                    WHEN mcp_text.value IS NOT NULL THEN mcp_text.value
+                                    WHEN json_type(mcp_rpc.value, '$.result.content') = 'array'
+                                        THEN json(mcp_rpc.value -> '$.result.content')
+                                    ELSE json(mcp_rpc.value -> '$.result')
+                                END
+                            ),
+                            '$.' || w.active_task || '.mode'
+                        )
+                END
             WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
                 json_set(
                     w.tasks,
@@ -2877,6 +4048,77 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         w.usage
     FROM world AS w
     JOIN json_each(json_array(w.tasks ->> ('$.' || w.active_task || '.waiting_on[0]'))) AS eff
+    JOIN json_each(json_array(
+        CASE
+            WHEN COALESCE(w.tasks ->> ('$.' || w.active_task || '.mode'), '') = 'mcp_call'
+             AND json_type(w.completions, '$.' || eff.value || '.ok') = 'true'
+            THEN COALESCE(
+                CASE
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.events') = 'array'
+                    THEN (
+                        SELECT json(ev.value)
+                        FROM json_each(w.completions -> ('$.' || eff.value || '.value.events')) AS ev
+                        WHERE ev.type = 'object'
+                          AND (
+                              json_type(ev.value, '$.result') IS NOT NULL
+                              OR json_type(ev.value, '$.error') IS NOT NULL
+                          )
+                        ORDER BY CAST(ev.key AS INTEGER) DESC
+                        LIMIT 1
+                    )
+                END,
+                w.completions -> ('$.' || eff.value || '.value.body')
+            )
+        END
+    )) AS mcp_rpc
+    JOIN json_each(json_array(
+        CASE
+            WHEN COALESCE(json_type(mcp_rpc.value, '$.result.content'), '') = 'array'
+             AND json_array_length(mcp_rpc.value -> '$.result.content') > 0
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM json_each(mcp_rpc.value -> '$.result.content') AS cb
+                 WHERE cb.type != 'object'
+                    OR COALESCE(json_type(cb.value, '$.type'), '') != 'text'
+                    OR (cb.value ->> '$.type') != 'text'
+                    OR COALESCE(json_type(cb.value, '$.text'), '') != 'text'
+             )
+            THEN (
+                SELECT group_concat(cb.value ->> '$.text', CHAR(10) ORDER BY CAST(cb.key AS INTEGER) ASC)
+                FROM json_each(mcp_rpc.value -> '$.result.content') AS cb
+            )
+        END
+    )) AS mcp_text
+    JOIN json_each(json_array(
+        CASE
+            WHEN COALESCE(w.tasks ->> ('$.' || w.active_task || '.mode'), '') != 'mcp_call' THEN NULL
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.ok'), '') != 'true'
+                THEN COALESCE(w.completions ->> ('$.' || eff.value || '.error'), 'unknown error')
+            WHEN COALESCE(json_type(mcp_rpc.value), '') != 'object'
+                THEN 'Invalid JSON-RPC response from MCP server'
+            WHEN json_type(mcp_rpc.value, '$.error') IS NOT NULL
+             AND json_type(mcp_rpc.value, '$.error') != 'null'
+                THEN 'MCP error: ' || CASE
+                    WHEN json_type(mcp_rpc.value, '$.error') = 'object'
+                     AND json_type(mcp_rpc.value, '$.error.message') = 'text'
+                        THEN mcp_rpc.value ->> '$.error.message'
+                    WHEN json_type(mcp_rpc.value, '$.error') = 'text'
+                        THEN mcp_rpc.value ->> '$.error'
+                    ELSE '' || (mcp_rpc.value -> '$.error')
+                END
+            WHEN COALESCE(json_type(mcp_rpc.value, '$.result'), '') != 'object'
+                THEN 'MCP tools/call result must be a JSON object'
+            WHEN COALESCE(json_type(mcp_rpc.value, '$.result.isError'), '') = 'true'
+                THEN COALESCE(
+                    mcp_text.value,
+                    CASE
+                        WHEN json_type(mcp_rpc.value, '$.result.content') IS NOT NULL
+                            THEN '' || (mcp_rpc.value -> '$.result.content')
+                        ELSE '' || (mcp_rpc.value -> '$.result')
+                    END
+                )
+        END
+    )) AS mcp_call_err
     WHERE w.status = 'running'
       AND w.phase = 'call_step'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'
@@ -4053,6 +5295,361 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     WHERE w.status = 'running'
       AND w.phase = 'fanout'
       AND (w.tasks ->> ('$.' || w.active_task || '.status')) = 'waiting'
+
+    UNION ALL
+
+    -- REDUCE (mcp_step, server): advance Streamable HTTP MCP handshake and paginated tools/list.
+    SELECT
+        w.tick + 1,
+        CASE WHEN next_req.value IS NOT NULL THEN w.seq + 1 ELSE w.seq END,
+        'running',
+        'sched',
+        NULL,
+        w.tasks,
+        jsonb_set(w.contexts, '$._mcp.' || ts.id, jsonb(next_srv_state.value)),
+        CASE
+            WHEN next_req.value IS NOT NULL THEN json_insert(w.pending, '$[#]', json(next_req.value))
+            ELSE w.pending
+        END,
+        json_remove(w.completions, '$.' || eff.value),
+        w.usage
+    FROM world AS w
+    JOIN tool_servers AS ts ON ts.id = SUBSTR(w.active_task, 3)
+    JOIN json_each(json_array(w.contexts -> ('$._mcp.' || ts.id))) AS srv
+    JOIN json_each(json_array(srv.value ->> '$.status')) AS st
+    JOIN json_each(json_array(srv.value ->> '$.effect_id')) AS eff
+    JOIN json_each(json_array(
+        CASE
+            WHEN json_type(w.completions, '$.' || eff.value || '.ok') = 'true'
+            THEN COALESCE(
+                CASE
+                    WHEN json_type(w.completions, '$.' || eff.value || '.value.events') = 'array'
+                    THEN (
+                        SELECT json(ev.value)
+                        FROM json_each(w.completions -> ('$.' || eff.value || '.value.events')) AS ev
+                        WHERE ev.type = 'object'
+                          AND (
+                              json_type(ev.value, '$.result') IS NOT NULL
+                              OR json_type(ev.value, '$.error') IS NOT NULL
+                          )
+                        ORDER BY CAST(ev.key AS INTEGER) DESC
+                        LIMIT 1
+                    )
+                END,
+                w.completions -> ('$.' || eff.value || '.value.body')
+            )
+        END
+    )) AS rpc_msg
+    JOIN json_each(json_array(
+        COALESCE(
+            CASE
+                WHEN json_type(w.completions, '$.' || eff.value || '.value.headers."mcp-session-id"') = 'text'
+                 AND (w.completions ->> ('$.' || eff.value || '.value.headers."mcp-session-id"')) != ''
+                    THEN w.completions ->> ('$.' || eff.value || '.value.headers."mcp-session-id"')
+            END,
+            CASE
+                WHEN json_type(srv.value, '$.session_id') = 'text'
+                    THEN srv.value ->> '$.session_id'
+            END
+        )
+    )) AS next_sid
+    JOIN json_each(json_array(
+        CASE
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.ok'), '') != 'true'
+                THEN COALESCE(w.completions ->> ('$.' || eff.value || '.error'), 'MCP HTTP request failed')
+            WHEN st.value = 'init_sent' THEN
+                CASE
+                    WHEN COALESCE(json_type(rpc_msg.value), '') != 'object'
+                        THEN 'Invalid JSON-RPC initialize response from MCP server ' || ts.id
+                    WHEN json_type(rpc_msg.value, '$.error') IS NOT NULL
+                     AND json_type(rpc_msg.value, '$.error') != 'null'
+                        THEN 'MCP error: ' || CASE
+                            WHEN json_type(rpc_msg.value, '$.error') = 'object'
+                             AND json_type(rpc_msg.value, '$.error.message') = 'text'
+                                THEN rpc_msg.value ->> '$.error.message'
+                            WHEN json_type(rpc_msg.value, '$.error') = 'text'
+                                THEN rpc_msg.value ->> '$.error'
+                            ELSE '' || (rpc_msg.value -> '$.error')
+                        END
+                    WHEN COALESCE(json_type(rpc_msg.value, '$.result'), '') != 'object'
+                        THEN 'MCP initialize response missing result object'
+                END
+            WHEN st.value = 'initialized_sent' THEN
+                CASE
+                    WHEN COALESCE(json_type(rpc_msg.value), '') = 'object'
+                     AND json_type(rpc_msg.value, '$.error') IS NOT NULL
+                     AND json_type(rpc_msg.value, '$.error') != 'null'
+                        THEN 'MCP error: ' || CASE
+                            WHEN json_type(rpc_msg.value, '$.error') = 'object'
+                             AND json_type(rpc_msg.value, '$.error.message') = 'text'
+                                THEN rpc_msg.value ->> '$.error.message'
+                            WHEN json_type(rpc_msg.value, '$.error') = 'text'
+                                THEN rpc_msg.value ->> '$.error'
+                            ELSE '' || (rpc_msg.value -> '$.error')
+                        END
+                END
+            WHEN st.value = 'list_sent' THEN
+                CASE
+                    WHEN COALESCE(json_type(rpc_msg.value), '') != 'object'
+                        THEN 'Invalid JSON-RPC tools/list response from MCP server ' || ts.id
+                    WHEN json_type(rpc_msg.value, '$.error') IS NOT NULL
+                     AND json_type(rpc_msg.value, '$.error') != 'null'
+                        THEN 'MCP error: ' || CASE
+                            WHEN json_type(rpc_msg.value, '$.error') = 'object'
+                             AND json_type(rpc_msg.value, '$.error.message') = 'text'
+                                THEN rpc_msg.value ->> '$.error.message'
+                            WHEN json_type(rpc_msg.value, '$.error') = 'text'
+                                THEN rpc_msg.value ->> '$.error'
+                            ELSE '' || (rpc_msg.value -> '$.error')
+                        END
+                    WHEN COALESCE(json_type(rpc_msg.value, '$.result'), '') != 'object'
+                      OR COALESCE(json_type(rpc_msg.value, '$.result.tools'), '') != 'array'
+                        THEN 'MCP tools/list response missing result.tools array'
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM json_each(rpc_msg.value -> '$.result.tools') AS item
+                        WHERE item.type != 'object'
+                           OR COALESCE(json_type(item.value, '$.name'), '') != 'text'
+                           OR (item.value ->> '$.name') = ''
+                           OR (item.value ->> '$.name') GLOB '*[^a-zA-Z0-9_-]*'
+                           OR (
+                               json_type(item.value, '$.inputSchema') IS NOT NULL
+                               AND json_type(item.value, '$.inputSchema') NOT IN ('object', 'null')
+                           )
+                    )
+                        THEN 'MCP tools/list returned invalid tool entry on server ' || ts.id
+                    WHEN json_type(rpc_msg.value, '$.result.nextCursor') = 'text'
+                     AND (rpc_msg.value ->> '$.result.nextCursor') != ''
+                     AND COALESCE(CAST(srv.value ->> '$.pages' AS INTEGER), 1) >= 100
+                        THEN 'MCP tools/list exceeded 100 pages'
+                END
+        END
+    )) AS proto_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN proto_err.value IS NULL AND st.value = 'list_sent' THEN COALESCE((
+                SELECT json_group_array(json(entry.obj) ORDER BY entry.grp ASC, entry.ord ASC)
+                FROM (
+                    SELECT 0 AS grp, CAST(old_t.key AS INTEGER) AS ord, old_t.value AS obj
+                    FROM json_each(
+                        CASE WHEN json_type(srv.value, '$.tools') = 'array'
+                             THEN srv.value -> '$.tools' ELSE '[]' END
+                    ) AS old_t
+                    UNION ALL
+                    SELECT
+                        1 AS grp,
+                        CAST(new_t.key AS INTEGER) AS ord,
+                        json_object(
+                            'name', new_t.value ->> '$.name',
+                            'description', CASE
+                                WHEN json_type(new_t.value, '$.description') = 'text'
+                                    THEN new_t.value ->> '$.description'
+                                ELSE ''
+                            END,
+                            'input_schema', CASE
+                                WHEN json_type(new_t.value, '$.inputSchema') = 'object'
+                                    THEN json(new_t.value -> '$.inputSchema')
+                                ELSE json('{"type":"object","properties":{}}')
+                            END
+                        ) AS obj
+                    FROM json_each(rpc_msg.value -> '$.result.tools') AS new_t
+                ) AS entry
+            ), '[]')
+        END
+    )) AS merged_tools
+    JOIN json_each(json_array(
+        CASE
+            WHEN proto_err.value IS NULL
+             AND st.value = 'list_sent'
+             AND json_type(rpc_msg.value, '$.result.nextCursor') = 'text'
+             AND (rpc_msg.value ->> '$.result.nextCursor') != ''
+                THEN rpc_msg.value ->> '$.result.nextCursor'
+        END
+    )) AS next_cursor
+    JOIN json_each(json_array(
+        CASE
+            WHEN proto_err.value IS NOT NULL THEN NULL
+            WHEN st.value = 'init_sent' THEN json_object(
+                'jsonrpc', '2.0',
+                'method', 'notifications/initialized'
+            )
+            WHEN st.value = 'initialized_sent' THEN json_object(
+                'jsonrpc', '2.0',
+                'id', w.seq + 1,
+                'method', 'tools/list',
+                'params', json_object()
+            )
+            WHEN st.value = 'list_sent' AND next_cursor.value IS NOT NULL THEN json_object(
+                'jsonrpc', '2.0',
+                'id', w.seq + 1,
+                'method', 'tools/list',
+                'params', json_object('cursor', next_cursor.value)
+            )
+        END
+    )) AS next_body
+    JOIN json_each(json_array(
+        CASE
+            WHEN next_body.value IS NOT NULL THEN (
+                SELECT json_group_object(
+                    kv.k,
+                    CASE kv.t
+                        WHEN 'object'  THEN json(kv.v)
+                        WHEN 'array'   THEN json(kv.v)
+                        WHEN 'integer' THEN CAST(kv.v AS INTEGER)
+                        WHEN 'real'    THEN CAST(kv.v AS REAL)
+                        WHEN 'true'    THEN json('true')
+                        WHEN 'false'   THEN json('false')
+                        WHEN 'null'    THEN NULL
+                        ELSE kv.v
+                    END
+                )
+                FROM (
+                    SELECT 'url' AS k, 'text' AS t, ts.config ->> '$.url' AS v
+                    UNION ALL
+                    SELECT 'headers', 'object', (
+                        SELECT json_group_object(hk.k, hk.v)
+                        FROM (
+                            SELECT h.key AS k, h.value AS v
+                            FROM json_each(
+                                CASE WHEN json_type(ts.config, '$.headers') = 'object'
+                                     THEN ts.config -> '$.headers' ELSE '{}' END
+                            ) AS h
+                            WHERE h.type = 'text'
+                              AND NOT (next_sid.value IS NOT NULL AND LOWER(h.key) = 'mcp-session-id')
+                            UNION ALL
+                            SELECT 'Accept', 'application/json, text/event-stream'
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(
+                                    CASE WHEN json_type(ts.config, '$.headers') = 'object'
+                                         THEN ts.config -> '$.headers' ELSE '{}' END
+                                ) AS h
+                                WHERE LOWER(h.key) = 'accept'
+                            )
+                            UNION ALL
+                            SELECT 'Mcp-Session-Id', next_sid.value
+                            WHERE next_sid.value IS NOT NULL
+                        ) AS hk
+                    )
+                    UNION ALL
+                    SELECT 'body', 'object', next_body.value
+                    UNION ALL
+                    SELECT 'auth_env', 'text', ts.config ->> '$.auth_env'
+                    WHERE json_type(ts.config, '$.auth_env') = 'text'
+                    UNION ALL
+                    SELECT 'timeout_s', json_type(ts.config, '$.timeout_s'), ts.config ->> '$.timeout_s'
+                    WHERE json_type(ts.config, '$.timeout_s') IN ('integer', 'real')
+                      AND CAST(ts.config ->> '$.timeout_s' AS REAL) > 0.0
+                ) AS kv
+            )
+        END
+    )) AS next_http_args
+    JOIN json_each(json_array(
+        CASE
+            WHEN next_http_args.value IS NOT NULL THEN
+                CASE
+                    WHEN json_type(ts.config, '$.timeout_s') IN ('integer', 'real')
+                     AND CAST(ts.config ->> '$.timeout_s' AS REAL) > 0.0 THEN json_object(
+                        'id', 'e' || (w.seq + 1),
+                        'op', 'http.post',
+                        'timeout_s', json(ts.config -> '$.timeout_s'),
+                        'args', json(next_http_args.value)
+                    )
+                    ELSE json_object(
+                        'id', 'e' || (w.seq + 1),
+                        'op', 'http.post',
+                        'args', json(next_http_args.value)
+                    )
+                END
+        END
+    )) AS next_req
+    JOIN json_each(json_array(
+        CASE
+            WHEN proto_err.value IS NOT NULL THEN json_object(
+                'status', 'failed',
+                'error', proto_err.value,
+                'tools', json('[]')
+            )
+            WHEN st.value = 'init_sent' THEN json_object(
+                'status', 'initialized_sent',
+                'effect_id', 'e' || (w.seq + 1),
+                'session_id', next_sid.value,
+                'tools', json('[]')
+            )
+            WHEN st.value = 'initialized_sent' THEN json_object(
+                'status', 'list_sent',
+                'effect_id', 'e' || (w.seq + 1),
+                'session_id', next_sid.value,
+                'pages', 1,
+                'tools', json('[]')
+            )
+            WHEN st.value = 'list_sent' AND next_cursor.value IS NOT NULL THEN json_object(
+                'status', 'list_sent',
+                'effect_id', 'e' || (w.seq + 1),
+                'session_id', next_sid.value,
+                'pages', COALESCE(CAST(srv.value ->> '$.pages' AS INTEGER), 1) + 1,
+                'tools', json(merged_tools.value)
+            )
+            ELSE json_object(
+                'status', 'ready',
+                'session_id', next_sid.value,
+                'tools', json(merged_tools.value)
+            )
+        END
+    )) AS next_srv_state
+    WHERE w.status = 'running'
+      AND w.phase = 'mcp_step'
+      AND w.active_task GLOB 'm_*'
+
+    UNION ALL
+
+    -- REDUCE (mcp_step, task): wake a task after awaited MCP server(s) finish initialization.
+    SELECT
+        w.tick + 1,
+        w.seq,
+        'running',
+        'sched',
+        NULL,
+        CASE
+            WHEN failed_mcp_err.value IS NOT NULL THEN
+                json_remove(
+                    json_set(
+                        w.tasks,
+                        '$.' || w.active_task || '.status', 'failed',
+                        '$.' || w.active_task || '.waiting_on', json('[]'),
+                        '$.' || w.active_task || '.result', json_object('error', failed_mcp_err.value)
+                    ),
+                    '$.' || w.active_task || '.mode'
+                )
+            ELSE
+                json_remove(
+                    json_set(
+                        w.tasks,
+                        '$.' || w.active_task || '.status', 'ready',
+                        '$.' || w.active_task || '.waiting_on', json('[]')
+                    ),
+                    '$.' || w.active_task || '.mode'
+                )
+        END,
+        w.contexts,
+        w.pending,
+        w.completions,
+        w.usage
+    FROM world AS w
+    JOIN json_each(json_array((
+        SELECT COALESCE(
+            w.contexts ->> ('$._mcp.' || SUBSTR(dep.value, 3) || '.error'),
+            'MCP server failed: ' || SUBSTR(dep.value, 3)
+        )
+        FROM json_each(w.tasks -> ('$.' || w.active_task || '.waiting_on')) AS dep
+        WHERE dep.value GLOB 'm_*'
+          AND COALESCE(w.contexts ->> ('$._mcp.' || SUBSTR(dep.value, 3) || '.status'), '') = 'failed'
+        ORDER BY dep.key ASC
+        LIMIT 1
+    ))) AS failed_mcp_err
+    WHERE w.status = 'running'
+      AND w.phase = 'mcp_step'
+      AND w.active_task GLOB 't*'
 
     UNION ALL
 
