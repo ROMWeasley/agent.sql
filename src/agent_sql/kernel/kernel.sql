@@ -74,7 +74,84 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         '{"tokens":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"wall_ms":0}'
     FROM agents AS a
     JOIN json_each(json_array(
-        CASE WHEN a.kind = 'llm' AND a.instruction != '' THEN render(a.instruction, :input) ELSE '' END
+        CASE
+            WHEN a.kind = 'llm' AND a.instruction != '' THEN
+                CASE
+                    WHEN INSTR(a.instruction, '{') = 0 THEN a.instruction
+                    ELSE (
+                        WITH RECURSIVE scan(rest, out) AS (
+                            SELECT a.instruction, ''
+                            UNION ALL
+                            SELECT
+                                CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                    WHEN esc.value = 1 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 2)
+                                    WHEN esc.value = 0 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 1)
+                                    ELSE tl.value
+                                END,
+                                scan.out || CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN scan.rest
+                                    WHEN esc.value = 1 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || '{' || cand.value || '}'
+                                    WHEN esc.value = 0 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || CASE
+                                            WHEN json_valid(:input) AND json_type(:input) = 'object'
+                                             AND json_type(:input, '$.' || cand.value) IS NOT NULL THEN
+                                                CASE json_type(:input, '$.' || cand.value)
+                                                    WHEN 'text' THEN :input ->> ('$.' || cand.value)
+                                                    ELSE :input -> ('$.' || cand.value)
+                                                END
+                                            ELSE '{' || cand.value || '}'
+                                        END
+                                    ELSE SUBSTR(scan.rest, 1, op.value)
+                                END
+                            FROM scan
+                            JOIN json_each(json_array(INSTR(scan.rest, '{'))) AS op
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN SUBSTR(scan.rest, op.value + 1) ELSE '' END)) AS tl
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN INSTR(tl.value, '}') ELSE 0 END)) AS cl
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value > 0 AND cl.value > 0
+                                 AND SUBSTR(scan.rest, op.value, 2) = '{{'
+                                 AND SUBSTR(tl.value, cl.value, 2) = '}}'
+                                    THEN 1
+                                ELSE 0
+                            END)) AS esc
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                WHEN esc.value = 1 THEN SUBSTR(tl.value, 2, cl.value - 2)
+                                ELSE SUBSTR(tl.value, 1, cl.value - 1)
+                            END)) AS cand
+                            JOIN json_each(json_array(CASE
+                                -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                                WHEN op.value = 0 OR cl.value = 0
+                                  OR cand.value = ''
+                                  OR cand.value GLOB '*[^]a-zA-Z0-9_.[-]*'
+                                    THEN 0
+                                WHEN EXISTS (
+                                    SELECT 1
+                                    FROM json_each('["' || REPLACE(cand.value, '.', '","') || '"]') AS seg
+                                    WHERE seg.value = ''
+                                       OR EXISTS (
+                                           SELECT 1
+                                           FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                           WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                              OR (part.key > 0 AND (
+                                                  LENGTH(part.value) < 2
+                                                  OR SUBSTR(part.value, -1) != ']'
+                                                  OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                              ))
+                                       )
+                                )
+                                    THEN 0
+                                ELSE 1
+                            END)) AS ok
+                            WHERE scan.rest != ''
+                        )
+                        SELECT out FROM scan WHERE rest = ''
+                    )
+                END
+            ELSE ''
+        END
     )) AS instr
     JOIN json_each(json_array(
         CASE
@@ -1100,8 +1177,80 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS dep_id
     JOIN json_each(json_array(
         CASE
-            WHEN dep_id.value GLOB 't*' AND sub.kind = 'llm' AND sub.instruction != ''
-                THEN render(sub.instruction, parsed_args.value)
+            WHEN dep_id.value GLOB 't*' AND sub.kind = 'llm' AND sub.instruction != '' THEN
+                CASE
+                    WHEN INSTR(sub.instruction, '{') = 0 THEN sub.instruction
+                    ELSE (
+                        WITH RECURSIVE scan(rest, out) AS (
+                            SELECT sub.instruction, ''
+                            UNION ALL
+                            SELECT
+                                CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                    WHEN esc.value = 1 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 2)
+                                    WHEN esc.value = 0 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 1)
+                                    ELSE tl.value
+                                END,
+                                scan.out || CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN scan.rest
+                                    WHEN esc.value = 1 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || '{' || cand.value || '}'
+                                    WHEN esc.value = 0 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || CASE
+                                            WHEN json_type(parsed_args.value, '$.' || cand.value) IS NOT NULL THEN
+                                                CASE json_type(parsed_args.value, '$.' || cand.value)
+                                                    WHEN 'text' THEN parsed_args.value ->> ('$.' || cand.value)
+                                                    ELSE parsed_args.value -> ('$.' || cand.value)
+                                                END
+                                            ELSE '{' || cand.value || '}'
+                                        END
+                                    ELSE SUBSTR(scan.rest, 1, op.value)
+                                END
+                            FROM scan
+                            JOIN json_each(json_array(INSTR(scan.rest, '{'))) AS op
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN SUBSTR(scan.rest, op.value + 1) ELSE '' END)) AS tl
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN INSTR(tl.value, '}') ELSE 0 END)) AS cl
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value > 0 AND cl.value > 0
+                                 AND SUBSTR(scan.rest, op.value, 2) = '{{'
+                                 AND SUBSTR(tl.value, cl.value, 2) = '}}'
+                                    THEN 1
+                                ELSE 0
+                            END)) AS esc
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                WHEN esc.value = 1 THEN SUBSTR(tl.value, 2, cl.value - 2)
+                                ELSE SUBSTR(tl.value, 1, cl.value - 1)
+                            END)) AS cand
+                            JOIN json_each(json_array(CASE
+                                -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                                WHEN op.value = 0 OR cl.value = 0
+                                  OR cand.value = ''
+                                  OR cand.value GLOB '*[^]a-zA-Z0-9_.[-]*'
+                                    THEN 0
+                                WHEN EXISTS (
+                                    SELECT 1
+                                    FROM json_each('["' || REPLACE(cand.value, '.', '","') || '"]') AS seg
+                                    WHERE seg.value = ''
+                                       OR EXISTS (
+                                           SELECT 1
+                                           FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                           WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                              OR (part.key > 0 AND (
+                                                  LENGTH(part.value) < 2
+                                                  OR SUBSTR(part.value, -1) != ']'
+                                                  OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                              ))
+                                       )
+                                )
+                                    THEN 0
+                                ELSE 1
+                            END)) AS ok
+                            WHERE scan.rest != ''
+                        )
+                        SELECT out FROM scan WHERE rest = ''
+                    )
+                END
             ELSE ''
         END
     )) AS sub_instr
@@ -1558,12 +1707,99 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE
             WHEN call_err.value IS NOT NULL THEN NULL
+            WHEN a.kind = 'human' AND a.instruction != '' THEN a.instruction
+            WHEN a.kind = 'human' AND json_type(a.config, '$.prompt') = 'text'
+                THEN a.config ->> '$.prompt'
+            WHEN a.kind = 'call'
+             AND (a.config ->> '$.op') = 'io.emit'
+             AND COALESCE(json_type(a.config, '$.arguments'), '') != 'object'
+             AND a.instruction != ''
+                THEN a.instruction
+        END
+    )) AS raw_tpl
+    JOIN json_each(json_array(
+        CASE
+            WHEN raw_tpl.value IS NULL OR INSTR(raw_tpl.value, '{') = 0 THEN raw_tpl.value
+            ELSE (
+                WITH RECURSIVE scan(rest, out) AS (
+                    SELECT raw_tpl.value, ''
+                    UNION ALL
+                    SELECT
+                        CASE
+                            WHEN op.value = 0 OR cl.value = 0 THEN ''
+                            WHEN esc.value = 1 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 2)
+                            WHEN esc.value = 0 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 1)
+                            ELSE tl.value
+                        END,
+                        scan.out || CASE
+                            WHEN op.value = 0 OR cl.value = 0 THEN scan.rest
+                            WHEN esc.value = 1 AND ok.value = 1
+                                THEN SUBSTR(scan.rest, 1, op.value - 1) || '{' || cand.value || '}'
+                            WHEN esc.value = 0 AND ok.value = 1
+                                THEN SUBSTR(scan.rest, 1, op.value - 1) || CASE
+                                    WHEN json_type(w.contexts, '$.' || w.active_task || '.input') = 'object'
+                                     AND json_type(w.contexts, '$.' || w.active_task || '.input.' || cand.value) IS NOT NULL THEN
+                                        CASE json_type(w.contexts, '$.' || w.active_task || '.input.' || cand.value)
+                                            WHEN 'text' THEN w.contexts ->> ('$.' || w.active_task || '.input.' || cand.value)
+                                            ELSE w.contexts -> ('$.' || w.active_task || '.input.' || cand.value)
+                                        END
+                                    ELSE '{' || cand.value || '}'
+                                END
+                            ELSE SUBSTR(scan.rest, 1, op.value)
+                        END
+                    FROM scan
+                    JOIN json_each(json_array(INSTR(scan.rest, '{'))) AS op
+                    JOIN json_each(json_array(CASE WHEN op.value > 0 THEN SUBSTR(scan.rest, op.value + 1) ELSE '' END)) AS tl
+                    JOIN json_each(json_array(CASE WHEN op.value > 0 THEN INSTR(tl.value, '}') ELSE 0 END)) AS cl
+                    JOIN json_each(json_array(CASE
+                        WHEN op.value > 0 AND cl.value > 0
+                         AND SUBSTR(scan.rest, op.value, 2) = '{{'
+                         AND SUBSTR(tl.value, cl.value, 2) = '}}'
+                            THEN 1
+                        ELSE 0
+                    END)) AS esc
+                    JOIN json_each(json_array(CASE
+                        WHEN op.value = 0 OR cl.value = 0 THEN ''
+                        WHEN esc.value = 1 THEN SUBSTR(tl.value, 2, cl.value - 2)
+                        ELSE SUBSTR(tl.value, 1, cl.value - 1)
+                    END)) AS cand
+                    JOIN json_each(json_array(CASE
+                        -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                        WHEN op.value = 0 OR cl.value = 0
+                          OR cand.value = ''
+                          OR cand.value GLOB '*[^]a-zA-Z0-9_.[-]*'
+                            THEN 0
+                        WHEN EXISTS (
+                            SELECT 1
+                            FROM json_each('["' || REPLACE(cand.value, '.', '","') || '"]') AS seg
+                            WHERE seg.value = ''
+                               OR EXISTS (
+                                   SELECT 1
+                                   FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                   WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                      OR (part.key > 0 AND (
+                                          LENGTH(part.value) < 2
+                                          OR SUBSTR(part.value, -1) != ']'
+                                          OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                      ))
+                               )
+                        )
+                            THEN 0
+                        ELSE 1
+                    END)) AS ok
+                    WHERE scan.rest != ''
+                )
+                SELECT out FROM scan WHERE rest = ''
+            )
+        END
+    )) AS rendered_tpl
+    JOIN json_each(json_array(
+        CASE
+            WHEN call_err.value IS NOT NULL THEN NULL
             WHEN a.kind = 'human' THEN json_object(
                 'prompt', CASE
-                    WHEN a.instruction != ''
-                        THEN render(a.instruction, json(w.contexts -> ('$.' || w.active_task || '.input')))
-                    WHEN json_type(a.config, '$.prompt') = 'text'
-                        THEN render(a.config ->> '$.prompt', json(w.contexts -> ('$.' || w.active_task || '.input')))
+                    WHEN rendered_tpl.value IS NOT NULL
+                        THEN rendered_tpl.value
                     WHEN json_type(w.contexts, '$.' || w.active_task || '.input.prompt') = 'text'
                         THEN w.contexts ->> ('$.' || w.active_task || '.input.prompt')
                     ELSE ''
@@ -1572,8 +1808,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHEN (a.config ->> '$.op') = 'io.emit' THEN CASE
                 WHEN json_type(a.config, '$.arguments') = 'object'
                     THEN json(resolved_args.value)
-                WHEN a.instruction != ''
-                    THEN json_object('text', render(a.instruction, json(w.contexts -> ('$.' || w.active_task || '.input'))))
+                WHEN rendered_tpl.value IS NOT NULL
+                    THEN json_object('text', rendered_tpl.value)
                 ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
             END
             WHEN (resolved.value ->> '$.server_kind') = 'sql' THEN json_object(
@@ -2036,8 +2272,81 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     LEFT JOIN agents AS c ON c.id = next_edge.value
     JOIN json_each(json_array(
         CASE
-            WHEN step_err.value IS NULL AND c.kind = 'llm' AND c.instruction != ''
-                THEN render(c.instruction, json(w.contexts -> ('$.' || w.active_task || '.scope')))
+            WHEN step_err.value IS NULL AND c.kind = 'llm' AND c.instruction != '' THEN
+                CASE
+                    WHEN INSTR(c.instruction, '{') = 0 THEN c.instruction
+                    ELSE (
+                        WITH RECURSIVE scan(rest, out) AS (
+                            SELECT c.instruction, ''
+                            UNION ALL
+                            SELECT
+                                CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                    WHEN esc.value = 1 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 2)
+                                    WHEN esc.value = 0 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 1)
+                                    ELSE tl.value
+                                END,
+                                scan.out || CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN scan.rest
+                                    WHEN esc.value = 1 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || '{' || cand.value || '}'
+                                    WHEN esc.value = 0 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || CASE
+                                            WHEN json_type(w.contexts, '$.' || w.active_task || '.scope') = 'object'
+                                             AND json_type(w.contexts, '$.' || w.active_task || '.scope.' || cand.value) IS NOT NULL THEN
+                                                CASE json_type(w.contexts, '$.' || w.active_task || '.scope.' || cand.value)
+                                                    WHEN 'text' THEN w.contexts ->> ('$.' || w.active_task || '.scope.' || cand.value)
+                                                    ELSE w.contexts -> ('$.' || w.active_task || '.scope.' || cand.value)
+                                                END
+                                            ELSE '{' || cand.value || '}'
+                                        END
+                                    ELSE SUBSTR(scan.rest, 1, op.value)
+                                END
+                            FROM scan
+                            JOIN json_each(json_array(INSTR(scan.rest, '{'))) AS op
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN SUBSTR(scan.rest, op.value + 1) ELSE '' END)) AS tl
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN INSTR(tl.value, '}') ELSE 0 END)) AS cl
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value > 0 AND cl.value > 0
+                                 AND SUBSTR(scan.rest, op.value, 2) = '{{'
+                                 AND SUBSTR(tl.value, cl.value, 2) = '}}'
+                                    THEN 1
+                                ELSE 0
+                            END)) AS esc
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                WHEN esc.value = 1 THEN SUBSTR(tl.value, 2, cl.value - 2)
+                                ELSE SUBSTR(tl.value, 1, cl.value - 1)
+                            END)) AS cand
+                            JOIN json_each(json_array(CASE
+                                -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                                WHEN op.value = 0 OR cl.value = 0
+                                  OR cand.value = ''
+                                  OR cand.value GLOB '*[^]a-zA-Z0-9_.[-]*'
+                                    THEN 0
+                                WHEN EXISTS (
+                                    SELECT 1
+                                    FROM json_each('["' || REPLACE(cand.value, '.', '","') || '"]') AS seg
+                                    WHERE seg.value = ''
+                                       OR EXISTS (
+                                           SELECT 1
+                                           FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                           WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                              OR (part.key > 0 AND (
+                                                  LENGTH(part.value) < 2
+                                                  OR SUBSTR(part.value, -1) != ']'
+                                                  OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                              ))
+                                       )
+                                )
+                                    THEN 0
+                                ELSE 1
+                            END)) AS ok
+                            WHERE scan.rest != ''
+                        )
+                        SELECT out FROM scan WHERE rest = ''
+                    )
+                END
             ELSE ''
         END
     )) AS child_instr
@@ -2504,8 +2813,81 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS child_scope
     JOIN json_each(json_array(
         CASE
-            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND c.kind = 'llm' AND c.instruction != ''
-                THEN render(c.instruction, child_scope.value)
+            WHEN fanout_err.value IS NULL AND total_items.value > 0 AND c.kind = 'llm' AND c.instruction != '' THEN
+                CASE
+                    WHEN INSTR(c.instruction, '{') = 0 THEN c.instruction
+                    ELSE (
+                        WITH RECURSIVE scan(rest, out) AS (
+                            SELECT c.instruction, ''
+                            UNION ALL
+                            SELECT
+                                CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                    WHEN esc.value = 1 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 2)
+                                    WHEN esc.value = 0 AND ok.value = 1 THEN SUBSTR(tl.value, cl.value + 1)
+                                    ELSE tl.value
+                                END,
+                                scan.out || CASE
+                                    WHEN op.value = 0 OR cl.value = 0 THEN scan.rest
+                                    WHEN esc.value = 1 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || '{' || cand.value || '}'
+                                    WHEN esc.value = 0 AND ok.value = 1
+                                        THEN SUBSTR(scan.rest, 1, op.value - 1) || CASE
+                                            WHEN json_type(child_scope.value) = 'object'
+                                             AND json_type(child_scope.value, '$.' || cand.value) IS NOT NULL THEN
+                                                CASE json_type(child_scope.value, '$.' || cand.value)
+                                                    WHEN 'text' THEN child_scope.value ->> ('$.' || cand.value)
+                                                    ELSE child_scope.value -> ('$.' || cand.value)
+                                                END
+                                            ELSE '{' || cand.value || '}'
+                                        END
+                                    ELSE SUBSTR(scan.rest, 1, op.value)
+                                END
+                            FROM scan
+                            JOIN json_each(json_array(INSTR(scan.rest, '{'))) AS op
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN SUBSTR(scan.rest, op.value + 1) ELSE '' END)) AS tl
+                            JOIN json_each(json_array(CASE WHEN op.value > 0 THEN INSTR(tl.value, '}') ELSE 0 END)) AS cl
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value > 0 AND cl.value > 0
+                                 AND SUBSTR(scan.rest, op.value, 2) = '{{'
+                                 AND SUBSTR(tl.value, cl.value, 2) = '}}'
+                                    THEN 1
+                                ELSE 0
+                            END)) AS esc
+                            JOIN json_each(json_array(CASE
+                                WHEN op.value = 0 OR cl.value = 0 THEN ''
+                                WHEN esc.value = 1 THEN SUBSTR(tl.value, 2, cl.value - 2)
+                                ELSE SUBSTR(tl.value, 1, cl.value - 1)
+                            END)) AS cand
+                            JOIN json_each(json_array(CASE
+                                -- Separate WHEN short-circuits quotes/backslashes before json_each split.
+                                WHEN op.value = 0 OR cl.value = 0
+                                  OR cand.value = ''
+                                  OR cand.value GLOB '*[^]a-zA-Z0-9_.[-]*'
+                                    THEN 0
+                                WHEN EXISTS (
+                                    SELECT 1
+                                    FROM json_each('["' || REPLACE(cand.value, '.', '","') || '"]') AS seg
+                                    WHERE seg.value = ''
+                                       OR EXISTS (
+                                           SELECT 1
+                                           FROM json_each('["' || REPLACE(seg.value, '[', '","') || '"]') AS part
+                                           WHERE (part.key = 0 AND (part.value = '' OR INSTR(part.value, ']') > 0))
+                                              OR (part.key > 0 AND (
+                                                  LENGTH(part.value) < 2
+                                                  OR SUBSTR(part.value, -1) != ']'
+                                                  OR SUBSTR(part.value, 1, LENGTH(part.value) - 1) GLOB '*[^0-9]*'
+                                              ))
+                                       )
+                                )
+                                    THEN 0
+                                ELSE 1
+                            END)) AS ok
+                            WHERE scan.rest != ''
+                        )
+                        SELECT out FROM scan WHERE rest = ''
+                    )
+                END
             ELSE ''
         END
     )) AS child_instr

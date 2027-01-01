@@ -107,6 +107,84 @@ def test_render_invalid_or_non_object_scope_leaves_placeholders(bad_scope: str |
         assert conn.execute("SELECT render('hi {x}', ?)", (bad_scope,)).fetchone()[0] == "hi {x}"
 
 
+@pytest.mark.parametrize(
+    ("template", "scope", "expected"),
+    [
+        ("Hello {name}!", {"name": "Ada"}, "Hello Ada!"),
+        ("{my-key_1}", {"my-key_1": "ok"}, "ok"),
+        ("{0} {a.0}", {"0": "zero", "a": {"0": "sub"}}, "zero sub"),
+        ("Note: {review.notes}", {"review": {"notes": "lgtm"}}, "Note: lgtm"),
+        (
+            "{items[0]}:{items[01]}:{matrix[1][0].name}",
+            {"items": ["x", "z"], "matrix": [[], [{"name": "y"}]]},
+            "x:z:y",
+        ),
+        (
+            "n={n} t={t} f={f} z={z} r={r}",
+            {"n": None, "t": True, "f": False, "z": 0, "r": 3.5},
+            "n=null t=true f=false z=0 r=3.5",
+        ),
+        ("obj={o} arr={a}", {"o": {"k": 1}, "a": [1, True]}, 'obj={"k":1} arr=[1,true]'),
+        ("keep {missing} and {review.none}", {"review": {}}, "keep {missing} and {review.none}"),
+        (
+            "oob {items[2]} str {s[0]} nested {a[0][1]} dict {d[0]}",
+            {"items": [1], "s": "ab", "a": ["xy"], "d": {"0": "x"}},
+            "oob {items[2]} str {s[0]} nested {a[0][1]} dict {d[0]}",
+        ),
+        ('Return {"verdict": "approved"}', {"verdict": "no"}, 'Return {"verdict": "approved"}'),
+        ('Nested {"outer": {"inner": 1}}', {"inner": 2}, 'Nested {"outer": {"inner": 1}}'),
+        ('Mixed {"a": {x}}', {"x": 7}, 'Mixed {"a": 7}'),
+        ("{} {{}}", {"": "nope"}, "{} {{}}"),
+        ("{{name}} {{absent}}", {"name": "Ada"}, "{name} {absent}"),
+        ("{{{name}}}", {"name": "Ada"}, "{{name}}"),
+        ("{{{{name}}}}", {"name": "Ada"}, "{{{name}}}"),
+        ("{{name}", {"name": "Ada"}, "{Ada"),
+        ("{name}}", {"name": "Ada"}, "Ada}"),
+        ("{{name}b}}", {"name": "Ada"}, "{Adab}}"),
+        ("{a{b}}", {"b": "B"}, "{aB}"),
+        ("{{a{b}}}", {"b": "B"}, "{{aB}}"),
+        ("{{not valid}}", {"not": "x"}, "{{not valid}}"),
+        ("{unclosed {name", {"name": "Ada"}, "{unclosed {name"),
+        ("{unclosed {name}", {"name": "Ada"}, "{unclosed Ada"),
+        ("a} {name}", {"name": "Ada"}, "a} Ada"),
+        ("{{x}}{x}", {"x": "V"}, "{x}V"),
+        ("{x}{{x}}", {"x": "V"}, "V{x}"),
+        (
+            "{.a} {a.} {a..b} {[0]} {a[]} {a[0} {a[0]]} {a]b} {a[-1]} {a[0]x}",
+            {"a": [1]},
+            "{.a} {a.} {a..b} {[0]} {a[]} {a[0} {a[0]]} {a]b} {a[-1]} {a[0]x}",
+        ),
+        ("{a}", {"a": "{b}", "b": "SECRET"}, "{b}"),
+        ("{a} {b}", {"a": "{{b}}", "b": "NO"}, "{{b}} NO"),
+        ('quotes " {x} \' {x} \\ {x}', {"x": "ok"}, 'quotes " ok \' ok \\ ok'),
+        ("line1\n{x}\nline2", {"x": "mid"}, "line1\nmid\nline2"),
+        ("café {u}", {"u": "héllo 🌍"}, "café héllo 🌍"),
+        ("plain text", {"a": 1}, "plain text"),
+        ("{empty}", {"empty": ""}, ""),
+    ],
+)
+def test_kernel_sql_template_edge_cases(
+    template: str,
+    scope: dict[str, Any],
+    expected: str,
+) -> None:
+    """Pure-SQL template scanning handles paths, escaping, JSON literals, and single-pass safety."""
+    seen_msgs: list[list[dict[str, Any]]] = []
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        eff = effects[0]
+        seen_msgs.append(eff["args"]["messages"])
+        return {eff["id"]: {"ok": True, "value": {"content": "ok"}}}
+
+    with closing(open_db()) as conn:
+        _add_agent(conn, "tpl", "llm", instruction=template)
+        ticks = list(run_kernel(conn, agent_id="tpl", input_data=scope, sys_fn=fake_sys))
+
+    assert ticks[-1].status == "done"
+    expected_msgs = [{"role": "system", "content": expected}] if expected != "" else []
+    assert seen_msgs == [expected_msgs]
+
+
 def test_render_all_five_kernel_sites() -> None:
     """render() applies to root llm, subagent, sequential, map, human, and io.emit instructions."""
     seen: list[tuple[str, Any]] = []
