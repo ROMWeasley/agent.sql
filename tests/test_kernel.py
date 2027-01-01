@@ -57,9 +57,9 @@ def test_init_db_rejects_unsupported_user_version() -> None:
             init_db(conn)
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 def test_init_db_rejects_old_schema_versions(version: int) -> None:
-    """init_db fails fast on older schema versions after bumping to v3."""
+    """init_db fails fast on older schema versions after bumping to v4."""
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.execute(f"PRAGMA user_version = {version}")
         with pytest.raises(RuntimeError, match=f"Unsupported schema version {version}"):

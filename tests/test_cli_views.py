@@ -415,12 +415,16 @@ def test_cli_entrypoints_help() -> None:
     assert "agent-sql" in proc_mod.stdout
 
 
-def test_schema_v3_tables_and_constraints() -> None:
-    """Schema v3 adds agent_children, agent_subagents, trace.contexts, and runs.messages guards."""
+def test_schema_v4_tables_and_constraints() -> None:
+    """Schema v4 defaults agents.kind='llm' and validates agent_tools safely without MCP FK."""
     import sqlite3
 
     with closing(open_db()) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        conn.execute("INSERT INTO agents (id) VALUES ('default_llm')")
+        assert (
+            conn.execute("SELECT kind FROM agents WHERE id = 'default_llm'").fetchone()[0] == "llm"
+        )
         conn.execute("INSERT INTO agents (id, kind) VALUES ('parent', 'sequential')")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('child', 'llm')")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('sub', 'llm')")
@@ -452,6 +456,63 @@ def test_schema_v3_tables_and_constraints() -> None:
             conn.execute(
                 "INSERT INTO agent_subagents (agent_id, subagent_id) VALUES ('child', 'sub')"
             )
+
+        # Relaxed FK allows explicit/wildcard MCP bindings with zero tools rows,
+        # while still enforcing identifier safety and flagging unknown python/sql tools.
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('mcp_srv', 'mcp', '{\"command\":[\"py\",\"s.py\"]}')"
+        )
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('py_srv', 'python')")
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('child', 'mcp_srv', 'remote_tool')"
+        )
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('child', 'mcp_srv', NULL)"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+                " VALUES ('child', 'mcp_srv', 'bad.name')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+                " VALUES ('child', 'mcp_srv', '')"
+            )
+        mcp_errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute("SELECT kind, entity_id FROM definition_errors").fetchall()
+        }
+        assert ("empty_tool_server_binding", "child->mcp_srv") not in mcp_errs
+        assert ("agent_unknown_tool", "child") not in mcp_errs
+
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('child', 'py_srv', 'ghost')"
+        )
+        all_errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute("SELECT kind, entity_id FROM definition_errors").fetchall()
+        }
+        assert ("agent_unknown_tool", "child") in all_errs
+        scoped_errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute(
+                "SELECT kind, entity_id FROM agent_definition_errors"
+                " WHERE root_agent_id = 'parent'"
+            ).fetchall()
+        }
+        assert ("agent_unknown_tool", "child") in scoped_errs
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM agent_definition_errors WHERE root_agent_id = 'default_llm'"
+                " AND kind = 'agent_unknown_tool'"
+            ).fetchone()[0]
+            == 0
+        )
 
         run_id = int(
             conn.execute("INSERT INTO runs (agent_id) VALUES ('child') RETURNING id").fetchone()[0]

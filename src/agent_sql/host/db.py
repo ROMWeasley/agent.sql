@@ -4,7 +4,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernel"
 _SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 
@@ -65,7 +65,7 @@ def connect_readonly_db(path: str | Path) -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """Apply pragmas and idempotently ensure the v3 schema and default settings exist."""
+    """Apply pragmas and idempotently ensure the v4 schema and default settings exist."""
     _apply_pragmas(conn)
     # WAL lets readers/writers operate concurrently while the kernel cursor stays open.
     conn.execute("PRAGMA journal_mode = WAL")

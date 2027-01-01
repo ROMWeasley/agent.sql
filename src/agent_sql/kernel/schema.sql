@@ -1,4 +1,4 @@
--- Idempotent v3 schema applied on every open_db() call; safe against existing data
+-- Idempotent v4 schema applied on every open_db() call; safe against existing data
 -- because tables use IF NOT EXISTS and defaults use INSERT OR IGNORE.
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS models (
 CREATE TABLE IF NOT EXISTS agents (
     id           TEXT PRIMARY KEY
                  CHECK (id != '' AND id NOT GLOB '*[^a-zA-Z0-9_-]*'),
-    kind         TEXT NOT NULL
+    kind         TEXT NOT NULL DEFAULT 'llm'
                  CHECK (kind IN ('llm', 'call', 'human', 'sequential', 'parallel', 'loop', 'router', 'map')),
     model_id     TEXT,
     instruction  TEXT NOT NULL DEFAULT '',
@@ -73,12 +73,13 @@ CREATE TABLE IF NOT EXISTS tools (
     PRIMARY KEY (server_id, name)
 );
 
--- tool_name = NULL binds every tool registered under server_id.
+-- tool_name = NULL binds every tool registered/discovered under server_id.
+-- Non-MCP catalog membership is enforced in views.sql so MCP servers need no pre-populated tools rows.
 CREATE TABLE IF NOT EXISTS agent_tools (
     agent_id  TEXT NOT NULL REFERENCES agents(id),
     server_id TEXT NOT NULL REFERENCES tool_servers(id),
-    tool_name TEXT,
-    FOREIGN KEY (server_id, tool_name) REFERENCES tools(server_id, name)
+    tool_name TEXT
+              CHECK (tool_name IS NULL OR (tool_name != '' AND tool_name NOT GLOB '*[^a-zA-Z0-9_-]*'))
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tools_binding
@@ -146,4 +147,4 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('effect_timeout_s', '60');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('llm_max_retries', '0');
 
 -- Checked by host/db.py on open to fail fast on incompatible schema versions.
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;

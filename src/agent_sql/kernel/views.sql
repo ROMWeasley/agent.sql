@@ -1008,11 +1008,30 @@ HAVING COUNT(DISTINCT t.server_id) > 1
 UNION ALL
 
 SELECT
+    'agent_unknown_tool' AS kind,
+    at.agent_id AS entity_id,
+    'agent binds unknown tool on ' || ts.kind || ' server ' || at.server_id || ': ' || at.tool_name AS message
+FROM agent_tools AS at
+JOIN tool_servers AS ts ON ts.id = at.server_id
+WHERE ts.kind != 'mcp'
+  AND at.tool_name IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM tools AS t
+      WHERE t.server_id = at.server_id
+        AND t.name = at.tool_name
+  )
+
+UNION ALL
+
+SELECT
     'empty_tool_server_binding' AS kind,
     at.agent_id || '->' || at.server_id AS entity_id,
     'wildcard binding references a tool server with no registered tools' AS message
 FROM agent_tools AS at
-WHERE at.tool_name IS NULL
+JOIN tool_servers AS ts ON ts.id = at.server_id
+WHERE ts.kind != 'mcp'
+  AND at.tool_name IS NULL
   AND NOT EXISTS (
       SELECT 1 FROM tools AS t WHERE t.server_id = at.server_id
   )
@@ -1466,7 +1485,14 @@ SELECT
         SELECT COUNT(*)
         FROM effects AS e
         WHERE e.run_id = r.id
-          AND e.op IN ('py.call', 'mcp.call', 'sql.query')
+          AND (
+              e.op IN ('py.call', 'mcp.call', 'sql.query')
+              OR (
+                  e.op = 'http.post'
+                  AND json_type(e.args, '$.body.method') = 'text'
+                  AND (e.args ->> '$.body.method') = 'tools/call'
+              )
+          )
     ) AS tool_calls,
     COALESCE(CAST(r.usage ->> '$.tokens' AS INTEGER), 0) AS tokens,
     COALESCE(CAST(r.usage ->> '$.input_tokens' AS INTEGER), 0) AS input_tokens,

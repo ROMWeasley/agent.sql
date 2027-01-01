@@ -158,12 +158,29 @@ def test_registry_sync_and_agent_tools_constraints() -> None:
                 "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
                 " VALUES ('assistant', 'python', NULL)"
             )
-        # Nonexistent explicit tool name fails FK check.
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
-                " VALUES ('assistant', 'python', 'ghost')"
-            )
+        # Nonexistent explicit python tool name is allowed by relaxed FK (for MCP)
+        # and flagged by definition_errors / agent_definition_errors.
+        conn.execute(
+            "INSERT INTO agent_tools (agent_id, server_id, tool_name)"
+            " VALUES ('assistant', 'python', 'ghost')"
+        )
+        assert (
+            "agent_unknown_tool",
+            "assistant",
+        ) in {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute("SELECT kind, entity_id FROM definition_errors").fetchall()
+        }
+        assert (
+            "agent_unknown_tool",
+            "assistant",
+        ) in {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute(
+                "SELECT kind, entity_id FROM agent_definition_errors"
+                " WHERE root_agent_id = 'assistant'"
+            ).fetchall()
+        }
 
 
 def test_kernel_with_bound_tools_keeps_coroutine_plan() -> None:
