@@ -1046,7 +1046,9 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                          AND TRIM(COALESCE(resolved.value ->> '$.body', '')) = ''
                             THEN 'SQL tool requires a non-empty SQL body: '
                                 || (resolved.value ->> '$.server_id') || '.' || (resolved.value ->> '$.name')
-                        ELSE 'Tool arguments must be a JSON object'
+                        WHEN parsed_args.value IS NULL
+                            THEN 'Tool arguments must be a JSON object'
+                        ELSE schema_err.value
                     END
                 )
             ),
@@ -1164,11 +1166,421 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 THEN tc.value ->> '$.function.arguments'
         END
     )) AS parsed_args
+    JOIN json_each(json_array(
+        CASE
+            WHEN parsed_args.value IS NULL THEN NULL
+            WHEN resolved.value IS NOT NULL AND sub.id IS NOT NULL THEN NULL
+            WHEN sub.id IS NOT NULL THEN
+                CASE
+                    WHEN sub.input_schema IS NOT NULL AND json_type(sub.input_schema) = 'object'
+                        THEN sub.input_schema
+                    WHEN sub.kind = 'llm'
+                        THEN '{"type":"object","properties":{"prompt":{"type":"string"}}}'
+                    ELSE '{"type":"object","properties":{}}'
+                END
+            WHEN resolved.value IS NOT NULL
+             AND (
+                 (resolved.value ->> '$.server_kind') IN ('python', 'mcp')
+                 OR (
+                     (resolved.value ->> '$.server_kind') = 'sql'
+                     AND TRIM(COALESCE(resolved.value ->> '$.body', '')) != ''
+                 )
+             )
+             AND json_type(resolved.value, '$.input_schema') = 'object'
+                THEN resolved.value -> '$.input_schema'
+        END
+    )) AS target_schema
+    JOIN json_each(json_array(
+        CASE
+            WHEN target_schema.value IS NOT NULL THEN (
+                WITH RECURSIVE chk(path, val, vtype, sch, depth) AS (
+                    SELECT '', parsed_args.value, json_type(parsed_args.value), target_schema.value, 0
+                    UNION ALL
+                    SELECT
+                        chk.path || '[' || e.key || ']',
+                        CASE e.type
+                            WHEN 'object' THEN json(e.value)
+                            WHEN 'array'  THEN json(e.value)
+                            WHEN 'true'   THEN 'true'
+                            WHEN 'false'  THEN 'false'
+                            WHEN 'null'   THEN 'null'
+                            ELSE json_quote(e.value)
+                        END,
+                        e.type,
+                        json(chk.sch -> '$.items'),
+                        chk.depth + 1
+                    FROM chk
+                    JOIN json_each(chk.val) AS e
+                    WHERE chk.vtype = 'array'
+                      AND json_type(chk.sch, '$.items') = 'object'
+                      AND chk.depth < 16
+                    UNION ALL
+                    SELECT
+                        CASE WHEN chk.path = '' THEN e.key ELSE chk.path || '.' || e.key END,
+                        CASE e.type
+                            WHEN 'object' THEN json(e.value)
+                            WHEN 'array'  THEN json(e.value)
+                            WHEN 'true'   THEN 'true'
+                            WHEN 'false'  THEN 'false'
+                            WHEN 'null'   THEN 'null'
+                            ELSE json_quote(e.value)
+                        END,
+                        e.type,
+                        COALESCE(
+                            (
+                                SELECT json(p.value)
+                                FROM json_each(
+                                    CASE
+                                        WHEN json_type(chk.sch, '$.properties') = 'object'
+                                            THEN chk.sch -> '$.properties'
+                                        ELSE '{}'
+                                    END
+                                ) AS p
+                                WHERE p.key = e.key AND p.type = 'object'
+                            ),
+                            CASE
+                                WHEN json_type(chk.sch, '$.additionalProperties') = 'object'
+                                    THEN json(chk.sch -> '$.additionalProperties')
+                            END
+                        ),
+                        chk.depth + 1
+                    FROM chk
+                    JOIN json_each(chk.val) AS e
+                    WHERE chk.vtype = 'object'
+                      AND chk.depth < 16
+                      AND (
+                          EXISTS (
+                              SELECT 1
+                              FROM json_each(
+                                  CASE
+                                      WHEN json_type(chk.sch, '$.properties') = 'object'
+                                          THEN chk.sch -> '$.properties'
+                                      ELSE '{}'
+                                  END
+                              ) AS p
+                              WHERE p.key = e.key AND p.type = 'object'
+                          )
+                          OR (
+                              NOT EXISTS (
+                                  SELECT 1
+                                  FROM json_each(
+                                      CASE
+                                          WHEN json_type(chk.sch, '$.properties') = 'object'
+                                              THEN chk.sch -> '$.properties'
+                                          ELSE '{}'
+                                      END
+                                  ) AS p
+                                  WHERE p.key = e.key
+                              )
+                              AND json_type(chk.sch, '$.additionalProperties') = 'object'
+                          )
+                      )
+                )
+                SELECT err
+                FROM (
+                    SELECT
+                        chk.depth,
+                        chk.path,
+                        CASE
+                            WHEN json_type(chk.sch, '$.type') = 'text'
+                             AND (chk.sch ->> '$.type') IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                             AND NOT (
+                                 ((chk.sch ->> '$.type') = 'string'  AND chk.vtype = 'text')
+                                 OR ((chk.sch ->> '$.type') = 'integer' AND chk.vtype = 'integer')
+                                 OR ((chk.sch ->> '$.type') = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                 OR ((chk.sch ->> '$.type') = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                 OR ((chk.sch ->> '$.type') = 'null'    AND chk.vtype = 'null')
+                                 OR ((chk.sch ->> '$.type') = 'array'   AND chk.vtype = 'array')
+                                 OR ((chk.sch ->> '$.type') = 'object'  AND chk.vtype = 'object')
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' must be ' || (chk.sch ->> '$.type')
+                            WHEN json_type(chk.sch, '$.type') = 'array'
+                             AND EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.type') AS t
+                                 WHERE t.type = 'text'
+                                   AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.type') AS t
+                                 WHERE t.type = 'text'
+                                   AND (
+                                       (t.value = 'string'  AND chk.vtype = 'text')
+                                       OR (t.value = 'integer' AND chk.vtype = 'integer')
+                                       OR (t.value = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                       OR (t.value = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                       OR (t.value = 'null'    AND chk.vtype = 'null')
+                                       OR (t.value = 'array'   AND chk.vtype = 'array')
+                                       OR (t.value = 'object'  AND chk.vtype = 'object')
+                                   )
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' must be one of ' || (chk.sch -> '$.type')
+                            WHEN json_type(chk.sch, '$.enum') = 'array'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.enum') AS m
+                                 WHERE CASE
+                                     WHEN chk.vtype IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                         THEN (chk.val ->> '$') = m.value
+                                     WHEN chk.vtype != m.type THEN 0
+                                     WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                     WHEN m.type = 'text' THEN (chk.val ->> '$') = m.value
+                                     ELSE json(chk.val) = json(m.value)
+                                 END
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' must be one of ' || (chk.sch -> '$.enum')
+                            WHEN json_type(chk.sch, '$.anyOf') = 'array'
+                             AND EXISTS (SELECT 1 FROM json_each(chk.sch -> '$.anyOf') AS b WHERE b.type = 'object')
+                             AND NOT EXISTS (
+                                 SELECT 1
+                                 FROM json_each(chk.sch -> '$.anyOf') AS b
+                                 WHERE b.type = 'object'
+                                   AND (
+                                       COALESCE(json_type(b.value, '$.type'), '') != 'text'
+                                       OR (b.value ->> '$.type') NOT IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                       OR ((b.value ->> '$.type') = 'string'  AND chk.vtype = 'text')
+                                       OR ((b.value ->> '$.type') = 'integer' AND chk.vtype = 'integer')
+                                       OR ((b.value ->> '$.type') = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                       OR ((b.value ->> '$.type') = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                       OR ((b.value ->> '$.type') = 'null'    AND chk.vtype = 'null')
+                                       OR ((b.value ->> '$.type') = 'array'   AND chk.vtype = 'array')
+                                       OR ((b.value ->> '$.type') = 'object'  AND chk.vtype = 'object')
+                                   )
+                                   AND (
+                                       COALESCE(json_type(b.value, '$.type'), '') != 'array'
+                                       OR NOT EXISTS (
+                                           SELECT 1 FROM json_each(b.value -> '$.type') AS t
+                                           WHERE t.type = 'text'
+                                             AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                       )
+                                       OR EXISTS (
+                                           SELECT 1 FROM json_each(b.value -> '$.type') AS t
+                                           WHERE t.type = 'text'
+                                             AND (
+                                                 (t.value = 'string'  AND chk.vtype = 'text')
+                                                 OR (t.value = 'integer' AND chk.vtype = 'integer')
+                                                 OR (t.value = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                                 OR (t.value = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                                 OR (t.value = 'null'    AND chk.vtype = 'null')
+                                                 OR (t.value = 'array'   AND chk.vtype = 'array')
+                                                 OR (t.value = 'object'  AND chk.vtype = 'object')
+                                             )
+                                       )
+                                   )
+                                   AND (
+                                       COALESCE(json_type(b.value, '$.enum'), '') != 'array'
+                                       OR EXISTS (
+                                           SELECT 1 FROM json_each(b.value -> '$.enum') AS m
+                                           WHERE CASE
+                                               WHEN chk.vtype IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                                   THEN (chk.val ->> '$') = m.value
+                                               WHEN chk.vtype != m.type THEN 0
+                                               WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                               WHEN m.type = 'text' THEN (chk.val ->> '$') = m.value
+                                               ELSE json(chk.val) = json(m.value)
+                                           END
+                                       )
+                                   )
+                                   AND (
+                                       chk.vtype != 'array'
+                                       OR COALESCE(json_type(b.value, '$.items'), '') != 'object'
+                                       OR NOT EXISTS (
+                                           SELECT 1 FROM json_each(chk.val) AS item
+                                           WHERE (
+                                               COALESCE(json_type(b.value, '$.items.type'), '') = 'text'
+                                               AND (b.value ->> '$.items.type') IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                               AND NOT (
+                                                   ((b.value ->> '$.items.type') = 'string'  AND item.type = 'text')
+                                                   OR ((b.value ->> '$.items.type') = 'integer' AND item.type = 'integer')
+                                                   OR ((b.value ->> '$.items.type') = 'number'  AND item.type IN ('integer', 'real'))
+                                                   OR ((b.value ->> '$.items.type') = 'boolean' AND item.type IN ('true', 'false'))
+                                                   OR ((b.value ->> '$.items.type') = 'null'    AND item.type = 'null')
+                                                   OR ((b.value ->> '$.items.type') = 'array'   AND item.type = 'array')
+                                                   OR ((b.value ->> '$.items.type') = 'object'  AND item.type = 'object')
+                                               )
+                                           )
+                                           OR (
+                                               COALESCE(json_type(b.value, '$.items.type'), '') = 'array'
+                                               AND EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.items.type') AS t
+                                                   WHERE t.type = 'text'
+                                                     AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                               )
+                                               AND NOT EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.items.type') AS t
+                                                   WHERE t.type = 'text'
+                                                     AND (
+                                                         (t.value = 'string'  AND item.type = 'text')
+                                                         OR (t.value = 'integer' AND item.type = 'integer')
+                                                         OR (t.value = 'number'  AND item.type IN ('integer', 'real'))
+                                                         OR (t.value = 'boolean' AND item.type IN ('true', 'false'))
+                                                         OR (t.value = 'null'    AND item.type = 'null')
+                                                         OR (t.value = 'array'   AND item.type = 'array')
+                                                         OR (t.value = 'object'  AND item.type = 'object')
+                                                     )
+                                               )
+                                           )
+                                           OR (
+                                               COALESCE(json_type(b.value, '$.items.enum'), '') = 'array'
+                                               AND NOT EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.items.enum') AS m
+                                                   WHERE CASE
+                                                       WHEN item.type IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                                           THEN item.value = m.value
+                                                       WHEN item.type != m.type THEN 0
+                                                       WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                                       WHEN m.type = 'text' THEN item.value = m.value
+                                                       ELSE json(item.value) = json(m.value)
+                                                   END
+                                               )
+                                           )
+                                       )
+                                   )
+                                   AND (
+                                       chk.vtype != 'object'
+                                       OR (
+                                           (
+                                               COALESCE(json_type(b.value, '$.required'), '') != 'array'
+                                               OR NOT EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.required') AS req
+                                                   WHERE req.type = 'text'
+                                                     AND NOT EXISTS (SELECT 1 FROM json_each(chk.val) AS k WHERE k.key = req.value)
+                                               )
+                                           )
+                                           AND (
+                                               COALESCE(json_type(b.value, '$.additionalProperties'), '') != 'false'
+                                               OR NOT EXISTS (
+                                                   SELECT 1 FROM json_each(chk.val) AS k
+                                                   WHERE NOT EXISTS (
+                                                       SELECT 1
+                                                       FROM json_each(CASE WHEN json_type(b.value, '$.properties') = 'object' THEN b.value -> '$.properties' ELSE '{}' END) AS p
+                                                       WHERE p.key = k.key
+                                                   )
+                                               )
+                                           )
+                                           AND (
+                                               COALESCE(json_type(b.value, '$.additionalProperties'), '') != 'object'
+                                               OR NOT EXISTS (
+                                                   SELECT 1 FROM json_each(chk.val) AS k
+                                                   WHERE NOT EXISTS (
+                                                       SELECT 1
+                                                       FROM json_each(CASE WHEN json_type(b.value, '$.properties') = 'object' THEN b.value -> '$.properties' ELSE '{}' END) AS p
+                                                       WHERE p.key = k.key
+                                                   )
+                                                   AND (
+                                                       (
+                                                           COALESCE(json_type(b.value, '$.additionalProperties.type'), '') = 'text'
+                                                           AND (b.value ->> '$.additionalProperties.type') IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                                           AND NOT (
+                                                               ((b.value ->> '$.additionalProperties.type') = 'string'  AND k.type = 'text')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'integer' AND k.type = 'integer')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'number'  AND k.type IN ('integer', 'real'))
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'boolean' AND k.type IN ('true', 'false'))
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'null'    AND k.type = 'null')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'array'   AND k.type = 'array')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'object'  AND k.type = 'object')
+                                                           )
+                                                       )
+                                                       OR (
+                                                           COALESCE(json_type(b.value, '$.additionalProperties.type'), '') = 'array'
+                                                           AND EXISTS (
+                                                               SELECT 1 FROM json_each(b.value -> '$.additionalProperties.type') AS t
+                                                               WHERE t.type = 'text'
+                                                                 AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                                           )
+                                                           AND NOT EXISTS (
+                                                               SELECT 1 FROM json_each(b.value -> '$.additionalProperties.type') AS t
+                                                               WHERE t.type = 'text'
+                                                                 AND (
+                                                                     (t.value = 'string'  AND k.type = 'text')
+                                                                     OR (t.value = 'integer' AND k.type = 'integer')
+                                                                     OR (t.value = 'number'  AND k.type IN ('integer', 'real'))
+                                                                     OR (t.value = 'boolean' AND k.type IN ('true', 'false'))
+                                                                     OR (t.value = 'null'    AND k.type = 'null')
+                                                                     OR (t.value = 'array'   AND k.type = 'array')
+                                                                     OR (t.value = 'object'  AND k.type = 'object')
+                                                                 )
+                                                           )
+                                                       )
+                                                       OR (
+                                                           COALESCE(json_type(b.value, '$.additionalProperties.enum'), '') = 'array'
+                                                           AND NOT EXISTS (
+                                                               SELECT 1 FROM json_each(b.value -> '$.additionalProperties.enum') AS m
+                                                               WHERE CASE
+                                                                   WHEN k.type IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                                                       THEN k.value = m.value
+                                                                   WHEN k.type != m.type THEN 0
+                                                                   WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                                                   WHEN m.type = 'text' THEN k.value = m.value
+                                                                   ELSE json(k.value) = json(m.value)
+                                                               END
+                                                           )
+                                                       )
+                                                   )
+                                               )
+                                           )
+                                       )
+                                   )
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' does not match expected schema'
+                            WHEN chk.vtype = 'object'
+                             AND json_type(chk.sch, '$.required') = 'array'
+                             AND EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.required') AS req
+                                 WHERE req.type = 'text'
+                                   AND NOT EXISTS (SELECT 1 FROM json_each(chk.val) AS k WHERE k.key = req.value)
+                             )
+                                THEN 'Missing required argument ' || quote((
+                                    SELECT req.value FROM json_each(chk.sch -> '$.required') AS req
+                                    WHERE req.type = 'text'
+                                      AND NOT EXISTS (SELECT 1 FROM json_each(chk.val) AS k WHERE k.key = req.value)
+                                    ORDER BY req.key ASC
+                                    LIMIT 1
+                                )) || CASE WHEN chk.path != '' THEN ' in ' || chk.path ELSE '' END
+                            WHEN chk.vtype = 'object'
+                             AND json_type(chk.sch, '$.additionalProperties') = 'false'
+                             AND EXISTS (
+                                 SELECT 1 FROM json_each(chk.val) AS k
+                                 WHERE NOT EXISTS (
+                                     SELECT 1
+                                     FROM json_each(
+                                         CASE
+                                             WHEN json_type(chk.sch, '$.properties') = 'object'
+                                                 THEN chk.sch -> '$.properties'
+                                             ELSE '{}'
+                                         END
+                                     ) AS p
+                                     WHERE p.key = k.key
+                                 )
+                             )
+                                THEN 'Unexpected argument ' || quote((
+                                    SELECT k.key FROM json_each(chk.val) AS k
+                                    WHERE NOT EXISTS (
+                                        SELECT 1
+                                        FROM json_each(
+                                            CASE
+                                                WHEN json_type(chk.sch, '$.properties') = 'object'
+                                                    THEN chk.sch -> '$.properties'
+                                                ELSE '{}'
+                                            END
+                                        ) AS p
+                                        WHERE p.key = k.key
+                                    )
+                                    ORDER BY k.key ASC
+                                    LIMIT 1
+                                )) || CASE WHEN chk.path != '' THEN ' in ' || chk.path ELSE '' END
+                        END AS err
+                    FROM chk
+                )
+                WHERE err IS NOT NULL
+                ORDER BY depth ASC, path ASC
+                LIMIT 1
+            )
+        END
+    )) AS schema_err
     JOIN json_each(json_array(json_array_length(w.contexts, '$.' || w.active_task || '.tool_queue') > 1)) AS more
     JOIN json_each(json_array(
         CASE
             WHEN resolved.value IS NOT NULL AND sub.id IS NOT NULL THEN NULL
-            WHEN sub.id IS NOT NULL AND parsed_args.value IS NOT NULL
+            WHEN sub.id IS NOT NULL AND parsed_args.value IS NOT NULL AND schema_err.value IS NULL
                 THEN 't' || (w.seq + 1)
             WHEN resolved.value IS NOT NULL
              AND (
@@ -1179,6 +1591,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                  )
              )
              AND parsed_args.value IS NOT NULL
+             AND schema_err.value IS NULL
                 THEN 'e' || (w.seq + 1)
         END
     )) AS dep_id
@@ -1401,21 +1814,21 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
 
     UNION ALL
 
-    -- REDUCE (call_step, ready): validate config/tool and enqueue py.call, io.emit, or human.ask.
-    -- Config errors fail the task cleanly with zero sys() calls.
+    -- REDUCE (call_step, ready): validate config/tool/input_schema and enqueue py.call, sql.query, mcp.call, io.emit, or human.ask.
+    -- Config and schema errors fail the task cleanly with zero sys() calls.
     SELECT
         w.tick + 1,
-        CASE WHEN call_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
+        CASE WHEN final_err.value IS NULL THEN w.seq + 1 ELSE w.seq END,
         'running',
         'sched',
         NULL,
         CASE
-            WHEN call_err.value IS NOT NULL THEN
+            WHEN final_err.value IS NOT NULL THEN
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'failed',
                     '$.' || w.active_task || '.waiting_on', json('[]'),
-                    '$.' || w.active_task || '.result', json_object('error', call_err.value)
+                    '$.' || w.active_task || '.result', json_object('error', final_err.value)
                 )
             ELSE
                 json_set(
@@ -1426,7 +1839,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END,
         w.contexts,
         CASE
-            WHEN call_err.value IS NULL
+            WHEN final_err.value IS NULL
                 THEN json_insert(w.pending, '$[#]', json(eff_spec.value))
             ELSE w.pending
         END,
@@ -1713,7 +2126,407 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS resolved_args
     JOIN json_each(json_array(
         CASE
-            WHEN call_err.value IS NOT NULL THEN NULL
+            WHEN call_err.value IS NULL AND resolved.value IS NOT NULL THEN
+                CASE
+                    WHEN json_type(a.config, '$.arguments') = 'object'
+                        THEN resolved_args.value
+                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
+                END
+        END
+    )) AS call_args
+    JOIN json_each(json_array(
+        CASE
+            WHEN call_args.value IS NOT NULL AND json_type(call_args.value) != 'object'
+                THEN 'Tool arguments must be a JSON object'
+            WHEN call_args.value IS NOT NULL
+             AND json_type(resolved.value, '$.input_schema') = 'object' THEN (
+                WITH RECURSIVE chk(path, val, vtype, sch, depth) AS (
+                    SELECT '', call_args.value, json_type(call_args.value), resolved.value -> '$.input_schema', 0
+                    UNION ALL
+                    SELECT
+                        chk.path || '[' || e.key || ']',
+                        CASE e.type
+                            WHEN 'object' THEN json(e.value)
+                            WHEN 'array'  THEN json(e.value)
+                            WHEN 'true'   THEN 'true'
+                            WHEN 'false'  THEN 'false'
+                            WHEN 'null'   THEN 'null'
+                            ELSE json_quote(e.value)
+                        END,
+                        e.type,
+                        json(chk.sch -> '$.items'),
+                        chk.depth + 1
+                    FROM chk
+                    JOIN json_each(chk.val) AS e
+                    WHERE chk.vtype = 'array'
+                      AND json_type(chk.sch, '$.items') = 'object'
+                      AND chk.depth < 16
+                    UNION ALL
+                    SELECT
+                        CASE WHEN chk.path = '' THEN e.key ELSE chk.path || '.' || e.key END,
+                        CASE e.type
+                            WHEN 'object' THEN json(e.value)
+                            WHEN 'array'  THEN json(e.value)
+                            WHEN 'true'   THEN 'true'
+                            WHEN 'false'  THEN 'false'
+                            WHEN 'null'   THEN 'null'
+                            ELSE json_quote(e.value)
+                        END,
+                        e.type,
+                        COALESCE(
+                            (
+                                SELECT json(p.value)
+                                FROM json_each(
+                                    CASE
+                                        WHEN json_type(chk.sch, '$.properties') = 'object'
+                                            THEN chk.sch -> '$.properties'
+                                        ELSE '{}'
+                                    END
+                                ) AS p
+                                WHERE p.key = e.key AND p.type = 'object'
+                            ),
+                            CASE
+                                WHEN json_type(chk.sch, '$.additionalProperties') = 'object'
+                                    THEN json(chk.sch -> '$.additionalProperties')
+                            END
+                        ),
+                        chk.depth + 1
+                    FROM chk
+                    JOIN json_each(chk.val) AS e
+                    WHERE chk.vtype = 'object'
+                      AND chk.depth < 16
+                      AND (
+                          EXISTS (
+                              SELECT 1
+                              FROM json_each(
+                                  CASE
+                                      WHEN json_type(chk.sch, '$.properties') = 'object'
+                                          THEN chk.sch -> '$.properties'
+                                      ELSE '{}'
+                                  END
+                              ) AS p
+                              WHERE p.key = e.key AND p.type = 'object'
+                          )
+                          OR (
+                              NOT EXISTS (
+                                  SELECT 1
+                                  FROM json_each(
+                                      CASE
+                                          WHEN json_type(chk.sch, '$.properties') = 'object'
+                                              THEN chk.sch -> '$.properties'
+                                          ELSE '{}'
+                                      END
+                                  ) AS p
+                                  WHERE p.key = e.key
+                              )
+                              AND json_type(chk.sch, '$.additionalProperties') = 'object'
+                          )
+                      )
+                )
+                SELECT err
+                FROM (
+                    SELECT
+                        chk.depth,
+                        chk.path,
+                        CASE
+                            WHEN json_type(chk.sch, '$.type') = 'text'
+                             AND (chk.sch ->> '$.type') IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                             AND NOT (
+                                 ((chk.sch ->> '$.type') = 'string'  AND chk.vtype = 'text')
+                                 OR ((chk.sch ->> '$.type') = 'integer' AND chk.vtype = 'integer')
+                                 OR ((chk.sch ->> '$.type') = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                 OR ((chk.sch ->> '$.type') = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                 OR ((chk.sch ->> '$.type') = 'null'    AND chk.vtype = 'null')
+                                 OR ((chk.sch ->> '$.type') = 'array'   AND chk.vtype = 'array')
+                                 OR ((chk.sch ->> '$.type') = 'object'  AND chk.vtype = 'object')
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' must be ' || (chk.sch ->> '$.type')
+                            WHEN json_type(chk.sch, '$.type') = 'array'
+                             AND EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.type') AS t
+                                 WHERE t.type = 'text'
+                                   AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.type') AS t
+                                 WHERE t.type = 'text'
+                                   AND (
+                                       (t.value = 'string'  AND chk.vtype = 'text')
+                                       OR (t.value = 'integer' AND chk.vtype = 'integer')
+                                       OR (t.value = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                       OR (t.value = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                       OR (t.value = 'null'    AND chk.vtype = 'null')
+                                       OR (t.value = 'array'   AND chk.vtype = 'array')
+                                       OR (t.value = 'object'  AND chk.vtype = 'object')
+                                   )
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' must be one of ' || (chk.sch -> '$.type')
+                            WHEN json_type(chk.sch, '$.enum') = 'array'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.enum') AS m
+                                 WHERE CASE
+                                     WHEN chk.vtype IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                         THEN (chk.val ->> '$') = m.value
+                                     WHEN chk.vtype != m.type THEN 0
+                                     WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                     WHEN m.type = 'text' THEN (chk.val ->> '$') = m.value
+                                     ELSE json(chk.val) = json(m.value)
+                                 END
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' must be one of ' || (chk.sch -> '$.enum')
+                            WHEN json_type(chk.sch, '$.anyOf') = 'array'
+                             AND EXISTS (SELECT 1 FROM json_each(chk.sch -> '$.anyOf') AS b WHERE b.type = 'object')
+                             AND NOT EXISTS (
+                                 SELECT 1
+                                 FROM json_each(chk.sch -> '$.anyOf') AS b
+                                 WHERE b.type = 'object'
+                                   AND (
+                                       COALESCE(json_type(b.value, '$.type'), '') != 'text'
+                                       OR (b.value ->> '$.type') NOT IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                       OR ((b.value ->> '$.type') = 'string'  AND chk.vtype = 'text')
+                                       OR ((b.value ->> '$.type') = 'integer' AND chk.vtype = 'integer')
+                                       OR ((b.value ->> '$.type') = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                       OR ((b.value ->> '$.type') = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                       OR ((b.value ->> '$.type') = 'null'    AND chk.vtype = 'null')
+                                       OR ((b.value ->> '$.type') = 'array'   AND chk.vtype = 'array')
+                                       OR ((b.value ->> '$.type') = 'object'  AND chk.vtype = 'object')
+                                   )
+                                   AND (
+                                       COALESCE(json_type(b.value, '$.type'), '') != 'array'
+                                       OR NOT EXISTS (
+                                           SELECT 1 FROM json_each(b.value -> '$.type') AS t
+                                           WHERE t.type = 'text'
+                                             AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                       )
+                                       OR EXISTS (
+                                           SELECT 1 FROM json_each(b.value -> '$.type') AS t
+                                           WHERE t.type = 'text'
+                                             AND (
+                                                 (t.value = 'string'  AND chk.vtype = 'text')
+                                                 OR (t.value = 'integer' AND chk.vtype = 'integer')
+                                                 OR (t.value = 'number'  AND chk.vtype IN ('integer', 'real'))
+                                                 OR (t.value = 'boolean' AND chk.vtype IN ('true', 'false'))
+                                                 OR (t.value = 'null'    AND chk.vtype = 'null')
+                                                 OR (t.value = 'array'   AND chk.vtype = 'array')
+                                                 OR (t.value = 'object'  AND chk.vtype = 'object')
+                                             )
+                                       )
+                                   )
+                                   AND (
+                                       COALESCE(json_type(b.value, '$.enum'), '') != 'array'
+                                       OR EXISTS (
+                                           SELECT 1 FROM json_each(b.value -> '$.enum') AS m
+                                           WHERE CASE
+                                               WHEN chk.vtype IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                                   THEN (chk.val ->> '$') = m.value
+                                               WHEN chk.vtype != m.type THEN 0
+                                               WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                               WHEN m.type = 'text' THEN (chk.val ->> '$') = m.value
+                                               ELSE json(chk.val) = json(m.value)
+                                           END
+                                       )
+                                   )
+                                   AND (
+                                       chk.vtype != 'array'
+                                       OR COALESCE(json_type(b.value, '$.items'), '') != 'object'
+                                       OR NOT EXISTS (
+                                           SELECT 1 FROM json_each(chk.val) AS item
+                                           WHERE (
+                                               COALESCE(json_type(b.value, '$.items.type'), '') = 'text'
+                                               AND (b.value ->> '$.items.type') IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                               AND NOT (
+                                                   ((b.value ->> '$.items.type') = 'string'  AND item.type = 'text')
+                                                   OR ((b.value ->> '$.items.type') = 'integer' AND item.type = 'integer')
+                                                   OR ((b.value ->> '$.items.type') = 'number'  AND item.type IN ('integer', 'real'))
+                                                   OR ((b.value ->> '$.items.type') = 'boolean' AND item.type IN ('true', 'false'))
+                                                   OR ((b.value ->> '$.items.type') = 'null'    AND item.type = 'null')
+                                                   OR ((b.value ->> '$.items.type') = 'array'   AND item.type = 'array')
+                                                   OR ((b.value ->> '$.items.type') = 'object'  AND item.type = 'object')
+                                               )
+                                           )
+                                           OR (
+                                               COALESCE(json_type(b.value, '$.items.type'), '') = 'array'
+                                               AND EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.items.type') AS t
+                                                   WHERE t.type = 'text'
+                                                     AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                               )
+                                               AND NOT EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.items.type') AS t
+                                                   WHERE t.type = 'text'
+                                                     AND (
+                                                         (t.value = 'string'  AND item.type = 'text')
+                                                         OR (t.value = 'integer' AND item.type = 'integer')
+                                                         OR (t.value = 'number'  AND item.type IN ('integer', 'real'))
+                                                         OR (t.value = 'boolean' AND item.type IN ('true', 'false'))
+                                                         OR (t.value = 'null'    AND item.type = 'null')
+                                                         OR (t.value = 'array'   AND item.type = 'array')
+                                                         OR (t.value = 'object'  AND item.type = 'object')
+                                                     )
+                                               )
+                                           )
+                                           OR (
+                                               COALESCE(json_type(b.value, '$.items.enum'), '') = 'array'
+                                               AND NOT EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.items.enum') AS m
+                                                   WHERE CASE
+                                                       WHEN item.type IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                                           THEN item.value = m.value
+                                                       WHEN item.type != m.type THEN 0
+                                                       WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                                       WHEN m.type = 'text' THEN item.value = m.value
+                                                       ELSE json(item.value) = json(m.value)
+                                                   END
+                                               )
+                                           )
+                                       )
+                                   )
+                                   AND (
+                                       chk.vtype != 'object'
+                                       OR (
+                                           (
+                                               COALESCE(json_type(b.value, '$.required'), '') != 'array'
+                                               OR NOT EXISTS (
+                                                   SELECT 1 FROM json_each(b.value -> '$.required') AS req
+                                                   WHERE req.type = 'text'
+                                                     AND NOT EXISTS (SELECT 1 FROM json_each(chk.val) AS k WHERE k.key = req.value)
+                                               )
+                                           )
+                                           AND (
+                                               COALESCE(json_type(b.value, '$.additionalProperties'), '') != 'false'
+                                               OR NOT EXISTS (
+                                                   SELECT 1 FROM json_each(chk.val) AS k
+                                                   WHERE NOT EXISTS (
+                                                       SELECT 1
+                                                       FROM json_each(CASE WHEN json_type(b.value, '$.properties') = 'object' THEN b.value -> '$.properties' ELSE '{}' END) AS p
+                                                       WHERE p.key = k.key
+                                                   )
+                                               )
+                                           )
+                                           AND (
+                                               COALESCE(json_type(b.value, '$.additionalProperties'), '') != 'object'
+                                               OR NOT EXISTS (
+                                                   SELECT 1 FROM json_each(chk.val) AS k
+                                                   WHERE NOT EXISTS (
+                                                       SELECT 1
+                                                       FROM json_each(CASE WHEN json_type(b.value, '$.properties') = 'object' THEN b.value -> '$.properties' ELSE '{}' END) AS p
+                                                       WHERE p.key = k.key
+                                                   )
+                                                   AND (
+                                                       (
+                                                           COALESCE(json_type(b.value, '$.additionalProperties.type'), '') = 'text'
+                                                           AND (b.value ->> '$.additionalProperties.type') IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                                           AND NOT (
+                                                               ((b.value ->> '$.additionalProperties.type') = 'string'  AND k.type = 'text')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'integer' AND k.type = 'integer')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'number'  AND k.type IN ('integer', 'real'))
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'boolean' AND k.type IN ('true', 'false'))
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'null'    AND k.type = 'null')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'array'   AND k.type = 'array')
+                                                               OR ((b.value ->> '$.additionalProperties.type') = 'object'  AND k.type = 'object')
+                                                           )
+                                                       )
+                                                       OR (
+                                                           COALESCE(json_type(b.value, '$.additionalProperties.type'), '') = 'array'
+                                                           AND EXISTS (
+                                                               SELECT 1 FROM json_each(b.value -> '$.additionalProperties.type') AS t
+                                                               WHERE t.type = 'text'
+                                                                 AND t.value IN ('string', 'integer', 'number', 'boolean', 'null', 'array', 'object')
+                                                           )
+                                                           AND NOT EXISTS (
+                                                               SELECT 1 FROM json_each(b.value -> '$.additionalProperties.type') AS t
+                                                               WHERE t.type = 'text'
+                                                                 AND (
+                                                                     (t.value = 'string'  AND k.type = 'text')
+                                                                     OR (t.value = 'integer' AND k.type = 'integer')
+                                                                     OR (t.value = 'number'  AND k.type IN ('integer', 'real'))
+                                                                     OR (t.value = 'boolean' AND k.type IN ('true', 'false'))
+                                                                     OR (t.value = 'null'    AND k.type = 'null')
+                                                                     OR (t.value = 'array'   AND k.type = 'array')
+                                                                     OR (t.value = 'object'  AND k.type = 'object')
+                                                                 )
+                                                           )
+                                                       )
+                                                       OR (
+                                                           COALESCE(json_type(b.value, '$.additionalProperties.enum'), '') = 'array'
+                                                           AND NOT EXISTS (
+                                                               SELECT 1 FROM json_each(b.value -> '$.additionalProperties.enum') AS m
+                                                               WHERE CASE
+                                                                   WHEN k.type IN ('integer', 'real') AND m.type IN ('integer', 'real')
+                                                                       THEN k.value = m.value
+                                                                   WHEN k.type != m.type THEN 0
+                                                                   WHEN m.type IN ('null', 'true', 'false') THEN 1
+                                                                   WHEN m.type = 'text' THEN k.value = m.value
+                                                                   ELSE json(k.value) = json(m.value)
+                                                               END
+                                                           )
+                                                       )
+                                                   )
+                                               )
+                                           )
+                                       )
+                                   )
+                             )
+                                THEN COALESCE(NULLIF(chk.path, ''), 'arguments') || ' does not match expected schema'
+                            WHEN chk.vtype = 'object'
+                             AND json_type(chk.sch, '$.required') = 'array'
+                             AND EXISTS (
+                                 SELECT 1 FROM json_each(chk.sch -> '$.required') AS req
+                                 WHERE req.type = 'text'
+                                   AND NOT EXISTS (SELECT 1 FROM json_each(chk.val) AS k WHERE k.key = req.value)
+                             )
+                                THEN 'Missing required argument ' || quote((
+                                    SELECT req.value FROM json_each(chk.sch -> '$.required') AS req
+                                    WHERE req.type = 'text'
+                                      AND NOT EXISTS (SELECT 1 FROM json_each(chk.val) AS k WHERE k.key = req.value)
+                                    ORDER BY req.key ASC
+                                    LIMIT 1
+                                )) || CASE WHEN chk.path != '' THEN ' in ' || chk.path ELSE '' END
+                            WHEN chk.vtype = 'object'
+                             AND json_type(chk.sch, '$.additionalProperties') = 'false'
+                             AND EXISTS (
+                                 SELECT 1 FROM json_each(chk.val) AS k
+                                 WHERE NOT EXISTS (
+                                     SELECT 1
+                                     FROM json_each(
+                                         CASE
+                                             WHEN json_type(chk.sch, '$.properties') = 'object'
+                                                 THEN chk.sch -> '$.properties'
+                                             ELSE '{}'
+                                         END
+                                     ) AS p
+                                     WHERE p.key = k.key
+                                 )
+                             )
+                                THEN 'Unexpected argument ' || quote((
+                                    SELECT k.key FROM json_each(chk.val) AS k
+                                    WHERE NOT EXISTS (
+                                        SELECT 1
+                                        FROM json_each(
+                                            CASE
+                                                WHEN json_type(chk.sch, '$.properties') = 'object'
+                                                    THEN chk.sch -> '$.properties'
+                                                ELSE '{}'
+                                            END
+                                        ) AS p
+                                        WHERE p.key = k.key
+                                    )
+                                    ORDER BY k.key ASC
+                                    LIMIT 1
+                                )) || CASE WHEN chk.path != '' THEN ' in ' || chk.path ELSE '' END
+                        END AS err
+                    FROM chk
+                )
+                WHERE err IS NOT NULL
+                ORDER BY depth ASC, path ASC
+                LIMIT 1
+            )
+        END
+    )) AS schema_err
+    JOIN json_each(json_array(COALESCE(call_err.value, schema_err.value))) AS final_err
+    JOIN json_each(json_array(
+        CASE
+            WHEN final_err.value IS NOT NULL THEN NULL
             WHEN a.kind = 'human' AND a.instruction != '' THEN a.instruction
             WHEN a.kind = 'human' AND json_type(a.config, '$.prompt') = 'text'
                 THEN a.config ->> '$.prompt'
@@ -1802,7 +2615,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     )) AS rendered_tpl
     JOIN json_each(json_array(
         CASE
-            WHEN call_err.value IS NOT NULL THEN NULL
+            WHEN final_err.value IS NOT NULL THEN NULL
             WHEN a.kind = 'human' THEN json_object(
                 'prompt', CASE
                     WHEN rendered_tpl.value IS NOT NULL
@@ -1825,36 +2638,24 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'sql', resolved.value ->> '$.body',
                 'config', json(resolved.value -> '$.server_config'),
                 'input_schema', json(resolved.value -> '$.input_schema'),
-                'arguments', CASE
-                    WHEN json_type(a.config, '$.arguments') = 'object'
-                        THEN json(resolved_args.value)
-                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                END
+                'arguments', json(call_args.value)
             )
             WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN json_object(
                 'server', resolved.value ->> '$.server_id',
                 'name', resolved.value ->> '$.name',
                 'config', json(resolved.value -> '$.server_config'),
-                'arguments', CASE
-                    WHEN json_type(a.config, '$.arguments') = 'object'
-                        THEN json(resolved_args.value)
-                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                END
+                'arguments', json(call_args.value)
             )
             ELSE json_object(
                 'server', resolved.value ->> '$.server_id',
                 'name', resolved.value ->> '$.name',
-                'arguments', CASE
-                    WHEN json_type(a.config, '$.arguments') = 'object'
-                        THEN json(resolved_args.value)
-                    ELSE json(w.contexts -> ('$.' || w.active_task || '.input'))
-                END
+                'arguments', json(call_args.value)
             )
         END
     )) AS eff_args
     JOIN json_each(json_array(
         CASE
-            WHEN call_err.value IS NOT NULL THEN NULL
+            WHEN final_err.value IS NOT NULL THEN NULL
             WHEN json_type(a.config, '$.timeout_s') IN ('integer', 'real') THEN json_object(
                 'id', 'e' || (w.seq + 1),
                 'op', CASE
