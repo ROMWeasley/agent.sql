@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from agent_sql.handlers import make_py_call_handler, tool
-from agent_sql.host.db import SCHEMA_VERSION, init_db, open_db, reset_db
+from agent_sql.host.db import SCHEMA_VERSION, init_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_kernel
 
 
@@ -61,19 +61,6 @@ def test_init_db_rejects_old_schema_versions(version: int) -> None:
         conn.execute(f"PRAGMA user_version = {version}")
         with pytest.raises(RuntimeError, match=f"Unsupported schema version {version}"):
             init_db(conn)
-
-
-def test_reset_db_wipes_existing_data(tmp_path: Path) -> None:
-    """reset_db deletes the DB file and WAL sidecars, then recreates default rows."""
-    db_path = tmp_path / "agent.db"
-    with closing(open_db(db_path)) as conn:
-        _add_agent(conn, "ephemeral")
-        conn.commit()
-
-    with closing(reset_db(db_path)) as conn:
-        assert conn.execute("SELECT count(*) FROM agents").fetchone()[0] == 0
-        max_ticks = conn.execute("SELECT value FROM settings WHERE key = 'max_ticks'").fetchone()[0]
-        assert max_ticks == "500"
 
 
 @pytest.mark.parametrize("bad_id", ["", "bad.id", "bad id", "bad$id"])

@@ -3,12 +3,9 @@
 import json
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import Any, TextIO
 
 from agent_sql.host.runner import Tick
-
-if TYPE_CHECKING:
-    from agent_sql.host.replay import ReplayResult
 
 
 class Style:
@@ -215,33 +212,3 @@ def print_runs(rows: Sequence[Mapping[str, Any]], *, stream: TextIO, style: Styl
         style=style,
         right_align={0, 5, 6, 7, 8},
     )
-
-
-def print_replay(
-    result: "ReplayResult",
-    *,
-    out_stream: TextIO,
-    err_stream: TextIO,
-    style: Style,
-    err_style: Style,
-) -> None:
-    """Render a read-only replay verification summary and any warnings or mismatches."""
-    for warning in result.warnings:
-        print(f"{err_style.yellow('warning')}: {warning}", file=err_stream)
-
-    trace_info = (
-        "trace=off"
-        if result.trace_ticks_checked == 0
-        else f"trace={result.trace_ticks_checked} ({result.trace_checkpoints_checked} ckpt)"
-    )
-    detail = (
-        f"run #{result.run_id}  agent={result.agent_id}  status={style.status(result.status)}  "
-        f"ticks={result.ticks}  effects={result.effects_replayed}  {trace_info}"
-    )
-    if result.matched:
-        print(f"{style.green('ok')}  {detail}", file=out_stream)
-        return
-
-    print(f"{err_style.red('mismatch')}  {detail}", file=err_stream)
-    for item in result.mismatches:
-        print(f"  - {item}", file=err_stream)

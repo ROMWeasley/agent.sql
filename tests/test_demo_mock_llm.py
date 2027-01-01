@@ -14,7 +14,6 @@ import pytest
 from agent_sql import open_db, run_agent
 from agent_sql.handlers.py_tool import ToolRegistry, tool
 from agent_sql.host.db import split_sql_statements
-from agent_sql.host.replay import replay_run
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES_DIR = REPO_ROOT / "examples"
@@ -52,8 +51,8 @@ def test_model_presets_load_cleanly(tmp_path: Path, filename: str) -> None:
     assert {"default", "strong"}.issubset(model_ids)
 
 
-def test_mock_server_health_and_end_to_end_replay(tmp_path: Path) -> None:
-    """Mock server serves /health, runs live HTTP llm.chat + tools, and replays cleanly."""
+def test_mock_server_health_and_end_to_end_run(tmp_path: Path) -> None:
+    """Mock server serves /health and runs live HTTP llm.chat + tools cleanly."""
     with mock_llm.start_mock_server() as base_url:
         health_url = base_url.removesuffix("/v1") + "/health"
         with urllib.request.urlopen(health_url, timeout=5) as resp:  # noqa: S310
@@ -91,9 +90,6 @@ def test_mock_server_health_and_end_to_end_replay(tmp_path: Path) -> None:
         assert outcome.status == "done"
         assert "pong:hi" in str(outcome.result)
         assert outcome.usage["tokens"] > 0
-
-        replay = replay_run(db_path, run_id=outcome.run_id)
-        assert replay.matched, replay.mismatches
 
 
 @pytest.mark.parametrize(

@@ -166,10 +166,3 @@ def split_sql_statements(script: str) -> list[str]:
     if has_code and trailing:
         statements.append(trailing)
     return statements
-
-
-def reset_db(path: Path) -> sqlite3.Connection:
-    """Delete a file-backed SQLite database (and WAL sidecars) and recreate it."""
-    for suffix in ("", "-wal", "-shm"):
-        Path(f"{path}{suffix}").unlink(missing_ok=True)
-    return open_db(path)

@@ -368,7 +368,6 @@ def test_public_package_exports() -> None:
         "open_db",
         "register_google_model",
         "register_model",
-        "reset_db",
         "run_agent",
         "run_kernel",
         "tool",
@@ -726,7 +725,6 @@ def test_empty_db_path_rejected_by_db_helpers(bad_path: str, fn_name: str) -> No
         ["run", "assistant"],
         ["trace"],
         ["runs"],
-        ["replay"],
         ["discover"],
     ],
 )

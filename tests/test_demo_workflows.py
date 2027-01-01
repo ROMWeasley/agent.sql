@@ -17,7 +17,6 @@ from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import split_sql_statements
 from agent_sql.host.discover import discover_mcp_tools
-from agent_sql.host.replay import replay_run
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES_DIR = REPO_ROOT / "examples"
@@ -42,7 +41,7 @@ mock_llm = _load_mock_llm()
 
 
 def test_demo_01_draft_review_loop(tmp_path: Path) -> None:
-    """01_draft_review_loop refines draft until APPROVED, emits via io.emit, and replays."""
+    """01_draft_review_loop refines draft until APPROVED and emits via io.emit."""
     emitted: list[str] = []
     db_path = tmp_path / "demo01.db"
 
@@ -74,9 +73,6 @@ def test_demo_01_draft_review_loop(tmp_path: Path) -> None:
     assert len(emitted) == 1
     assert "Final release note:" in emitted[0]
     assert loop_out["draft"] in emitted[0]
-
-    replay = replay_run(db_path, run_id=outcome.run_id)
-    assert replay.matched, replay.mismatches
 
 
 def _load_tool_registry(path: Path) -> ToolRegistry:
@@ -110,7 +106,7 @@ def test_demo_02_triage_and_fanout(
     expected_route: str,
     expect_parallel: bool,
 ) -> None:
-    """02_triage_and_fanout routes complex requests to parallel+map and replays cleanly."""
+    """02_triage_and_fanout routes complex requests to parallel+map."""
     demo_dir = EXAMPLES_DIR / "02_triage_and_fanout"
     registry = _load_tool_registry(demo_dir / "tools.py")
     db_path = tmp_path / f"demo02_{expected_route}.db"
@@ -158,12 +154,9 @@ def test_demo_02_triage_and_fanout(
     expected_models = {"mock-fast", "mock-strong"} if expect_parallel else {"mock-fast"}
     assert models_used == expected_models
 
-    replay = replay_run(db_path, run_id=outcome.run_id)
-    assert replay.matched, replay.mismatches
-
 
 def test_demo_03_self_inspector_sql_tools_and_session(tmp_path: Path) -> None:
-    """03_self_inspector executes read-only sql.query tools, persists session, and replays."""
+    """03_self_inspector executes read-only sql.query tools and persists session."""
     demo_dir = EXAMPLES_DIR / "03_self_inspector"
     db_path = tmp_path / "demo03.db"
 
@@ -216,9 +209,6 @@ def test_demo_03_self_inspector_sql_tools_and_session(tmp_path: Path) -> None:
 
     assert sql_effects and all(json.loads(r[0])["ok"] is True for r in sql_effects)
     assert json.loads(defs_json)["session_messages"]
-    for run_id in (turn1.run_id, turn2.run_id):
-        replay = replay_run(db_path, run_id=run_id)
-        assert replay.matched, replay.mismatches
 
 
 @pytest.mark.parametrize(("answer", "expect_restart"), [("yes", True), ("no", False)])
@@ -283,6 +273,3 @@ def test_demo_04_mcp_subagents_and_human(
     else:
         assert "restart_service" not in mcp_calls
         assert len(emitted) == 1 and "Cancelled by operator" in emitted[0]
-
-    replay = replay_run(db_path, run_id=outcome.run_id)
-    assert replay.matched, replay.mismatches
