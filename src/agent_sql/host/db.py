@@ -3,8 +3,6 @@
 import sqlite3
 from pathlib import Path
 
-from agent_sql.host.render import register_pure_udfs
-
 SCHEMA_VERSION = 3
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernel"
 
@@ -34,7 +32,6 @@ def connect_db(path: str | Path = ":memory:") -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     _apply_pragmas(conn)
-    register_pure_udfs(conn)
     return conn
 
 
@@ -59,7 +56,6 @@ def connect_readonly_db(path: str | Path) -> sqlite3.Connection:
             raise RuntimeError(
                 f"Unsupported schema version {version} (expected {SCHEMA_VERSION})"
             )
-        register_pure_udfs(conn)
     except Exception:
         conn.close()
         raise

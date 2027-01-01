@@ -1,4 +1,4 @@
-"""Tests for scoped data flow: render() templates and top-level $ref resolution."""
+"""Tests for scoped data flow: pure-SQL {path} templates and top-level $ref resolution."""
 
 import json
 import sqlite3
@@ -10,8 +10,7 @@ import pytest
 
 from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, IoEmitHandler, register_google_model
 from agent_sql.host.cli import main as cli_main
-from agent_sql.host.db import connect_db, open_db
-from agent_sql.host.render import render_template
+from agent_sql.host.db import connect_db, connect_readonly_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
 
 
@@ -62,49 +61,72 @@ def _add_tool(conn: sqlite3.Connection, name: str = "echo") -> None:
 
 
 @pytest.mark.parametrize(
-    ("template", "scope", "expected"),
-    [
-        ("Hello {name}!", {"name": "Ada"}, "Hello Ada!"),
-        ("{my-key_1}", {"my-key_1": "ok"}, "ok"),
-        ("Note: {review.notes}", {"review": {"notes": "lgtm"}}, "Note: lgtm"),
-        (
-            "{items[0]}:{matrix[1][0].name}",
-            {"items": ["x"], "matrix": [[], [{"name": "y"}]]},
-            "x:y",
-        ),
-        ("n={n} t={t} f={f} z={z} r={r}", {"n": None, "t": True, "f": False, "z": 0, "r": 3.5},
-         "n=null t=true f=false z=0 r=3.5"),
-        ("obj={o} arr={a}", {"o": {"k": 1}, "a": [1, True]}, 'obj={"k":1} arr=[1,true]'),
-        ("keep {missing} and {review.none}", {"review": {}}, "keep {missing} and {review.none}"),
-        ("oob {items[2]} str {s[0]} dict {d[0]}", {"items": [1], "s": "ab", "d": {"0": "x"}},
-         "oob {items[2]} str {s[0]} dict {d[0]}"),
-        ('Return {"verdict": "approved"}', {"verdict": "no"}, 'Return {"verdict": "approved"}'),
-        ('Nested {"outer": {"inner": 1}}', {"inner": 2}, 'Nested {"outer": {"inner": 1}}'),
-        ('Mixed {"a": {x}}', {"x": 7}, 'Mixed {"a": 7}'),
-        ("{{name}} {{absent}}", {"name": "Ada"}, "{name} {absent}"),
-        ("{a}", {"a": "{b}", "b": "SECRET"}, "{b}"),
-        ("plain text", {"a": 1}, "plain text"),
-        (None, {"a": 1}, None),
-    ],
+    "bad_input",
+    ["[1,2]", "42", '"str"', "null", "true"],
 )
-def test_render_template_and_sqlite_udf(
-    template: str | None,
-    scope: dict[str, Any],
-    expected: str | None,
-) -> None:
-    """render() matches in direct Python and SQLite deterministic UDF calls."""
-    scope_json = json.dumps(scope)
-    assert render_template(template, scope_json) == expected
+def test_kernel_sql_template_non_object_input_leaves_placeholders(bad_input: str) -> None:
+    """Non-object JSON :input never raises and leaves {path} intact while unescaping {{path}}."""
+    seen_msgs: list[list[dict[str, Any]]] = []
+
+    def fake_sys(pending_json: str) -> str:
+        eff = json.loads(pending_json)[0]
+        seen_msgs.append(eff["args"]["messages"])
+        return json.dumps({eff["id"]: {"ok": True, "value": {"content": "ok"}}})
+
     with closing(open_db()) as conn:
-        row = conn.execute("SELECT render(?, ?)", (template, scope_json)).fetchone()
-        assert row[0] == expected
+        _add_agent(conn, "tpl_bad", "llm", instruction="hi {x} {{y}}")
+        conn.create_function("sys", 1, fake_sys)
+        rows = conn.execute(
+            load_kernel_sql(),
+            {"agent_id": "tpl_bad", "input": bad_input, "seed_messages": "[]"},
+        ).fetchall()
+
+    assert rows[-1]["status"] == "done"
+    assert seen_msgs == [[{"role": "system", "content": "hi {x} {y}"}]]
 
 
-@pytest.mark.parametrize("bad_scope", [None, "not-json", "[1,2]", "42", '"str"'])
-def test_render_invalid_or_non_object_scope_leaves_placeholders(bad_scope: str | None) -> None:
-    """Invalid or non-object scope_json never raises and leaves {path} untouched."""
-    with closing(open_db()) as conn:
-        assert conn.execute("SELECT render('hi {x}', ?)", (bad_scope,)).fetchone()[0] == "hi {x}"
+def test_no_helper_udfs_registered(tmp_path: Path) -> None:
+    """Only sys() is registered in SQLite; render() is absent on all connection helpers."""
+    db_path = tmp_path / "udfs.db"
+    with closing(open_db(db_path)) as conn:
+        _add_agent(conn, "a", "llm", instruction="Hi {name}")
+        conn.commit()
+        assert conn.execute(
+            "SELECT name FROM pragma_function_list WHERE name = 'render'"
+        ).fetchall() == []
+        with pytest.raises(sqlite3.OperationalError, match="no such function: render"):
+            conn.execute("SELECT render('hi', '{}')")
+
+    for opener in (connect_db, connect_readonly_db):
+        with closing(opener(db_path)) as conn:
+            assert conn.execute(
+                "SELECT name FROM pragma_function_list WHERE name = 'render'"
+            ).fetchall() == []
+            with pytest.raises(sqlite3.OperationalError, match="no such function: render"):
+                conn.execute("SELECT render('hi', '{}')")
+
+    seen_udfs: list[tuple[list[str], list[str]]] = []
+    with closing(connect_db(db_path)) as conn:
+        def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+            render_rows = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM pragma_function_list WHERE name = 'render'"
+                ).fetchall()
+            ]
+            sys_rows = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM pragma_function_list WHERE name = 'sys'"
+                ).fetchall()
+            ]
+            seen_udfs.append((render_rows, sys_rows))
+            return {effects[0]["id"]: {"ok": True, "value": {"content": "ok"}}}
+
+        ticks = list(run_kernel(conn, agent_id="a", input_data={"name": "Ada"}, sys_fn=fake_sys))
+
+    assert ticks[-1].status == "done"
+    assert seen_udfs == [([], ["sys"])]
 
 
 @pytest.mark.parametrize(
@@ -186,7 +208,7 @@ def test_kernel_sql_template_edge_cases(
 
 
 def test_render_all_five_kernel_sites() -> None:
-    """render() applies to root llm, subagent, sequential, map, human, and io.emit instructions."""
+    """Pure-SQL templates apply to root llm, subagent, sequential, map, human, and io.emit."""
     seen: list[tuple[str, Any]] = []
 
     def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
@@ -309,7 +331,7 @@ def test_render_all_five_kernel_sites() -> None:
 
 
 def test_render_keeps_coroutine_plan_and_jsonb_contexts() -> None:
-    """EXPLAIN QUERY PLAN stays CO-ROUTINE and contexts stays JSONB blob with render()."""
+    """EXPLAIN QUERY PLAN stays CO-ROUTINE and contexts stays JSONB blob with pure-SQL scanning."""
     base_sql = load_kernel_sql()
     outer = (
         "SELECT tick, seq, status, phase, active_task, tasks,"
@@ -611,7 +633,7 @@ def test_scoped_data_flow_pipeline_run_agent_and_cli(
 
 
 def test_map_call_ref_router_loop_and_query_plan() -> None:
-    """render() and $ref compose across map, router, and loop while keeping CO-ROUTINE + JSONB."""
+    """Templates and $ref compose across map, router, and loop with CO-ROUTINE + JSONB."""
     base_sql = load_kernel_sql()
     outer = (
         "SELECT tick, seq, status, phase, active_task, tasks,"
