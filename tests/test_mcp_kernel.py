@@ -656,3 +656,515 @@ def test_definition_errors_llm_duplicate_tool_name() -> None:
         for aid in ("dup_exp", "dup_wild", "dup_mix", "dup_mcp"):
             assert ("llm_duplicate_tool_name", aid) in found
         assert ("llm_duplicate_tool_name", "same_srv_ok") not in found
+
+
+def test_mcp_map_sequential_and_multi_server_coordination() -> None:
+    """map shares one handshake, sequential reuses _mcp, and multi-server inits batch together."""
+    batches: list[list[str]] = []
+
+    def fake_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        batches.append([e["args"]["body"].get("method", "llm") for e in effects])
+        out: dict[str, Any] = {}
+        for e in effects:
+            srv_tools = [{"name": "op_b"}] if "srv_b" in e["args"]["url"] else [{"name": "op"}]
+            out[e["id"]] = _make_mcp_router(
+                srv_tools,
+                lambda _n, args, _e: _http_ok(
+                    {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": args}}
+                ),
+            )([e])[e["id"]]
+        return out
+
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO models (id, model_name, base_url) VALUES ('m', 'x', 'http://h')")
+        for sid in ("srv_a", "srv_b"):
+            conn.execute(
+                "INSERT INTO tool_servers (id, kind, config) VALUES (?, 'mcp', ?)",
+                (sid, json.dumps({"url": f"http://{sid}.local/mcp"})),
+            )
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id, config) VALUES"
+            " ('c_op', 'call', NULL, '{\"server\":\"srv_a\",\"tool\":\"op\"}'),"
+            " ('l_op', 'llm', 'm', '{}'),"
+            " ('l_both', 'llm', 'm', '{}'),"
+            " ('m_call', 'map', NULL, '{\"over\":\"$.items\",\"item_key\":\"v\"}'),"
+            " ('m_llm', 'map', NULL, '{\"over\":\"$.items\",\"item_key\":\"v\"}'),"
+            " ('seq', 'sequential', NULL, '{}')"
+        )
+        conn.execute("INSERT INTO agent_tools VALUES ('l_op', 'srv_a', NULL)")
+        conn.execute(
+            "INSERT INTO agent_tools VALUES ('l_both', 'srv_a', NULL), ('l_both', 'srv_b', NULL)"
+        )
+        conn.executemany(
+            "INSERT INTO agent_children VALUES (?, 0, ?, NULL)",
+            [("m_call", "c_op"), ("m_llm", "l_op"), ("seq", "c_op")],
+        )
+        conn.execute("INSERT INTO agent_children VALUES ('seq', 1, 'l_op', NULL)")
+
+        # map over 3 call items: 1 handshake, 3 batched tools/call, _mcp survives pruning.
+        ticks = list(
+            run_kernel(conn, agent_id="m_call", input_data={"items": [1, 2, 3]}, sys_fn=fake_sys)
+        )
+        assert ticks[-1].status == "done"
+        assert [r["v"] for r in ticks[-1].tasks["t1"]["result"]] == [1, 2, 3]
+        assert sum(b.count("initialize") for b in batches) == 1
+        assert ["tools/call", "tools/call", "tools/call"] in batches
+        assert list(ticks[-1].contexts) == ["t1", "_mcp"]
+
+        # map over 3 llm items shares 1 handshake too.
+        batches.clear()
+        ticks_l = list(
+            run_kernel(conn, agent_id="m_llm", input_data={"items": [1, 2, 3]}, sys_fn=fake_sys)
+        )
+        assert ticks_l[-1].status == "done"
+        assert sum(b.count("initialize") for b in batches) == 1
+        assert ["llm", "llm", "llm"] in batches
+
+        # sequential child 0 initializes srv_a; child 1 reuses _mcp without re-initializing.
+        batches.clear()
+        ticks_s = list(run_kernel(conn, agent_id="seq", input_data={}, sys_fn=fake_sys))
+        assert ticks_s[-1].status == "done"
+        assert sum(b.count("initialize") for b in batches) == 1
+
+        # multi-server llm initializes srv_a and srv_b in the SAME effect batch.
+        batches.clear()
+        ticks_b = list(run_kernel(conn, agent_id="l_both", input_data={}, sys_fn=fake_sys))
+        assert ticks_b[-1].status == "done"
+        assert batches[0] == ["initialize", "initialize"]
+
+
+def test_mcp_parallel_shared_init_failure_and_fail_fast_cancel() -> None:
+    """Shared init failure fails cleanly once; sibling failure cancels mcp_wait cleanly."""
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO models (id, model_name, base_url) VALUES ('m', 'x', 'http://h')")
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id, config) VALUES"
+            " ('c_mcp', 'call', NULL, '{\"server\":\"srv\",\"tool\":\"op\"}'),"
+            " ('c_bad', 'call', NULL, '{\"tool\":\"missing_local\"}'),"
+            " ('p_fail_init', 'parallel', NULL, '{}'),"
+            " ('p_fast', 'parallel', NULL, '{}'),"
+            " ('parent_llm', 'llm', 'm', '{}')"
+        )
+        conn.executemany(
+            "INSERT INTO agent_children VALUES (?, ?, ?, NULL)",
+            [
+                ("p_fail_init", 0, "c_mcp"),
+                ("p_fail_init", 1, "c_mcp"),
+                ("p_fast", 0, "c_mcp"),
+                ("p_fast", 1, "c_bad"),
+            ],
+        )
+        conn.execute("INSERT INTO agent_subagents VALUES ('parent_llm', 'p_fast')")
+
+        inits = 0
+
+        def fail_init(effects: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal inits
+            inits += sum(1 for e in effects if e["args"]["body"].get("method") == "initialize")
+            return {e["id"]: {"ok": False, "error": "HTTP 503: down"} for e in effects}
+
+        t_init = list(run_kernel(conn, agent_id="p_fail_init", input_data={}, sys_fn=fail_init))
+        assert t_init[-1].status == "failed"
+        assert inits == 1
+        assert "HTTP 503: down" in t_init[-1].tasks["t1"]["result"]["error"]
+
+        # Sibling B fails immediately while A waits on MCP init; both root parallel and subagent.
+        t_fast = list(
+            run_kernel(
+                conn,
+                agent_id="p_fast",
+                input_data={},
+                sys_fn=_make_mcp_router([{"name": "op"}]),
+            )
+        )
+        assert t_fast[-1].status == "failed"
+        assert "Unknown tool: missing_local" in t_fast[-1].tasks["t1"]["result"]["error"]
+
+        turn = 0
+
+        def parent_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal turn
+            out: dict[str, Any] = {}
+            for e in effects:
+                if "messages" in (e["args"].get("body") or {}):
+                    turn += 1
+                    out[e["id"]] = (
+                        llm_http_ok(
+                            None,
+                            tool_calls=[
+                                {"id": "sc1", "function": {"name": "p_fast", "arguments": "{}"}}
+                            ],
+                        )
+                        if turn == 1
+                        else llm_http_ok("recovered")
+                    )
+                else:
+                    out[e["id"]] = _make_mcp_router([{"name": "op"}])([e])[e["id"]]
+            return out
+
+        t_par = list(run_kernel(conn, agent_id="parent_llm", input_data={}, sys_fn=parent_sys))
+        assert t_par[-1].status == "done"
+        tmsg = next(m for m in t_par[-1].contexts["t1"]["messages"] if m["role"] == "tool")
+        assert "Unknown tool: missing_local" in json.loads(tmsg["content"])["error"]
+
+
+def test_mcp_empty_pages_and_empty_tool_list() -> None:
+    """Empty intermediate pages continue pagination; empty tools: [] works for wildcard only."""
+    pages = [
+        {"tools": [{"name": "t1"}], "nextCursor": "c1"},
+        {"tools": [], "nextCursor": "c2"},
+        {"tools": [{"name": "t2"}]},
+    ]
+    idx = 0
+
+    def paged_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal idx
+        out: dict[str, Any] = {}
+        for e in effects:
+            body = e["args"]["body"]
+            method, rid = body.get("method"), body.get("id")
+            if method == "tools/list":
+                res = pages[idx]
+                idx += 1
+                out[e["id"]] = _http_ok({"jsonrpc": "2.0", "id": rid, "result": res})
+            else:
+                out[e["id"]] = _make_mcp_router([])([e])[e["id"]]
+        return out
+
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO models (id, model_name, base_url) VALUES ('m', 'x', 'http://h')")
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
+        )
+        conn.execute("INSERT INTO agents (id, model_id) VALUES ('l_wild', 'm'), ('l_exp', 'm')")
+        conn.execute(
+            "INSERT INTO agent_tools VALUES ('l_wild', 'srv', NULL), ('l_exp', 'srv', 'need')"
+        )
+
+        ticks = list(run_kernel(conn, agent_id="l_wild", input_data={}, sys_fn=paged_sys))
+        assert ticks[-1].status == "done"
+        assert [t["name"] for t in ticks[-1].contexts["_mcp"]["srv"]["tools"]] == ["t1", "t2"]
+
+        # Empty catalog: wildcard omits `tools` from LLM payload; explicit binding fails fast.
+        llm_reqs: list[dict[str, Any]] = []
+        empty_sys = _make_mcp_router([], capture=llm_reqs)
+        t_wild = list(run_kernel(conn, agent_id="l_wild", input_data={}, sys_fn=empty_sys))
+        assert t_wild[-1].status == "done"
+        llm_body = next(e["args"]["body"] for e in llm_reqs if "messages" in e["args"]["body"])
+        assert "tools" not in llm_body
+
+        llm_reqs.clear()
+        t_exp = list(run_kernel(conn, agent_id="l_exp", input_data={}, sys_fn=empty_sys))
+        assert t_exp[-1].status == "failed"
+        assert "does not expose bound tool: need" in t_exp[-1].tasks["t1"]["result"]["error"]
+        assert not any("messages" in e["args"]["body"] for e in llm_reqs)
+
+
+@pytest.mark.parametrize(
+    ("pages", "expected_err"),
+    [
+        ([{"tools": [{"name": "a"}, {"name": "a"}]}], "duplicate tool name"),
+        (
+            [{"tools": [{"name": "a"}], "nextCursor": "c1"}, {"tools": [{"name": "a"}]}],
+            "duplicate tool name",
+        ),
+        ([{"tools": ["bad"]}], "invalid tool entry"),
+        ([{"tools": [{"name": "bad.name"}]}], "invalid tool entry"),
+        ([{"tools": [{"name": "a", "inputSchema": "nope"}]}], "invalid tool entry"),
+        ([{"tools": [{"name": "a"}], "nextCursor": 123}], "nextCursor must be a string"),
+        (
+            [
+                {"tools": [{"name": "a"}], "nextCursor": "c1"},
+                {"tools": [{"name": "b"}], "nextCursor": "c2"},
+                {"tools": [{"name": "c"}], "nextCursor": "c1"},
+            ],
+            "cursor cycle",
+        ),
+        (
+            [{"tools": [], "nextCursor": f"c{i}"} for i in range(105)],
+            "exceeded 100 pages",
+        ),
+    ],
+)
+def test_mcp_tools_list_protocol_rejections(
+    pages: list[dict[str, Any]], expected_err: str
+) -> None:
+    page_idx = 0
+
+    def bad_list_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal page_idx
+        out: dict[str, Any] = {}
+        for e in effects:
+            body = e["args"]["body"]
+            if body.get("method") == "tools/list":
+                res = pages[min(page_idx, len(pages) - 1)]
+                page_idx += 1
+                out[e["id"]] = _http_ok({"jsonrpc": "2.0", "id": body.get("id"), "result": res})
+            else:
+                out[e["id"]] = _make_mcp_router([])([e])[e["id"]]
+        return out
+
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('c', 'call', '{\"server\":\"srv\",\"tool\":\"a\"}')"
+        )
+        ticks = list(run_kernel(conn, agent_id="c", input_data={}, sys_fn=bad_list_sys))
+    assert ticks[-1].status == "failed"
+    assert expected_err in ticks[-1].tasks["t1"]["result"]["error"]
+
+
+def test_mcp_post_discovery_collisions_and_call_least_privilege() -> None:
+    """Post-discovery catches cross-server duplicates, subagent collisions, and call bounds."""
+    with closing(open_db()) as conn:
+        conn.execute("INSERT INTO models (id, model_name, base_url) VALUES ('m', 'x', 'http://h')")
+        conn.execute("INSERT INTO tool_servers (id, kind) VALUES ('py', 'python')")
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('py', 'shared')")
+        for sid in ("m1", "m2"):
+            conn.execute(
+                "INSERT INTO tool_servers (id, kind, config) VALUES (?, 'mcp', ?)",
+                (sid, json.dumps({"url": f"http://{sid}.local/mcp"})),
+            )
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id, config) VALUES"
+            " ('dup_mm', 'llm', 'm', '{}'),"
+            " ('dup_pm', 'llm', 'm', '{}'),"
+            " ('sub_col', 'llm', 'm', '{}'),"
+            " ('helper', 'call', NULL, '{\"op\":\"io.emit\"}'),"
+            " ('c_amb', 'call', NULL, '{\"tool\":\"shared\"}'),"
+            " ('c_exp', 'call', NULL, '{\"tool\":\"forbidden\"}')"
+        )
+        conn.executemany(
+            "INSERT INTO agent_tools VALUES (?, ?, ?)",
+            [
+                ("dup_mm", "m1", None),
+                ("dup_mm", "m2", None),
+                ("dup_pm", "py", "shared"),
+                ("dup_pm", "m1", None),
+                ("sub_col", "m1", None),
+                ("c_amb", "m1", None),
+                ("c_amb", "m2", None),
+                ("c_exp", "m1", "allowed"),
+            ],
+        )
+        conn.execute("INSERT INTO agent_subagents VALUES ('sub_col', 'helper')")
+
+        tools = [{"name": "shared"}, {"name": "helper"}, {"name": "allowed"}, {"name": "forbidden"}]
+        tool_calls = 0
+
+        def sys_fn(effects: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal tool_calls
+            tool_calls += sum(1 for e in effects if e["args"]["body"].get("method") == "tools/call")
+            return _make_mcp_router(tools)(effects)
+
+        for aid, substr in (
+            ("dup_mm", "duplicate tool name"),
+            ("dup_pm", "duplicate tool name"),
+            ("sub_col", "both a tool and a sub-agent"),
+            ("c_amb", "Ambiguous tool"),
+            ("c_exp", "Unknown tool: forbidden"),
+        ):
+            ticks = list(run_kernel(conn, agent_id=aid, input_data={}, sys_fn=sys_fn))
+            assert ticks[-1].status == "failed"
+            assert substr in ticks[-1].tasks["t1"]["result"]["error"]
+        assert tool_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("stage", "resp", "expect_ok", "err_substr"),
+    [
+        ("initialize", {"ok": False, "error": "HTTP 401: unauth"}, False, "HTTP 401"),
+        ("initialize", _http_ok({"jsonrpc": "2.0", "id": 1, "error": "bad"}), False, "bad"),
+        ("initialize", _http_ok(None, status=202), False, "Invalid JSON-RPC initialize"),
+        (
+            "initialize",
+            _http_ok(
+                {"jsonrpc": "2.0", "method": "notifications/log"},
+                events=[{"jsonrpc": "2.0", "method": "notifications/log"}],
+            ),
+            False,
+            "missing result",
+        ),
+        ("notifications/initialized", _http_ok(None, status=202), True, ""),
+        ("notifications/initialized", _http_ok(None, status=204), True, ""),
+        ("notifications/initialized", _http_ok(None, status=200), True, ""),
+        (
+            "notifications/initialized",
+            _http_ok(
+                {"jsonrpc": "2.0", "method": "notifications/log"},
+                events=[{"jsonrpc": "2.0", "method": "notifications/log"}],
+            ),
+            True,
+            "",
+        ),
+        (
+            "notifications/initialized",
+            _http_ok({"jsonrpc": "2.0", "error": {"code": -1, "message": "denied"}}),
+            False,
+            "denied",
+        ),
+        ("tools/list", {"ok": False, "error": "HTTP 500: boom"}, False, "HTTP 500"),
+        ("tools/list", _http_ok(None, status=202), False, "Invalid JSON-RPC tools/list"),
+        (
+            "tools/list",
+            _http_ok(
+                {"jsonrpc": "2.0", "method": "notifications/log"},
+                events=[{"jsonrpc": "2.0", "method": "notifications/log"}],
+            ),
+            False,
+            "missing result.tools",
+        ),
+    ],
+)
+def test_mcp_handshake_stage_responses_and_errors(
+    stage: str, resp: dict[str, Any], expect_ok: bool, err_substr: str
+) -> None:
+    def sys_fn(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for e in effects:
+            if e["args"]["body"].get("method") == stage:
+                out[e["id"]] = resp
+            else:
+                out[e["id"]] = _make_mcp_router(
+                    [{"name": "op"}],
+                    lambda _n, _a, _e: _http_ok(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": "ok"}}
+                    ),
+                )([e])[e["id"]]
+        return out
+
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('c', 'call', '{\"server\":\"srv\",\"tool\":\"op\"}')"
+        )
+        ticks = list(run_kernel(conn, agent_id="c", input_data={}, sys_fn=sys_fn))
+    if expect_ok:
+        assert ticks[-1].status == "done"
+    else:
+        assert ticks[-1].status == "failed"
+        assert err_substr in ticks[-1].tasks["t1"]["result"]["error"]
+
+
+def test_mcp_sse_trailing_notifications_and_falsy_structured_content() -> None:
+    """SSE selects the last result/error frame even with trailing notifications."""
+    def sse_wrap(msg: dict[str, Any]) -> dict[str, Any]:
+        return _http_ok(
+            {"jsonrpc": "2.0", "method": "notifications/tail"},
+            events=[
+                {"jsonrpc": "2.0", "method": "notifications/progress"},
+                msg,
+                {"jsonrpc": "2.0", "method": "notifications/tail"},
+            ],
+        )
+
+    def sse_sys(effects: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for e in effects:
+            body = e["args"]["body"]
+            method, rid = body.get("method"), body.get("id")
+            if method == "initialize":
+                out[e["id"]] = sse_wrap({"jsonrpc": "2.0", "id": rid, "result": {}})
+            elif method == "notifications/initialized":
+                out[e["id"]] = _http_ok(None, status=202)
+            elif method == "tools/list":
+                out[e["id"]] = sse_wrap(
+                    {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "op"}]}}
+                )
+            else:
+                out[e["id"]] = sse_wrap(
+                    {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": False}}
+                )
+        return out
+
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('c', 'call', '{\"server\":\"srv\",\"tool\":\"op\"}')"
+        )
+        assert list(run_kernel(conn, agent_id="c", input_data={}, sys_fn=sse_sys))[-1].tasks[
+            "t1"
+        ]["result"] is False
+
+        for result_obj, expect_ok, expected in (
+            ({"structuredContent": 0}, True, 0),
+            ({"structuredContent": ""}, True, ""),
+            ({"structuredContent": None, "content": [{"type": "text", "text": "fb"}]}, True, "fb"),
+            ({"content": []}, True, []),
+            (
+                {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "e1"}, {"type": "text", "text": "e2"}],
+                },
+                False,
+                "e1\ne2",
+            ),
+        ):
+            t = list(
+                run_kernel(
+                    conn,
+                    agent_id="c",
+                    input_data={},
+                    sys_fn=_make_mcp_router(
+                        [{"name": "op"}],
+                        lambda _n, _a, _e, r=result_obj: _http_ok(
+                            {"jsonrpc": "2.0", "id": 1, "result": r}
+                        ),
+                    ),
+                )
+            )
+            assert t[-1].status == ("done" if expect_ok else "failed")
+            if expect_ok:
+                assert t[-1].tasks["t1"]["result"] == expected
+            else:
+                assert t[-1].tasks["t1"]["result"] == {"error": expected}
+
+
+def test_mcp_discovery_respects_max_ticks_and_max_world_bytes() -> None:
+    """max_ticks halts mid-handshake and max_world_bytes fails cleanly during pagination."""
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config)"
+            " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('c', 'call', '{\"server\":\"srv\",\"tool\":\"t0\"}')"
+        )
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('max_ticks', '5')")
+        t_lim = list(
+            run_kernel(conn, agent_id="c", input_data={}, sys_fn=_make_mcp_router([{"name": "t0"}]))
+        )
+        assert t_lim[-1].status == "limit"
+        assert t_lim[-1].tasks["t1"]["result"]["limit"] == "max_ticks"
+
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('max_ticks', '500')")
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('max_world_bytes', '2500')")
+        big_tools = [{"name": f"t{i}", "description": "x" * 200} for i in range(25)]
+        t_mem = list(
+            run_kernel(
+                conn,
+                agent_id="c",
+                input_data={},
+                sys_fn=_make_mcp_router(big_tools, page_size=5),
+            )
+        )
+        assert t_mem[-1].status == "failed"
+        assert "World size limit exceeded" in t_mem[-1].tasks["t1"]["result"]["error"]
