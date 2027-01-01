@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_sql.handlers.http import HttpPostHandler
 from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.llm import OpenAIChatHandler
 from agent_sql.handlers.mcp import McpToolHandler
@@ -180,6 +181,7 @@ def _build_handlers(
     """Combine default live handlers (`llm.chat`, `sql.query`, `mcp.call`, `io.emit`, `human`)."""
     mcp_handler: McpToolHandler | None = None
     merged: dict[str, EffectHandler] = {
+        "http.post": HttpPostHandler(timeout_s=timeout_s, cancel_event=cancel_event),
         "llm.chat": OpenAIChatHandler(timeout_s=timeout_s, cancel_event=cancel_event),
         "sql.query": SqlToolHandler(
             db_path,
