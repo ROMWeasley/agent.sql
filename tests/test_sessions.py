@@ -329,7 +329,7 @@ def test_session_skips_failed_and_limit_runs_and_rejects_empty_id(tmp_path: Path
         session_id="s1", handlers={"llm.chat": lambda _a: _reply("never")}, install_sigint=False,
     )
     with closing(open_db(db_path)) as conn:
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', '200')")
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('max_ticks', '500')")
         conn.commit()
 
     seen: list[list[dict[str, Any]]] = []

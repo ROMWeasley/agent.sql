@@ -73,7 +73,7 @@ def test_reset_db_wipes_existing_data(tmp_path: Path) -> None:
     with closing(reset_db(db_path)) as conn:
         assert conn.execute("SELECT count(*) FROM agents").fetchone()[0] == 0
         max_ticks = conn.execute("SELECT value FROM settings WHERE key = 'max_ticks'").fetchone()[0]
-        assert max_ticks == "200"
+        assert max_ticks == "500"
 
 
 @pytest.mark.parametrize("bad_id", ["", "bad.id", "bad id", "bad$id"])

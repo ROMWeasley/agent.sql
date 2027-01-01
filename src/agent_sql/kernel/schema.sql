@@ -138,7 +138,7 @@ CREATE TABLE IF NOT EXISTS trace (
     PRIMARY KEY (run_id, tick)
 );
 
-INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '200');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('max_ticks', '500');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('max_world_bytes', '4194304');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('max_tool_output_chars', '16000');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('trace_level', 'steps');

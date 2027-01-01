@@ -191,7 +191,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         + LENGTH(CAST(w.pending AS BLOB))
         + LENGTH(CAST(w.completions AS BLOB))
         + LENGTH(CAST(w.usage AS BLOB)),
-        'max_ticks', COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200),
+        'max_ticks', COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500),
         'max_world_bytes', COALESCE((
             SELECT CAST(value AS INTEGER)
             FROM settings
@@ -836,7 +836,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         'running',
         CASE
             WHEN more.value = 1
-             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500)
              AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
                  <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN 'llm_step'
@@ -844,7 +844,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END,
         CASE
             WHEN more.value = 1
-             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500)
              AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
                  <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN w.active_task
@@ -1120,7 +1120,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         'running',
         CASE
             WHEN more.value = 1
-             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500)
              AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
                  <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN 'llm_step'
@@ -1128,7 +1128,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
         END,
         CASE
             WHEN more.value = 1
-             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500)
              AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
                  <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN w.active_task
@@ -2236,7 +2236,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHEN fanout_err.value IS NULL
              AND total_items.value > 0
              AND has_more.value = 1
-             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500)
              AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
                  <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN 'fanout'
@@ -2246,7 +2246,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHEN fanout_err.value IS NULL
              AND total_items.value > 0
              AND has_more.value = 1
-             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 200)
+             AND w.tick + 1 < COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_ticks'), 500)
              AND LENGTH(CAST(w.tasks AS BLOB)) + LENGTH(w.contexts) + LENGTH(CAST(w.pending AS BLOB)) + LENGTH(CAST(w.completions AS BLOB)) + LENGTH(CAST(w.usage AS BLOB))
                  <= COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'max_world_bytes' AND value != '' AND value NOT GLOB '*[^0-9]*' AND CAST(value AS INTEGER) > 0), 4194304)
                 THEN w.active_task
