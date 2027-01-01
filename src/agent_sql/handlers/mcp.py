@@ -15,7 +15,7 @@ from agent_sql.handlers.mcp_stdio import (
     parse_mcp_config,
 )
 from agent_sql.handlers.tool_schema import SAFE_NAME_RE
-from agent_sql.host.batch import current_item_cancel
+from agent_sql.host.sys import current_item_cancel
 
 __all__ = ["DEFAULT_MCP_TIMEOUT_S", "McpToolHandler", "McpToolsListHandler"]
 

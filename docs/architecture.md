@@ -131,7 +131,7 @@ Rules:
 
 Initial ops: `llm.chat`, `py.call`, `mcp.call`, `sql.query`, `human.ask`, `io.emit`. Wall-time budgets read timestamps and durations from `meta`. Later: `embed`, `tools.list`.
 
-Handlers run on an asyncio loop in a background thread; synchronous Python tools run in a thread pool so they don't block that loop. `sys()` itself runs on the SQLite worker thread (alongside the serialized WAL writer) and blocks further SQL processing until the batch is done, keeping the main thread free to handle `SIGINT` immediately.
+Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `host/sys.py`) with per-model `threading.Semaphore` caps and a `SimpleQueue` feeding serial WAL `effects` commits on the SQLite worker thread. `sys()` itself runs on the SQLite worker thread (alongside the serialized WAL writer) and blocks further SQL processing until the batch is done, keeping the main thread free to handle `SIGINT` immediately.
 
 ---
 
@@ -312,7 +312,7 @@ Guards that keep the process from falling over:
 - **Opt-in budget caps** (unset by default in `settings`, all end `status = 'limit'` with a structured `t1.result.limit` object): `max_tokens`, `max_cost_usd` (computed from `models.config.input_cost_per_1m` / `output_cost_per_1m` using OpenAI `prompt_tokens`/`completion_tokens` or `input_tokens`/`output_tokens`), and `max_wall_ms` (deterministic `wall_ms` accumulated in `effect` as the sum of `MAX(meta.ms)` per parallel batch). On `sched`, priority is `t1 failed` → `world_bytes` → `t1 done` → `max_ticks` → `max_tokens` → `max_cost_usd` → `max_wall_ms`.
 - **Turn-aligned message window** (opt-in via `agents.config.max_turns` overriding `settings.max_turns`): evaluated in pure SQL before each `llm.chat` dispatch and applied in place to `contexts[task].messages`. Keeps leading `system` messages and the last `max_turns` atomic groups (`user`+`assistant` pairs and `assistant`+`tool*` bundles, never splitting tool calls from their replies), and pins the preceding `user` message whenever the cut lands on `assistant` to preserve the active prompt inside multi-step ReAct loops and avoid `system -> assistant` sequences.
 - `PRAGMA temp_store = FILE`, so anything SQLite materializes spills to disk instead of RAM.
-- `conn.interrupt()` on Ctrl-C, plus cancelling active asyncio handler tasks and any blocking `human.ask` (since `conn.interrupt()` does not abort an in-flight Python UDF).
+- `conn.interrupt()` on Ctrl-C, plus cancelling active `BatchExecutor` items and any blocking `human.ask` (since `conn.interrupt()` does not abort an in-flight Python UDF).
 
 The recursive CTE itself is iterative, so there is no stack to blow. Since every tick produces exactly one row, its queue holds a single row at a time.
 
@@ -358,7 +358,7 @@ Ways to extend the system, from most to least common:
 | Compound recursive SELECTs (≥ 3.34) work with JSON columns | **Verified** (nested `WITH RECURSIVE` in scalar subqueries also works). |
 | `json_each` rebuilds preserve nested objects/booleans/`null`s, and `json_set`/`json_extract` stay fast for 100 KB–few MB worlds | **Verified** with `CASE e.type` (for booleans) and `json_type(...) IS NULL` deduplication on merges. Text JSON stays sub-ms/tick up to 1 MB; JSONB works across CTE ticks (`~2–3.5×` faster) if ever needed. |
 | A second connection can commit to `trace` while the kernel cursor is open (WAL) | **Verified** (concurrent `effects` + `trace` commits, kernel snapshot isolation, live `mode=ro` readers, `0 B` WAL after `PRAGMA wal_checkpoint(TRUNCATE)`). |
-| Ctrl-C ends a run cleanly, even during a blocking batch | **Verified** (`< 1 ms` abort via main-thread `SIGINT` → cancel asyncio future + `conn.interrupt()` on worker thread; `sys()` catches `CancelledError`; DB integrity intact). |
+| Ctrl-C ends a run cleanly, even during a blocking batch | **Verified** (`< 1 ms` abort via main-thread `SIGINT` → cancel `BatchExecutor` queue/events + `conn.interrupt()` on worker thread; DB integrity intact). |
 | SQLite ≥ 3.38 (compound recursive CTEs + `->`/`->>` JSON operators) is available on all targets (x86_64 and arm64 Linux, including WSL) | **Verified** (stdlib `sqlite3` covers all features incl. `ENABLE_MATH_FUNCTIONS`, `set_authorizer`, `set_progress_handler`, `threadsafety=3`; pin Python via `uv`). |
 
 ---

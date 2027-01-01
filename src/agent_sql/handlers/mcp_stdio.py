@@ -11,7 +11,7 @@ from collections import deque
 from contextlib import suppress
 from typing import Any
 
-from agent_sql.host.batch import current_item_deadline
+from agent_sql.host.sys import current_item_deadline
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_MCP_TIMEOUT_S = 30.0

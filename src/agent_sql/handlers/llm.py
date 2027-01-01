@@ -13,7 +13,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from agent_sql.host.batch import current_item_cancel, current_item_deadline
+from agent_sql.host.sys import current_item_cancel, current_item_deadline
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_HYDROGEN_MODEL = "gemini-4-hydrogen"

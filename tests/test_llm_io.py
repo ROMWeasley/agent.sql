@@ -27,10 +27,9 @@ from agent_sql.handlers import (
     register_model,
     tool,
 )
-from agent_sql.host.batch import AsyncBatchExecutor
 from agent_sql.host.db import connect_db, open_db
 from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
-from agent_sql.host.sys import SysDispatcher
+from agent_sql.host.sys import BatchExecutor, SysDispatcher
 
 
 @contextmanager
@@ -420,7 +419,7 @@ def test_io_emit_and_human_ask_handlers(monkeypatch: pytest.MonkeyPatch) -> None
         os.close(w_fd)
 
 
-def test_async_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path: Path) -> None:
+def test_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path: Path) -> None:
     """Batch executor runs effects in parallel, enforces timeouts, and limits model concurrency."""
     db_path = tmp_path / "batch.db"
     with closing(open_db(db_path)) as conn:
@@ -450,7 +449,7 @@ def test_async_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path
                 with lock:
                     in_flight -= 1
 
-        with AsyncBatchExecutor(default_timeout_s=1.0) as executor:
+        with BatchExecutor(default_timeout_s=1.0) as executor:
             dispatcher = SysDispatcher(
                 {"py.call": timed_tool, "llm.chat": capped_llm},
                 writer=conn,
@@ -596,7 +595,7 @@ def test_llm_retry_respects_shared_deadline_and_batch_timeout() -> None:
     assert len(attempts) == 1
 
     attempts.clear()
-    with AsyncBatchExecutor(default_timeout_s=0.12) as executor:
+    with BatchExecutor(default_timeout_s=0.12) as executor:
         res = executor.execute_batch(
             [("e1", "llm.chat", "{}", args, 0.12)],
             {"llm.chat": handler},
@@ -632,7 +631,7 @@ def test_model_timeout_validation_and_non_positive_fallback(bad_timeout: Any) ->
         time.sleep(0.25)
         return {"ok": True, "value": "should_timeout"}
 
-    with AsyncBatchExecutor(default_timeout_s=0.05) as executor:
+    with BatchExecutor(default_timeout_s=0.05) as executor:
         res = executor.execute_batch(
             [("e1", "slow", "{}", {}, 0.0)],
             {"slow": slow_handler},
@@ -660,3 +659,104 @@ def test_model_timeout_validation_and_non_positive_fallback(bad_timeout: Any) ->
     )
     assert out["ok"] is True
     assert 0.5 < seen_timeouts[0] <= 1.5
+
+
+def test_batch_executor_streams_persistence_before_slow_sibling_finishes() -> None:
+    """Fast effects invoke on_complete serially while slower siblings are still running."""
+    slow_gate = threading.Event()
+    persisted: list[str] = []
+
+    def handler(args: dict[str, Any]) -> dict[str, Any]:
+        if args["slow"]:
+            slow_gate.wait(timeout=2.0)
+        return {"ok": True, "value": args["id"]}
+
+    def on_complete(
+        eff_id: str, _op: str, _canonical: str, completion: dict[str, Any]
+    ) -> dict[str, Any]:
+        persisted.append(eff_id)
+        if eff_id == "e_fast":
+            slow_gate.set()
+        return completion
+
+    with BatchExecutor(default_timeout_s=2.0) as executor:
+        out = executor.execute_batch(
+            [
+                (
+                    "e_slow",
+                    "op",
+                    '{"id":"slow","slow":true}',
+                    {"id": "slow", "slow": True},
+                    None,
+                ),
+                (
+                    "e_fast",
+                    "op",
+                    '{"id":"fast","slow":false}',
+                    {"id": "fast", "slow": False},
+                    None,
+                ),
+            ],
+            {"op": handler},
+            on_complete,
+        )
+
+    assert persisted == ["e_fast", "e_slow"]
+    assert out["e_fast"]["ok"] is True and out["e_slow"]["ok"] is True
+
+
+def test_batch_executor_cancels_semaphore_waiters_and_rejects_after_close() -> None:
+    """Cancelling aborts semaphore waiters without invoking them; closed executor cancels all."""
+    started = threading.Event()
+    release_first = threading.Event()
+    invoked: list[int] = []
+    persisted: list[str] = []
+    lock = threading.Lock()
+
+    def gated_llm(args: dict[str, Any]) -> dict[str, Any]:
+        idx = int(args["i"])
+        with lock:
+            invoked.append(idx)
+        started.set()
+        release_first.wait(timeout=2.0)
+        return {"ok": True, "value": idx}
+
+    model_cfg = {"id": "capped", "config": {"max_concurrency": 1}}
+    executor = BatchExecutor(default_timeout_s=5.0)
+    try:
+        def trigger_cancel() -> None:
+            if started.wait(timeout=2.0):
+                time.sleep(0.02)
+                executor.cancel()
+
+        cancel_thread = threading.Thread(target=trigger_cancel, daemon=True)
+        cancel_thread.start()
+        t0 = time.perf_counter()
+        out = executor.execute_batch(
+            [
+                (f"e{i}", "llm.chat", "{}", {"model": model_cfg, "i": i}, None)
+                for i in range(3)
+            ],
+            {"llm.chat": gated_llm},
+            lambda eid, _op, _ca, comp: (persisted.append(eid), comp)[1],
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        cancel_thread.join(timeout=1.0)
+    finally:
+        release_first.set()
+        executor.close()
+
+    assert elapsed_ms < 250.0
+    assert len(invoked) == 1
+    assert persisted == []
+    assert all(
+        out[f"e{i}"]["ok"] is False and out[f"e{i}"]["error"] == "cancelled" for i in range(3)
+    )
+
+    after_close = executor.execute_batch(
+        [("e9", "llm.chat", "{}", {"model": model_cfg, "i": 9}, None)],
+        {"llm.chat": gated_llm},
+        lambda eid, _op, _ca, comp: (persisted.append(eid), comp)[1],
+    )
+    assert after_close["e9"] == {"ok": False, "error": "cancelled", "meta": {"ms": 0}}
+    assert persisted == []

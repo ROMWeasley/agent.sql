@@ -14,7 +14,6 @@ from agent_sql.handlers.io import HumanAskHandler, IoEmitHandler
 from agent_sql.handlers.llm import OpenAIChatHandler
 from agent_sql.handlers.mcp import McpToolHandler
 from agent_sql.handlers.sql_tool import DEFAULT_TIMEOUT_S, SqlToolHandler
-from agent_sql.host.batch import AsyncBatchExecutor
 from agent_sql.host.db import (
     KERNEL_DIR,
     checkpoint_wal,
@@ -23,7 +22,7 @@ from agent_sql.host.db import (
     validate_db_path,
 )
 from agent_sql.host.render import register_pure_udfs
-from agent_sql.host.sys import EffectHandler, SysDispatcher
+from agent_sql.host.sys import BatchExecutor, EffectHandler, SysDispatcher
 
 # Maps a batch of pending effect dicts to {effect_id: completion_dict}.
 type SysFn = Callable[[list[dict[str, Any]]], dict[str, Any]]
@@ -204,7 +203,7 @@ def run_agent(
 
     Uses a 3-thread architecture matching Spike 0: main thread handles SIGINT, a dedicated
     SQLite worker thread owns both WAL connections (`writer` + `kernel_conn`), and an
-    `AsyncBatchExecutor` runs effect batches concurrently on a background asyncio loop.
+    `BatchExecutor` runs effect batches concurrently on a thread pool.
     """
     if str(db_path) == ":memory:":
         raise ValueError("run_agent requires a file-backed database (WAL cannot share :memory:)")
@@ -217,7 +216,7 @@ def run_agent(
     validate_db_path(db_path)
     input_json = json.dumps(payload, allow_nan=False)
 
-    executor = AsyncBatchExecutor()
+    executor = BatchExecutor()
     kernel_conn_box: list[sqlite3.Connection | None] = [None]
     outcome_box: list[RunResult | None] = [None]
     error_box: list[BaseException | None] = [None]
@@ -431,8 +430,7 @@ def run_agent(
     cancelled = False
     try:
         worker_thread.start()
-        while worker_thread.is_alive():
-            worker_thread.join(timeout=0.02)
+        worker_thread.join()
     finally:
         cancelled = executor.cancel_event.is_set()
         if manage_sigint and prev_handler is not None:

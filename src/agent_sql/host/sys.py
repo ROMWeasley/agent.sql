@@ -1,26 +1,354 @@
-"""Stateless sys() effect dispatcher with journal-backed idempotency."""
+"""Threadpool sys() effect dispatcher with journal-backed idempotency."""
 
+import concurrent.futures
 import json
 import math
+import queue
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import closing, suppress
+from dataclasses import dataclass
 from typing import Any
-
-from agent_sql.host.batch import AsyncBatchExecutor, BatchItem, normalize_handler_output
 
 # Takes an effect's `args` dict and returns an envelope {"ok": bool, ...}.
 type EffectHandler = Callable[[dict[str, Any]], Any]
+# (effect_id, op, canonical_args, args_dict, optional_timeout_s)
+type BatchItem = tuple[str, str, str, dict[str, Any], float | None]
+type PersistCallback = Callable[[str, str, str, dict[str, Any]], dict[str, Any]]
+
+_worker_ctx = threading.local()
+
+
+def current_item_cancel() -> threading.Event | None:
+    """Return the per-effect cancel event for the sync handler running on this thread."""
+    event = getattr(_worker_ctx, "cancel_event", None)
+    return event if isinstance(event, threading.Event) else None
+
+
+def current_item_deadline() -> float | None:
+    """Return the monotonic deadline for the sync handler running on this thread."""
+    deadline = getattr(_worker_ctx, "deadline", None)
+    return float(deadline) if isinstance(deadline, (int, float)) else None
+
+
+def _positive_timeout(value: float | None) -> float | None:
+    if value is None or not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) and fval > 0.0 else None
+
+
+def with_timing(result: dict[str, Any], elapsed_ms: int) -> dict[str, Any]:
+    """Shallow-copy a completion dict and ensure meta.ms is set without mutating handler output."""
+    completion = dict(result)
+    existing_meta = completion.get("meta")
+    meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+    meta.setdefault("ms", elapsed_ms)
+    completion["meta"] = meta
+    return completion
+
+
+def normalize_handler_output(raw: Any, op: str, elapsed_ms: int) -> dict[str, Any]:
+    """Ensure a handler return value conforms to the `{"ok": bool, ...}` completion envelope."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("ok"), bool):
+        return {
+            "ok": False,
+            "error": f"Handler for {op} must return a dict with boolean 'ok'",
+            "meta": {"ms": elapsed_ms},
+        }
+    return with_timing(raw, elapsed_ms)
+
+
+def _model_limit_key(op: str, args: dict[str, Any]) -> tuple[str, int] | None:
+    """Return `(model_id, max_concurrency)` if `llm.chat` args specify a positive cap."""
+    if op != "llm.chat":
+        return None
+    model = args.get("model")
+    cfg = model.get("config") if isinstance(model, dict) else None
+    if not isinstance(cfg, dict):
+        return None
+    limit = cfg.get("max_concurrency")
+    if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+        model_id = str(model.get("id") or args.get("model_id") or "default")
+        return model_id, limit
+    return None
 
 
 def _canonical_json(value: Any) -> str:
-    """Serialize JSON canonically so dict key order never triggers false mismatches.
-
-    Comparing canonical JSON strings also preserves strict JSON types (for example,
-    1 vs true, which Python dict equality treats as equal).
-    """
+    """Serialize strict JSON canonically so key order never triggers false mismatches."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+@dataclass(slots=True)
+class _InFlight:
+    eff_id: str
+    op: str
+    canonical_args: str
+    args: dict[str, Any]
+    timeout_s: float | None
+    cancel_event: threading.Event
+    started_at: float | None = None
+    future: concurrent.futures.Future[None] | None = None
+
+
+class BatchExecutor:
+    """Runs effect batches concurrently on a thread pool while keeping SQLite commits serial.
+
+    Completions flow back over a `SimpleQueue` so the SQLite worker thread commits each
+    `effects` row immediately without cross-thread connection access.
+    """
+
+    def __init__(self, *, default_timeout_s: float = 60.0, max_workers: int = 16) -> None:
+        self.default_timeout_s = default_timeout_s
+        self.cancel_event = threading.Event()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="agent_sql_io",
+        )
+        self._lock = threading.Lock()
+        self._item_cancels: set[threading.Event] = set()
+        self._active_queues: set[queue.SimpleQueue[tuple[Any, ...]]] = set()
+        self._semaphores: dict[tuple[str, int], threading.Semaphore] = {}
+        self._closed = False
+
+    def _get_semaphore(self, key: tuple[str, int]) -> threading.Semaphore:
+        with self._lock:
+            sem = self._semaphores.get(key)
+            if sem is None:
+                sem = threading.Semaphore(key[1])
+                self._semaphores[key] = sem
+            return sem
+
+    def cancel(self) -> None:
+        """Signal cancellation and wake all active batch queues and in-flight handlers."""
+        self.cancel_event.set()
+        with self._lock:
+            cancels = list(self._item_cancels)
+            queues = list(self._active_queues)
+        for ev in cancels:
+            ev.set()
+        for q in queues:
+            q.put(("cancel",))
+
+    def close(self) -> None:
+        """Cancel pending items and shut down the thread pool."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self.cancel()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def __enter__(self) -> "BatchExecutor":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _run_one(
+        self,
+        entry: _InFlight,
+        handler: EffectHandler,
+        sem: threading.Semaphore | None,
+        done_q: queue.SimpleQueue[tuple[Any, ...]],
+    ) -> None:
+        item_cancel = entry.cancel_event
+        acquired = False
+        try:
+            # Poll semaphore acquisition briefly so queued items abort promptly on cancel.
+            if sem is not None:
+                while not (self.cancel_event.is_set() or item_cancel.is_set()):
+                    if sem.acquire(timeout=0.05):
+                        acquired = True
+                        break
+                if not acquired or self.cancel_event.is_set() or item_cancel.is_set():
+                    cancelled = {"ok": False, "error": "cancelled", "meta": {"ms": 0}}
+                    done_q.put(("done", entry.eff_id, cancelled))
+                    return
+
+            if self.cancel_event.is_set() or item_cancel.is_set():
+                done_q.put(
+                    ("done", entry.eff_id, {"ok": False, "error": "cancelled", "meta": {"ms": 0}})
+                )
+                return
+
+            timeout = _positive_timeout(entry.timeout_s)
+            if timeout is None:
+                timeout = _positive_timeout(self.default_timeout_s)
+            t0 = time.perf_counter()
+            item_deadline = time.monotonic() + timeout if timeout is not None else None
+            if item_deadline is not None:
+                done_q.put(("started", entry.eff_id, item_deadline, t0))
+
+            _worker_ctx.cancel_event = item_cancel
+            _worker_ctx.deadline = item_deadline
+            try:
+                raw = handler(entry.args)
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                completion = normalize_handler_output(raw, entry.op, elapsed_ms)
+            except Exception as exc:
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                completion = {"ok": False, "error": str(exc), "meta": {"ms": elapsed_ms}}
+            finally:
+                _worker_ctx.cancel_event = None
+                _worker_ctx.deadline = None
+
+            done_q.put(("done", entry.eff_id, completion))
+        finally:
+            if acquired and sem is not None:
+                sem.release()
+            with self._lock:
+                self._item_cancels.discard(item_cancel)
+
+    def _settle_cancelled(
+        self, pending: dict[str, _InFlight], completions: dict[str, Any]
+    ) -> None:
+        for eid, entry in pending.items():
+            entry.cancel_event.set()
+            completions[eid] = {"ok": False, "error": "cancelled", "meta": {"ms": 0}}
+        pending.clear()
+
+    def execute_batch(
+        self,
+        items: list[BatchItem],
+        handlers: Mapping[str, EffectHandler],
+        on_complete: PersistCallback,
+    ) -> dict[str, Any]:
+        """Run `items` concurrently and invoke `on_complete` on the caller thread per finish."""
+        if not items:
+            return {}
+
+        done_q: queue.SimpleQueue[tuple[Any, ...]] = queue.SimpleQueue()
+        with self._lock:
+            if self._closed or self.cancel_event.is_set():
+                return {
+                    eff_id: {"ok": False, "error": "cancelled", "meta": {"ms": 0}}
+                    for eff_id, _, _, _, _ in items
+                }
+            self._active_queues.add(done_q)
+
+        completions: dict[str, Any] = {}
+        pending: dict[str, _InFlight] = {}
+        deadlines: dict[str, float] = {}
+        batch_cancels: list[threading.Event] = []
+        try:
+            for eff_id, op, canonical_args, args, per_timeout in items:
+                handler = handlers.get(op)
+                if handler is None:
+                    completions[eff_id] = on_complete(
+                        eff_id,
+                        op,
+                        canonical_args,
+                        {"ok": False, "error": f"Unknown effect op: {op}", "meta": {"ms": 0}},
+                    )
+                    continue
+
+                item_cancel = threading.Event()
+                with self._lock:
+                    if self._closed or self.cancel_event.is_set():
+                        completions[eff_id] = {
+                            "ok": False,
+                            "error": "cancelled",
+                            "meta": {"ms": 0},
+                        }
+                        continue
+                    self._item_cancels.add(item_cancel)
+                    batch_cancels.append(item_cancel)
+
+                limit_key = _model_limit_key(op, args)
+                sem = self._get_semaphore(limit_key) if limit_key is not None else None
+                entry = _InFlight(eff_id, op, canonical_args, args, per_timeout, item_cancel)
+                try:
+                    entry.future = self._pool.submit(self._run_one, entry, handler, sem, done_q)
+                except RuntimeError:
+                    with self._lock:
+                        self._item_cancels.discard(item_cancel)
+                    completions[eff_id] = {"ok": False, "error": "cancelled", "meta": {"ms": 0}}
+                    continue
+                pending[eff_id] = entry
+
+            while pending:
+                if self.cancel_event.is_set():
+                    self._settle_cancelled(pending, completions)
+                    break
+
+                wait_s = (
+                    max(0.0, min(deadlines.values()) - time.monotonic()) if deadlines else None
+                )
+                events: list[tuple[Any, ...]] = []
+                with suppress(queue.Empty):
+                    events.append(done_q.get(timeout=wait_s))
+                # Drain queued completions before checking deadlines to avoid spurious timeouts.
+                while True:
+                    try:
+                        events.append(done_q.get_nowait())
+                    except queue.Empty:
+                        break
+
+                cancelled = False
+                for ev in events:
+                    kind = ev[0]
+                    if kind == "cancel":
+                        self._settle_cancelled(pending, completions)
+                        cancelled = True
+                        break
+                    if kind == "started":
+                        _, eid, dl, t0 = ev
+                        if eid in pending:
+                            deadlines[eid] = dl
+                            pending[eid].started_at = t0
+                    elif kind == "done":
+                        _, eid, comp = ev
+                        entry = pending.pop(eid, None)
+                        deadlines.pop(eid, None)
+                        if entry is None:
+                            continue
+                        if self.cancel_event.is_set() and comp.get("error") == "cancelled":
+                            completions[eid] = comp
+                        else:
+                            completions[eid] = on_complete(
+                                eid, entry.op, entry.canonical_args, comp
+                            )
+
+                if cancelled:
+                    break
+                if self.cancel_event.is_set():
+                    self._settle_cancelled(pending, completions)
+                    break
+
+                now_mono = time.monotonic()
+                now_perf = time.perf_counter()
+                expired = [eid for eid, dl in deadlines.items() if now_mono >= dl]
+                for eid in expired:
+                    deadlines.pop(eid, None)
+                    entry = pending.pop(eid, None)
+                    if entry is None:
+                        continue
+                    entry.cancel_event.set()
+                    elapsed_ms = (
+                        int((now_perf - entry.started_at) * 1000)
+                        if entry.started_at is not None
+                        else 0
+                    )
+                    completions[eid] = on_complete(
+                        eid,
+                        entry.op,
+                        entry.canonical_args,
+                        {"ok": False, "error": "timeout", "meta": {"ms": elapsed_ms}},
+                    )
+        finally:
+            for entry in pending.values():
+                entry.cancel_event.set()
+                if entry.future is not None:
+                    entry.future.cancel()
+            with self._lock:
+                self._active_queues.discard(done_q)
+                for ev in batch_cancels:
+                    self._item_cancels.discard(ev)
+
+        return completions
 
 
 class SysDispatcher:
@@ -29,8 +357,8 @@ class SysDispatcher:
     Lookup checks the durable `effects` table before calling a handler:
     - Same id + matching (op, args): return cached completion (replay / crash recovery).
     - Same id + mismatched (op, args): return an error without overwriting the journal.
-    - New id: run handler (concurrently when an AsyncBatchExecutor is bound), attach
-      meta.ms, persist immediately to `effects`, and commit.
+    - New id: run handler concurrently via `BatchExecutor`, attach `meta.ms`, persist
+      immediately to `effects`, and commit serially on the caller thread.
     """
 
     def __init__(
@@ -39,7 +367,7 @@ class SysDispatcher:
         *,
         writer: sqlite3.Connection,
         run_id: int,
-        executor: AsyncBatchExecutor | None = None,
+        executor: BatchExecutor | None = None,
     ) -> None:
         """Bind op handlers, serialized WAL writer, active run_id, and optional batch executor."""
         self._handlers = handlers
@@ -52,18 +380,7 @@ class SysDispatcher:
         if not isinstance(effects, list):
             raise TypeError(f"effects batch must be a list, got {type(effects).__name__}")
 
-        if self._executor is None:
-            completions: dict[str, Any] = {}
-            for eff in effects:
-                if not isinstance(eff, dict):
-                    continue
-                eff_id = eff.get("id")
-                if not isinstance(eff_id, str) or not eff_id:
-                    continue
-                completions[eff_id] = self._dispatch_one(eff_id, eff)
-            return completions
-
-        completions = {}
+        completions: dict[str, Any] = {}
         misses: list[BatchItem] = []
         seen_misses: dict[str, tuple[str, str]] = {}
         batch_errors: dict[str, dict[str, Any]] = {}
@@ -98,7 +415,15 @@ class SysDispatcher:
                 misses.append(prepared)
 
         if misses:
-            completions.update(self._executor.execute_batch(misses, self._handlers, self._persist))
+            if self._executor is not None:
+                completions.update(
+                    self._executor.execute_batch(misses, self._handlers, self._persist)
+                )
+            else:
+                with BatchExecutor() as temp_executor:
+                    completions.update(
+                        temp_executor.execute_batch(misses, self._handlers, self._persist)
+                    )
         completions.update(batch_errors)
         return completions
 
@@ -139,9 +464,11 @@ class SysDispatcher:
             row = cur.fetchone()
 
         if row is not None:
-            stored_op = row["op"]
-            stored_args = row["args"]
-            stored_completion = row["completion"]
+            stored_op, stored_args, stored_completion = (
+                row["op"],
+                row["args"],
+                row["completion"],
+            )
             if stored_op == op and stored_args == canonical_args:
                 return json.loads(stored_completion)
             return {
@@ -150,41 +477,8 @@ class SysDispatcher:
             }
 
         raw_timeout = eff.get("timeout_s")
-        timeout_s = (
-            float(raw_timeout)
-            if (
-                isinstance(raw_timeout, (int, float))
-                and not isinstance(raw_timeout, bool)
-                and math.isfinite(float(raw_timeout))
-                and float(raw_timeout) > 0.0
-            )
-            else None
-        )
+        timeout_s = _positive_timeout(raw_timeout)
         return (eff_id, op, canonical_args, args, timeout_s)
-
-    def _dispatch_one(self, eff_id: str, eff: dict[str, Any]) -> dict[str, Any]:
-        """Validate one effect, serve or reject from the effects journal, or run and persist it."""
-        prepared = self._prepare_effect(eff_id, eff)
-        if isinstance(prepared, dict):
-            return prepared
-        _, op, canonical_args, args, _ = prepared
-        completion = self._run_handler(op, args)
-        return self._persist(eff_id, op, canonical_args, completion)
-
-    def _run_handler(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Invoke the matching handler, time it, and turn unknown ops or crashes into data."""
-        handler = self._handlers.get(op)
-        if handler is None:
-            return {"ok": False, "error": f"Unknown effect op: {op}"}
-
-        t0 = time.perf_counter()
-        try:
-            raw = handler(args)
-            elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            return normalize_handler_output(raw, op, elapsed_ms)
-        except Exception as exc:
-            elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            return {"ok": False, "error": str(exc), "meta": {"ms": elapsed_ms}}
 
     def _persist(
         self,

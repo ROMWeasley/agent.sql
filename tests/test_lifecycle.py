@@ -171,7 +171,7 @@ def test_dispatcher_unknown_op_and_raising_handler_become_error_completions(
             ]
         )
 
-        assert out["e2"] == {"ok": False, "error": "Unknown effect op: nope.op"}
+        assert out["e2"] == {"ok": False, "error": "Unknown effect op: nope.op", "meta": {"ms": 0}}
         assert out["e3"]["ok"] is False
         assert out["e3"]["error"] == "network down"
         assert conn.execute("SELECT count(*) FROM effects").fetchone()[0] == 2
@@ -483,7 +483,7 @@ def test_run_agent_rejects_memory_db() -> None:
 
 def test_sys_dispatcher_rejects_non_finite_floats_and_dedups_batch(tmp_path: Path) -> None:
     """SysDispatcher rejects NaN/Inf cleanly and deduplicates duplicate effect_ids in one batch."""
-    from agent_sql.host.batch import AsyncBatchExecutor
+    from agent_sql.host.sys import BatchExecutor
 
     db_path = tmp_path / "sys_hardening.db"
     with closing(open_db(db_path)) as conn:
@@ -501,7 +501,7 @@ def test_sys_dispatcher_rejects_non_finite_floats_and_dedups_batch(tmp_path: Pat
                 return {"ok": True, "value": float("nan")}
             return {"ok": True, "value": args["x"]}
 
-        with AsyncBatchExecutor(default_timeout_s=5.0) as executor:
+        with BatchExecutor(default_timeout_s=5.0) as executor:
             dispatcher = SysDispatcher(
                 {"op": handler}, writer=conn, run_id=run_id, executor=executor
             )
@@ -533,6 +533,27 @@ def test_sys_dispatcher_rejects_non_finite_floats_and_dedups_batch(tmp_path: Pat
             assert calls == 2
             assert mismatch["e4"]["ok"] is False
             assert "mismatch" in mismatch["e4"]["error"]
+
+        # Without an explicit executor, duplicate effect_ids in one batch still deduplicate.
+        default_dispatcher = SysDispatcher({"op": handler}, writer=conn, run_id=run_id)
+        calls = 0
+        dedup = default_dispatcher(
+            [
+                {"id": "e5", "op": "op", "args": {"x": 9}},
+                {"id": "e5", "op": "op", "args": {"x": 9}},
+            ]
+        )
+        assert calls == 1
+        assert dedup["e5"]["ok"] is True and dedup["e5"]["value"] == 9
+        default_mismatch = default_dispatcher(
+            [
+                {"id": "e6", "op": "op", "args": {"x": 1}},
+                {"id": "e6", "op": "op", "args": {"x": 2}},
+            ]
+        )
+        assert calls == 2
+        assert default_mismatch["e6"]["ok"] is False
+        assert "mismatch" in default_mismatch["e6"]["error"]
 
 
 def test_run_agent_stubbed_llm_ignores_broken_default_model(tmp_path: Path) -> None:
