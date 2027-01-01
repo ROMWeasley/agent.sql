@@ -50,8 +50,8 @@ ok (5 agents, 1 models, 0 tools)
 
 $ uv run agent-sql --db "$DB" run draft_review \
     '{"topic": "Dark mode support and keyboard shortcuts for a markdown note app"}' --stream
-  tick 7   effect  llm.chat
-  tick 17  effect  llm.chat
+  tick 7   effect  http.post(gemini-4-helium)
+  tick 17  effect  http.post(gemini-4-helium)
 Final release note:
 Introducing native Dark Mode for a comfortable, eye‑friendly writing experience, plus a suite of customizable keyboard shortcuts that speed up markdown formatting and navigation. Upgrade now to enjoy a sleek look and faster workflow in every note.
   tick 29  effect  io.emit
@@ -65,12 +65,12 @@ run #2  agent=draft_review  model=-  status=done  tokens=467  effects=3 (1177ms)
   t1   step     task=t1
   t3   step     task=t2
   t5   llm_step task=t3
-  t7   effect   e4 llm.chat -> ok (641ms)
+  t7   effect   e4 http.post(gemini-4-helium) -> ok (641ms)
   t9   llm_step task=t3
   t11  step     task=t2
   t13  step     task=t2
   t15  llm_step task=t5
-  t17  effect   e6 llm.chat -> ok (536ms)
+  t17  effect   e6 http.post(gemini-4-helium) -> ok (536ms)
   t19  llm_step task=t5
   t21  step     task=t2
   t23  step     task=t1

@@ -95,7 +95,7 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 
 ### 2.5 Failures
 
-- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `llm.chat` calls (except `error = "cancelled"`) are retried in pure SQL with a new `e<seq>` effect id up to `max_retries` (configured via `agents.config.max_retries`, falling back to `settings.llm_max_retries`, default `0`; reset per turn on success), then the task fails. Per-model concurrency (`max_concurrency`) and `Retry-After` backoff keep parallel sub-agents within rate limits (optional `min_interval_s` pacing is deferred, see [ideas.md](ideas.md)).
+- **Effect errors are data** (`"ok": false`). Tool errors go back to the model as a tool result so it can recover. Failed `http.post` LLM calls (including malformed 2xx bodies without `choices[0].message`, except `error = "cancelled"`) are retried in pure SQL with a new `e<seq>` effect id up to `max_retries` (configured via `agents.config.max_retries`, falling back to `settings.llm_max_retries`, default `0`; reset per turn on success). Once `max_retries` is exhausted, `agents.config.fallback_models` advances deterministically to the next model with a fresh retry budget (resetting to primary on the next turn after success, and billing `cost_usd` from the model that actually succeeded); if no fallback remains, the task fails. Generic `(concurrency_key, max_concurrency)` semaphores in `sys.py` and `Retry-After` backoff in `http.post` keep parallel sub-agents within rate limits (optional `min_interval_s` pacing is deferred, see [ideas.md](ideas.md)).
 - **A failed task fails its parent** (fail-fast). Siblings and their descendants are cancelled (via ancestor status checks in `sched`, so grandchildren stop immediately). In-flight effects still finish and their completions are dropped.
 - **Run-level stops** end the run with a status instead of an error: `stuck` (deadlock, see §2.2) and `limit` (`max_ticks` or a budget, see §8).
 - **`sys()` never raises.** Anything unexpected becomes an error completion, because an exception escaping a UDF aborts the whole statement.
@@ -113,8 +113,8 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 `sys()` takes a JSON array of effects and returns completions keyed by id.
 
 ```json
-[{"id": "e7", "op": "llm.chat", "args": {}},
- {"id": "e8", "op": "py.call",  "args": {"server": "python", "name": "calculator", "arguments": {}}}]
+[{"id": "e7", "op": "http.post", "args": {"url": "...", "body": {}, "auth_env": "GEMINI_API_KEY"}},
+ {"id": "e8", "op": "py.call",   "args": {"server": "python", "name": "calculator", "arguments": {}}}]
 ```
 ```json
 {"e7": {"ok": true,  "value": {}, "meta": {"ms": 812}},
@@ -128,9 +128,9 @@ Rules:
 - Every effect has a timeout (default in `settings`, overridable per effect). A timeout is an error completion.
 - Version 1 waits for the whole batch, so parallel tasks advance in lockstep and one slow call holds back the others. Later, `sys()` may return only the completions that are already done, in an io_uring style, keeping unreturned ids in `pending` and journaling batch boundaries so replay stays deterministic.
 
-Initial ops: `llm.chat`, `py.call`, `mcp.call`, `sql.query`, `human.ask`, `io.emit`. Wall-time budgets read timestamps and durations from `meta`. Later: `embed`, `tools.list`.
+Initial ops: `http.post` (stateless transport with socket-boundary `auth_env`, `429/502/503/504` retries + `Retry-After`, secret redaction, and `text/event-stream` SSE frame unwrapping), `py.call`, `mcp.call`, `sql.query`, `human.ask`, `io.emit`. Wall-time budgets read timestamps and durations from `meta`. Later: `embed`, `tools.list`.
 
-Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `host/sys.py`) with per-model `threading.Semaphore` caps and a `SimpleQueue` feeding serial WAL `effects` commits on the SQLite worker thread. `sys()` itself runs on the SQLite worker thread (alongside the serialized WAL writer) and blocks further SQL processing until the batch is done, keeping the main thread free to handle `SIGINT` immediately.
+Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `host/sys.py`) with generic `(concurrency_key, max_concurrency)` `threading.Semaphore` caps and a `SimpleQueue` feeding serial WAL `effects` commits on the SQLite worker thread. `sys()` itself runs on the SQLite worker thread (alongside the serialized WAL writer) and blocks further SQL processing until the batch is done, keeping the main thread free to handle `SIGINT` immediately.
 
 ---
 
@@ -149,7 +149,7 @@ Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `ho
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
+A `definition_errors` view catches invalid definitions (unknown primary/default/fallback models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` / `transport_retries` / `max_concurrency` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` / `fallback_models` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children or fallback models reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
 
 **Runtime:**
 
@@ -159,7 +159,7 @@ A `definition_errors` view catches invalid definitions (unknown models, invalid 
 | `effects` | one row per executed effect (`PRIMARY KEY (run_id, effect_id)`, `op`, `args`, `completion`): durable journal written by `sys()` as each effect completes; powers idempotency and crash recovery |
 | `trace` | one row per tick (`run_id`, `tick`, periodic world checkpoints per `trace_level`), written by the host cursor for observability and resume/fork |
 
-Observability is a set of views over `trace`, `effects`, and `runs` (`trace_timeline`, `run_summary`, deriving `model_name` from `effects` `llm.chat` args with fallback to legacy `runs.definitions`). Whether tracing is on, and how much it records, is a row in `settings`.
+Observability is a set of views over `trace`, `effects`, and `runs` (`trace_timeline` formatting `http.post(<model>)` and `http.post(<method>[:<name>])`, and `run_summary` deriving `model_name` and `llm_calls` from `effects` `http.post` LLM bodies with fallback to legacy `llm.chat` / `runs.definitions`). Whether tracing is on, and how much it records, is a row in `settings`.
 
 **Connections.** Because the kernel holds a read transaction for the whole run, the DB uses WAL mode and all writes (`effects` and `trace`) go through a single serialized writer connection while the kernel cursor is open. That gives the kernel snapshot isolation against definition edits mid-run. The trade-off is that the WAL cannot checkpoint past an active reader, so it grows during a run and shrinks back to zero via `PRAGMA wal_checkpoint(TRUNCATE)` once the cursor closes (if long human waits make it large, the journal can move to a separate DB file). WAL requires a local filesystem; on WSL, keep databases on the Linux side rather than `/mnt/c`. Schema compatibility is tracked with `PRAGMA user_version` (currently `3`); pre-1.0 breaking changes bump `user_version` and fail fast on mismatch.
 
@@ -184,7 +184,7 @@ Agents are built from a small set of building blocks, borrowed from Google ADK:
 
 Any agent can also be used as a tool by an `llm` agent (using its `description` and optional `input_schema`). The tool arguments become the child's input, and its result goes back to the model as the tool result. When the model calls three sub-agents in one turn, three tasks run in parallel. So 0, 1 or *n* sub-agents can come either from the model (dynamic) or from `parallel` / `map` (static). Internally, the 8 kinds lower to 4 kernel engines so `kernel.sql` stays compact: `llm`, `call` (also handles `human` via `human.ask` and deliberate outputs via the built-in `io.emit` op), `step` (`sequential`/`router`/`loop` via `pc`, `iter`, `condition`, `max_iterations` and all vs first-match), and `fanout` (`parallel`/`map` sharing one-by-one spawning and join).
 
-**`llm` retry and window configuration (`agents.config.max_retries`, `agents.config.max_turns`).** Optional non-negative integer `max_retries` overrides `settings.llm_max_retries` (default `0`, including explicit `0`). On any `llm.chat` completion with `ok != true` and `error != "cancelled"`, if the task's `retries` count is below `max_retries`, `kernel.sql` increments `retries`, leaves `contexts` and `usage` untouched, and resets the task to `ready` so the next dispatch allocates a fresh `e<seq>` effect id with the same `messages` and `tools`. A successful `llm.chat` turn (either `done` or entering `tool_dispatch`) clears `retries` so the cap applies per turn inside multi-turn ReAct loops, and accumulates `tokens`, `input_tokens`, `output_tokens`, and `cost_usd` (from `models.config.input_cost_per_1m` / `output_cost_per_1m`, rounded to 10 decimals). Optional positive integer `max_turns` overrides `settings.max_turns` (unset by default) to trim `contexts[task].messages` in place before each `llm.chat` dispatch. Invalid values are rejected by `definition_errors` (`llm_invalid_config` / `invalid_setting`) and fail cleanly in `llm_step` with zero `sys()` calls.
+**`llm` protocol, retry, failover, and window configuration (`agents.config.max_retries`, `fallback_models`, `max_turns`).** `kernel.sql` builds OpenAI-compatible `/chat/completions` request payloads and parses `choices[0].message` / `tool_calls` / `extra_content` / `usage` directly over stateless `http.post` (passing `auth_env`, `timeout_s`, `transport_retries`, and `concurrency_key`/`max_concurrency` metadata so secrets stay strictly at the socket boundary). Optional non-negative integer `max_retries` overrides `settings.llm_max_retries` (default `0`, including explicit `0`). On any `http.post` error completion or malformed 2xx body (except `error = "cancelled"`), if the task's `retries` count is below `max_retries`, `kernel.sql` increments `retries`, leaves `contexts` and `usage` untouched, and resets the task to `ready` so the next dispatch allocates a fresh `e<seq>` effect id. Once `max_retries` is exhausted, if `agents.config.fallback_models` lists remaining model IDs, `kernel.sql` increments `model_idx`, clears `retries`, and retries from the next model. A successful turn (either `done` or entering `tool_dispatch`) clears both `retries` and `model_idx` (so the next turn resets back to primary) and accumulates `tokens`, `input_tokens`, `output_tokens`, and `cost_usd` from the model that actually succeeded (`models.config.input_cost_per_1m` / `output_cost_per_1m`, rounded to 10 decimals). Optional positive integer `max_turns` overrides `settings.max_turns` (unset by default) to trim `contexts[task].messages` in place before each LLM dispatch. Invalid values are rejected by `definition_errors` (`llm_invalid_config` / `agent_unknown_model` / `model_invalid_config` / `invalid_setting`) and fail cleanly in `llm_step` with zero `sys()` calls.
 
 **`call` and `human` configuration (`agents.config`).** Both lower to `phase = 'call_step'` and accept an optional positive numeric `timeout_s`:
 
@@ -267,7 +267,7 @@ RETURNING server_id, name;
 
 ## 6. Outputs, humans and long waits
 
-Passive progress (ticks, thinking notes, tool calls, final answers) is observed directly from the streamed `kernel.sql` cursor and `trace` table without extra `sys()` calls. Deliberate workflow outputs go through `io.emit` and questions through `human.ask`; both are awaited inside `sys()` so ordering (e.g. showing context before `human.ask`) and the `effects` journal stay truthful. Live token-by-token streaming, if added later, stays an ephemeral side-channel callback inside the `llm.chat` handler while SQL still receives one deterministic completion. `sys()` writes each completion to `effects` as it arrives (crash recovery), while the host streams ticks from the cursor and writes `trace` rows on the same serialized writer connection (§4).
+Passive progress (ticks, thinking notes, tool calls, final answers) is observed directly from the streamed `kernel.sql` cursor and `trace` table without extra `sys()` calls. Deliberate workflow outputs go through `io.emit` and questions through `human.ask`; both are awaited inside `sys()` so ordering (e.g. showing context before `human.ask`) and the `effects` journal stay truthful. Live token-by-token streaming, if added later, stays an ephemeral side-channel callback inside the transport handler while SQL still receives one deterministic completion. `sys()` writes each completion to `effects` as it arrives (crash recovery), while the host streams ticks from the cursor and writes `trace` rows on the same serialized writer connection (§4).
 
 `human.ask` has two modes:
 
@@ -308,7 +308,7 @@ Guards that keep the process from falling over:
 
 - **Default safety caps** (seeded in `schema.sql`): `max_ticks` (`500`, ends `status = 'limit'`), `max_world_bytes` (`4194304`, ends `status = 'failed'` with `t1.result.error = 'World size limit exceeded (...)'`; checked in `sched` using O(1) `LENGTH(w.contexts)` on `JSONB` and guarding micro-steps in `tool_dispatch`, `tool_collect`, and `fanout`), and `max_tool_output_chars` (`16000`, truncates tool and sub-agent output in `tool_collect` with `... [truncated N chars]` before entering `messages`).
 - **Opt-in budget caps** (unset by default in `settings`, all end `status = 'limit'` with a structured `t1.result.limit` object): `max_tokens`, `max_cost_usd` (computed from `models.config.input_cost_per_1m` / `output_cost_per_1m` using OpenAI `prompt_tokens`/`completion_tokens` or `input_tokens`/`output_tokens`), and `max_wall_ms` (deterministic `wall_ms` accumulated in `effect` as the sum of `MAX(meta.ms)` per parallel batch). On `sched`, priority is `t1 failed` → `world_bytes` → `t1 done` → `max_ticks` → `max_tokens` → `max_cost_usd` → `max_wall_ms`.
-- **Turn-aligned message window** (opt-in via `agents.config.max_turns` overriding `settings.max_turns`): evaluated in pure SQL before each `llm.chat` dispatch and applied in place to `contexts[task].messages`. Keeps leading `system` messages and the last `max_turns` atomic groups (`user`+`assistant` pairs and `assistant`+`tool*` bundles, never splitting tool calls from their replies), and pins the preceding `user` message whenever the cut lands on `assistant` to preserve the active prompt inside multi-step ReAct loops and avoid `system -> assistant` sequences.
+- **Turn-aligned message window** (opt-in via `agents.config.max_turns` overriding `settings.max_turns`): evaluated in pure SQL before each `http.post` LLM dispatch and applied in place to `contexts[task].messages`. Keeps leading `system` messages and the last `max_turns` atomic groups (`user`+`assistant` pairs and `assistant`+`tool*` bundles, never splitting tool calls from their replies), and pins the preceding `user` message whenever the cut lands on `assistant` to preserve the active prompt inside multi-step ReAct loops and avoid `system -> assistant` sequences.
 - `PRAGMA temp_store = FILE`, so anything SQLite materializes spills to disk instead of RAM.
 - `conn.interrupt()` on Ctrl-C, plus cancelling active `BatchExecutor` items and any blocking `human.ask` (since `conn.interrupt()` does not abort an in-flight Python UDF).
 
@@ -323,8 +323,10 @@ src/agent_sql/
   host/      Python, knows nothing about agents:
              runner (inline runs lifecycle, streams rows into trace),
              sys dispatcher, db setup, CLI (with table/trace formatting)
-  kernel/    the SQL: schema.sql, kernel.sql, views.sql, discover.sql
-  handlers/  llm (OpenAI-compatible), py_tool (@tool schema inference + py.call),
+  kernel/    the SQL: schema.sql, kernel.sql (incl. OpenAI chat protocol & failover),
+             views.sql, discover.sql
+  handlers/  http (stateless http.post w/ auth_env, retries, SSE),
+             py_tool (@tool schema inference + py.call),
              mcp (stdio), sql_tool (read-only sql.query), io (human.ask, io.emit)
   embed/     (later) embed.sql backends, index job
 ```

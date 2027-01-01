@@ -69,7 +69,7 @@ WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...)
 
     UNION ALL
 
-    -- 2. REDUCE (llm_step): queue llm.chat/tools, spawn sub-agents, or consume results
+    -- 2. REDUCE (llm_step): build OpenAI http.post payload, dispatch tools/sub-agents, or handle failover
     SELECT tick + 1, 'sched', NULL, updated_tasks, updated_pending, completions, ...
     FROM world WHERE phase = 'llm_step'
 
@@ -130,19 +130,19 @@ See [examples/README.md](examples/README.md) for all runnable workflows, Mermaid
 | [03 - Self-Inspecting SQL Agent](examples/03_self_inspector/README.md) | Read-only `sql.query` tools defined in SQL over WAL + multi-turn `--session` |
 | [04 - MCP Approval Gate & Dynamic Sub-Agents](examples/04_mcp_and_subagents/README.md) | Least-privilege stdio MCP (`discover` + `mcp.call`), `agent_subagents`, `human.ask`, deterministic approval `router` |
 
-From [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md), showing batched parallel `llm.chat` calls (`3319ms` of effect work finished in `2063ms` wall time):
+From [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md), showing batched parallel `http.post` LLM calls (`3319ms` of effect work finished in `2063ms` wall time):
 
 ```console
 $ uv run agent-sql --db "$DB" trace
 run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319ms)  wall=2063ms
 ──────────────────────────────────────────────────────────────────────────────
-  t5   effect   e3 llm.chat -> ok (272ms)
+  t5   effect   e3 http.post(gemini-4-helium) -> ok (272ms)
   ...
-  t27  effect   e10 llm.chat -> ok, e11 llm.chat -> ok, e12 llm.chat -> ok (652ms)
+  t27  effect   e10 http.post(gemini-4-helium) -> ok, e11 http.post(gemini-4-helium) -> ok, e12 http.post(gemini-4-helium) -> ok (652ms)
   ...
-  t48  effect   e16 llm.chat -> ok, e17 llm.chat -> ok (527ms)
+  t48  effect   e16 http.post(gemini-4-helium) -> ok, e17 http.post(gemini-4-helium) -> ok (527ms)
   ...
-  t62  effect   e19 llm.chat -> ok (612ms)
+  t62  effect   e19 http.post(gemini-4-neon) -> ok (612ms)
   t76  effect   e21 py.call(format_triage_report) -> ok (0ms)
   t82  halt     done
 ```

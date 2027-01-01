@@ -60,10 +60,10 @@ $ uv run agent-sql --db "$DB" run triage_request \
     --tools examples/02_triage_and_fanout/tools.py \
     '{"prompt": "Migrate auth tokens to short-lived JWTs with security audit", "files": ["auth.py", "middleware.py"]}' \
     --stream
-  tick 5   effect  llm.chat
-  tick 27  effect  llm.chat, llm.chat, llm.chat
-  tick 48  effect  llm.chat, llm.chat
-  tick 62  effect  llm.chat
+  tick 5   effect  http.post(gemini-4-helium)
+  tick 27  effect  http.post(gemini-4-helium), http.post(gemini-4-helium), http.post(gemini-4-helium)
+  tick 48  effect  http.post(gemini-4-helium), http.post(gemini-4-helium)
+  tick 62  effect  http.post(gemini-4-neon)
   tick 76  effect  py.call(format_triage_report)
   tick 82  done  tokens=1963  wall=2063ms
 {"route": "complex", "report": "[TRIAGE: COMPLEX]\nFeasible and low-risk with proper signing/key management; clarify scope, milestones, and rollback plan before starting (~2-3 weeks).", ...}
@@ -74,7 +74,7 @@ run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319
   t0   sched
   t1   step     task=t1
   t3   llm_step task=t2
-  t5   effect   e3 llm.chat -> ok (272ms)
+  t5   effect   e3 http.post(gemini-4-helium) -> ok (272ms)
   t7   llm_step task=t2
   t9   step     task=t1
   t11  step     task=t1
@@ -86,7 +86,7 @@ run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319
   t21  llm_step task=t7
   t23  llm_step task=t8
   t25  llm_step task=t9
-  t27  effect   e10 llm.chat -> ok, e11 llm.chat -> ok, e12 llm.chat -> ok (652ms)
+  t27  effect   e10 http.post(gemini-4-helium) -> ok, e11 http.post(gemini-4-helium) -> ok, e12 http.post(gemini-4-helium) -> ok (652ms)
   t29  llm_step task=t7
   t31  llm_step task=t8
   t33  llm_step task=t9
@@ -97,14 +97,14 @@ run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319
   t42  fanout   task=t13
   t44  llm_step task=t14
   t46  llm_step task=t15
-  t48  effect   e16 llm.chat -> ok, e17 llm.chat -> ok (527ms)
+  t48  effect   e16 http.post(gemini-4-helium) -> ok, e17 http.post(gemini-4-helium) -> ok (527ms)
   t50  llm_step task=t14
   t52  llm_step task=t15
   t54  fanout   task=t13
   t56  step     task=t5
   t58  step     task=t5
   t60  llm_step task=t18
-  t62  effect   e19 llm.chat -> ok (612ms)
+  t62  effect   e19 http.post(gemini-4-neon) -> ok (612ms)
   t64  llm_step task=t18
   t66  step     task=t5
   t68  step     task=t4

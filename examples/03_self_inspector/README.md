@@ -58,11 +58,11 @@ ok (14 agents, 2 models, 4 tools)
 $ uv run agent-sql --db "$DB" run inspector \
     "Which runs have happened so far, and what is the effect breakdown?" \
     --session audit-1 --stream
-  tick 3   effect  llm.chat
+  tick 3   effect  http.post(gemini-4-helium)
   tick 9   effect  sql.query(recent_runs)
-  tick 15  effect  llm.chat
+  tick 15  effect  http.post(gemini-4-helium)
   tick 21  effect  sql.query(effect_breakdown)
-  tick 27  effect  llm.chat
+  tick 27  effect  http.post(gemini-4-helium)
   tick 31  done  tokens=1404  wall=1249ms
 **Recent runs**
 
@@ -75,7 +75,7 @@ $ uv run agent-sql --db "$DB" run inspector \
 
 | Operation | Calls | Total time (ms) | Failures |
 |-----------|-------|-----------------|----------|
-| llm.chat  | 9     | 4 015           | 0 |
+| http.post | 9     | 4 015           | 0 |
 | sql.query | 1     | 1               | 0 |
 | py.call   | 1     | 0               | 0 |
 
@@ -84,7 +84,7 @@ These are all runs and effects recorded so far.
 $ uv run agent-sql --db "$DB" run inspector \
     "Give a one-sentence takeaway from those numbers." \
     --session audit-1 --stream
-  tick 3   effect  llm.chat
+  tick 3   effect  http.post(gemini-4-helium)
   tick 7   done  tokens=783  wall=562ms
 The system has completed just one finished run (≈2 s, 1.9 k tokens) while executing nine LLM calls (≈4 s total) and only a handful of other lightweight operations, indicating minimal processing so far with no failures.
 
@@ -100,7 +100,7 @@ run #3  agent=inspector  session=audit-1  model=openai/gpt-oss-120b  status=done
 ──────────────────────────────────────────────────────────────────────────────
   t0   sched
   t1   llm_step task=t1
-  t3   effect   e2 llm.chat -> ok (562ms)
+  t3   effect   e2 http.post(gemini-4-helium) -> ok (562ms)
   t5   llm_step task=t1
   t7   halt     done
 ──────────────────────────────────────────────────────────────────────────────

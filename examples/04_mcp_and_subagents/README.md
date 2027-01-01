@@ -63,11 +63,11 @@ ok (8 agents, 2 models, 2 tools)
 
 $ uv run agent-sql --db "$DB" run ops_assistant \
     '{"service": "checkout-api", "symptom": "Elevated 502 errors after deploy"}' --stream
-  tick 5   effect  llm.chat
+  tick 5   effect  http.post(gemini-4-helium)
   tick 11  effect  mcp.call(get_service_status)
-  tick 17  effect  llm.chat
-  tick 25  effect  llm.chat
-  tick 33  effect  llm.chat
+  tick 17  effect  http.post(gemini-4-helium)
+  tick 25  effect  http.post(gemini-4-helium)
+  tick 33  effect  http.post(gemini-4-helium)
 Plan for checkout-api:
 Plan: First roll back checkout-api to the prior stable version (v2.18.3) to restore healthy pods, then verify the error rate drops before considering any restart. Restarting the service alone isn't recommended because the underlying deployment break is likely causing the 502s.
 
@@ -83,21 +83,21 @@ run #1  agent=ops_assistant  model=-  status=done  tokens=2019  effects=7 (23971
   t0   sched
   t1   step     task=t1
   t3   llm_step task=t2
-  t5   effect   e3 llm.chat -> ok (337ms)
+  t5   effect   e3 http.post(gemini-4-helium) -> ok (337ms)
   t7   llm_step task=t2
   t9   llm_step task=t2
   t11  effect   e4 mcp.call(get_service_status) -> ok (16ms)
   t13  llm_step task=t2
   t15  llm_step task=t2
-  t17  effect   e5 llm.chat -> ok (356ms)
+  t17  effect   e5 http.post(gemini-4-helium) -> ok (356ms)
   t19  llm_step task=t2
   t21  llm_step task=t2
   t23  llm_step task=t6
-  t25  effect   e7 llm.chat -> ok (722ms)
+  t25  effect   e7 http.post(gemini-4-helium) -> ok (722ms)
   t27  llm_step task=t6
   t29  llm_step task=t2
   t31  llm_step task=t2
-  t33  effect   e8 llm.chat -> ok (575ms)
+  t33  effect   e8 http.post(gemini-4-helium) -> ok (575ms)
   t35  llm_step task=t2
   t37  step     task=t1
   t39  step     task=t1
