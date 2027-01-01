@@ -509,7 +509,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$[#]',
                     CASE
                         WHEN json_type(uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
-                         AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0 THEN json_object(
+                         AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                         AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) < 1e999 THEN json_object(
                             'id', 'e' || (w.seq + 1),
                             'op', 'http.post',
                             'timeout_s', json(uninit_mcp.value -> '$.config.timeout_s'),
@@ -607,108 +608,72 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE
             WHEN cfg_err.value IS NULL THEN (
-                SELECT CASE
-                        WHEN json_type(ts.config) != 'object'
-                          OR COALESCE(json_type(ts.config, '$.url'), '') != 'text'
-                          OR NOT (
-                              (ts.config ->> '$.url') GLOB 'http://?*'
-                              OR (ts.config ->> '$.url') GLOB 'https://?*'
-                          )
-                          OR (ts.config ->> '$.url') GLOB 'http:///*'
-                          OR (ts.config ->> '$.url') GLOB 'https:///*'
-                          OR INSTR(ts.config ->> '$.url', ' ') > 0
-                          OR INSTR(ts.config ->> '$.url', CHAR(9)) > 0
-                          OR INSTR(ts.config ->> '$.url', CHAR(10)) > 0
-                          OR INSTR(ts.config ->> '$.url', CHAR(13)) > 0
-                            THEN 'mcp tool_server ' || ts.id || ' config.url must be a valid http(s) URL without whitespace'
-                        WHEN json_type(ts.config, '$.auth_env') IS NOT NULL
-                         AND (
-                             json_type(ts.config, '$.auth_env') != 'text'
-                             OR (ts.config ->> '$.auth_env') = ''
-                             OR (ts.config ->> '$.auth_env') NOT GLOB '[A-Z_]*'
-                             OR (ts.config ->> '$.auth_env') GLOB '*[^A-Z0-9_]*'
-                         )
-                            THEN 'mcp tool_server ' || ts.id || ' config.auth_env must be an uppercase env var name'
-                        WHEN json_type(ts.config, '$.headers') IS NOT NULL
-                         AND (
-                             json_type(ts.config, '$.headers') != 'object'
-                             OR EXISTS (
-                                 SELECT 1
-                                 FROM json_each(
-                                     CASE WHEN json_type(ts.config, '$.headers') = 'object' THEN ts.config -> '$.headers' ELSE '{}' END
-                                 ) AS h
-                                 WHERE h.key = ''
-                                    OR h.type != 'text'
-                                    OR LOWER(h.key) = 'authorization'
-                                    OR INSTR(h.key, CHAR(10)) > 0
-                                    OR INSTR(h.key, CHAR(13)) > 0
-                                    OR INSTR(h.value, CHAR(10)) > 0
-                                    OR INSTR(h.value, CHAR(13)) > 0
-                             )
-                         )
-                            THEN 'mcp tool_server ' || ts.id || ' config.headers must map non-empty strings (no Authorization or CR/LF) to strings'
-                        WHEN json_type(ts.config, '$.timeout_s') IS NOT NULL
-                         AND (
-                             json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
-                             OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
-                         )
-                            THEN 'mcp tool_server ' || ts.id || ' config.timeout_s must be a positive number'
-                        WHEN COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'failed'
-                            THEN COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.error'), 'MCP server failed: ' || ts.id)
-                    END
+                SELECT checked.err
                 FROM (
-                    SELECT DISTINCT ts_inner.id, ts_inner.config
-                    FROM agent_tools AS at_inner
-                    JOIN tool_servers AS ts_inner ON ts_inner.id = at_inner.server_id
-                    WHERE at_inner.agent_id = a.id
-                      AND ts_inner.kind = 'mcp'
-                ) AS ts
-                WHERE json_type(ts.config) != 'object'
-                   OR COALESCE(json_type(ts.config, '$.url'), '') != 'text'
-                   OR NOT ((ts.config ->> '$.url') GLOB 'http://?*' OR (ts.config ->> '$.url') GLOB 'https://?*')
-                   OR (ts.config ->> '$.url') GLOB 'http:///*'
-                   OR (ts.config ->> '$.url') GLOB 'https:///*'
-                   OR INSTR(ts.config ->> '$.url', ' ') > 0
-                   OR INSTR(ts.config ->> '$.url', CHAR(9)) > 0
-                   OR INSTR(ts.config ->> '$.url', CHAR(10)) > 0
-                   OR INSTR(ts.config ->> '$.url', CHAR(13)) > 0
-                   OR (
-                       json_type(ts.config, '$.auth_env') IS NOT NULL
-                       AND (
-                           json_type(ts.config, '$.auth_env') != 'text'
-                           OR (ts.config ->> '$.auth_env') = ''
-                           OR (ts.config ->> '$.auth_env') NOT GLOB '[A-Z_]*'
-                           OR (ts.config ->> '$.auth_env') GLOB '*[^A-Z0-9_]*'
-                       )
-                   )
-                   OR (
-                       json_type(ts.config, '$.headers') IS NOT NULL
-                       AND (
-                           json_type(ts.config, '$.headers') != 'object'
-                           OR EXISTS (
-                               SELECT 1
-                               FROM json_each(
-                                   CASE WHEN json_type(ts.config, '$.headers') = 'object' THEN ts.config -> '$.headers' ELSE '{}' END
-                               ) AS h
-                               WHERE h.key = ''
-                                  OR h.type != 'text'
-                                  OR LOWER(h.key) = 'authorization'
-                                  OR INSTR(h.key, CHAR(10)) > 0
-                                  OR INSTR(h.key, CHAR(13)) > 0
-                                  OR INSTR(h.value, CHAR(10)) > 0
-                                  OR INSTR(h.value, CHAR(13)) > 0
-                           )
-                       )
-                   )
-                   OR (
-                       json_type(ts.config, '$.timeout_s') IS NOT NULL
-                       AND (
-                           json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
-                           OR CAST(ts.config ->> '$.timeout_s' AS REAL) <= 0.0
-                       )
-                   )
-                   OR COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'failed'
-                ORDER BY ts.id ASC
+                    SELECT
+                        ts.id AS id,
+                        CASE
+                            WHEN json_type(ts.config) != 'object'
+                              OR COALESCE(json_type(ts.config, '$.url'), '') != 'text'
+                              OR NOT (
+                                  (ts.config ->> '$.url') GLOB 'http://?*'
+                                  OR (ts.config ->> '$.url') GLOB 'https://?*'
+                              )
+                              OR (ts.config ->> '$.url') GLOB 'http://[/?#:@]*'
+                              OR (ts.config ->> '$.url') GLOB 'https://[/?#:@]*'
+                              OR (ts.config ->> '$.url') GLOB '*[' || CHAR(1) || '-' || CHAR(32) || ']*'
+                              OR INSTR(ts.config ->> '$.url', CHAR(0)) > 0
+                              OR INSTR(ts.config ->> '$.url', CHAR(127)) > 0
+                                THEN 'mcp tool_server ' || ts.id || ' config.url must be a valid http(s) URL without whitespace'
+                            WHEN json_type(ts.config, '$.auth_env') IS NOT NULL
+                             AND (
+                                 json_type(ts.config, '$.auth_env') != 'text'
+                                 OR (ts.config ->> '$.auth_env') = ''
+                                 OR (ts.config ->> '$.auth_env') NOT GLOB '[A-Z_]*'
+                                 OR (ts.config ->> '$.auth_env') GLOB '*[^A-Z0-9_]*'
+                             )
+                                THEN 'mcp tool_server ' || ts.id || ' config.auth_env must be an uppercase env var name'
+                            WHEN json_type(ts.config, '$.headers') IS NOT NULL
+                             AND (
+                                 json_type(ts.config, '$.headers') != 'object'
+                                 OR EXISTS (
+                                     SELECT 1
+                                     FROM json_each(
+                                         CASE WHEN json_type(ts.config, '$.headers') = 'object' THEN ts.config -> '$.headers' ELSE '{}' END
+                                     ) AS h
+                                     WHERE h.key = ''
+                                        OR h.type != 'text'
+                                        OR LOWER(h.key) = 'authorization'
+                                        OR h.key GLOB '*[^!#$%&''*+.^_`|~0-9a-zA-Z-]*'
+                                        OR INSTR(h.key, CHAR(0)) > 0
+                                        OR h.value GLOB '*[' || CHAR(1) || '-' || CHAR(8) || CHAR(10) || '-' || CHAR(31) || ']*'
+                                        OR INSTR(h.value, CHAR(0)) > 0
+                                        OR INSTR(h.value, CHAR(127)) > 0
+                                 )
+                             )
+                                THEN 'mcp tool_server ' || ts.id || ' config.headers must map valid header names (no Authorization or control chars) to strings'
+                            WHEN json_type(ts.config, '$.timeout_s') IS NOT NULL
+                             AND (
+                                 json_type(ts.config, '$.timeout_s') NOT IN ('integer', 'real')
+                                 OR NOT (
+                                     CAST(ts.config ->> '$.timeout_s' AS REAL) > 0.0
+                                     AND CAST(ts.config ->> '$.timeout_s' AS REAL) < 1e999
+                                 )
+                             )
+                                THEN 'mcp tool_server ' || ts.id || ' config.timeout_s must be a positive number'
+                            WHEN COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.status'), '') = 'failed'
+                                THEN COALESCE(w.contexts ->> ('$._mcp.' || ts.id || '.error'), 'MCP server failed: ' || ts.id)
+                        END AS err
+                    FROM (
+                        SELECT DISTINCT ts_inner.id, ts_inner.config
+                        FROM agent_tools AS at_inner
+                        JOIN tool_servers AS ts_inner ON ts_inner.id = at_inner.server_id
+                        WHERE at_inner.agent_id = a.id
+                          AND ts_inner.kind = 'mcp'
+                    ) AS ts
+                ) AS checked
+                WHERE checked.err IS NOT NULL
+                ORDER BY checked.id ASC
                 LIMIT 1
             )
         END
@@ -819,6 +784,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     SELECT 'timeout_s', json_type(uninit_mcp.value, '$.config.timeout_s'), uninit_mcp.value ->> '$.config.timeout_s'
                     WHERE json_type(uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
                       AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                      AND CAST(uninit_mcp.value ->> '$.config.timeout_s' AS REAL) < 1e999
                 ) AS kv
             )
         END
@@ -1671,7 +1637,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             )
                         WHEN (resolved.value ->> '$.server_kind') = 'mcp'
                          AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
-                         AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN
+                         AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0
+                         AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) < 1e999 THEN
                             json_object(
                                 'id', dep_id.value,
                                 'op', 'http.post',
@@ -2274,6 +2241,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                         resolved.value ->> '$.server_config.timeout_s'
                     WHERE json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
                       AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0
+                      AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) < 1e999
                 ) AS kv
             )
         END
@@ -2687,7 +2655,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     '$[#]',
                     CASE
                         WHEN json_type(call_uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
-                         AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0 THEN json_object(
+                         AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                         AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) < 1e999 THEN json_object(
                             'id', 'e' || (w.seq + 1),
                             'op', 'http.post',
                             'timeout_s', json(call_uninit_mcp.value -> '$.config.timeout_s'),
@@ -3052,102 +3021,66 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
     JOIN json_each(json_array(
         CASE
             WHEN base_call_err.value IS NULL AND json_array_length(call_needed_mcp.value) > 0 THEN (
-                SELECT CASE
-                    WHEN json_type(nm.value, '$.config') != 'object'
-                      OR COALESCE(json_type(nm.value, '$.config.url'), '') != 'text'
-                      OR NOT (
-                          (nm.value ->> '$.config.url') GLOB 'http://?*'
-                          OR (nm.value ->> '$.config.url') GLOB 'https://?*'
-                      )
-                      OR (nm.value ->> '$.config.url') GLOB 'http:///*'
-                      OR (nm.value ->> '$.config.url') GLOB 'https:///*'
-                      OR INSTR(nm.value ->> '$.config.url', ' ') > 0
-                      OR INSTR(nm.value ->> '$.config.url', CHAR(9)) > 0
-                      OR INSTR(nm.value ->> '$.config.url', CHAR(10)) > 0
-                      OR INSTR(nm.value ->> '$.config.url', CHAR(13)) > 0
-                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.url must be a valid http(s) URL without whitespace'
-                    WHEN json_type(nm.value, '$.config.auth_env') IS NOT NULL
-                     AND (
-                         json_type(nm.value, '$.config.auth_env') != 'text'
-                         OR (nm.value ->> '$.config.auth_env') = ''
-                         OR (nm.value ->> '$.config.auth_env') NOT GLOB '[A-Z_]*'
-                         OR (nm.value ->> '$.config.auth_env') GLOB '*[^A-Z0-9_]*'
-                     )
-                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.auth_env must be an uppercase env var name'
-                    WHEN json_type(nm.value, '$.config.headers') IS NOT NULL
-                     AND (
-                         json_type(nm.value, '$.config.headers') != 'object'
-                         OR EXISTS (
-                             SELECT 1
-                             FROM json_each(
-                                 CASE WHEN json_type(nm.value, '$.config.headers') = 'object' THEN nm.value -> '$.config.headers' ELSE '{}' END
-                             ) AS h
-                             WHERE h.key = ''
-                                OR h.type != 'text'
-                                OR LOWER(h.key) = 'authorization'
-                                OR INSTR(h.key, CHAR(10)) > 0
-                                OR INSTR(h.key, CHAR(13)) > 0
-                                OR INSTR(h.value, CHAR(10)) > 0
-                                OR INSTR(h.value, CHAR(13)) > 0
-                         )
-                     )
-                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.headers must map non-empty strings (no Authorization or CR/LF) to strings'
-                    WHEN json_type(nm.value, '$.config.timeout_s') IS NOT NULL
-                     AND (
-                         json_type(nm.value, '$.config.timeout_s') NOT IN ('integer', 'real')
-                         OR CAST(nm.value ->> '$.config.timeout_s' AS REAL) <= 0.0
-                     )
-                        THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.timeout_s must be a positive number'
-                    WHEN COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.status'), '') = 'failed'
-                        THEN COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.error'), 'MCP server failed: ' || (nm.value ->> '$.id'))
-                END
-                FROM json_each(call_needed_mcp.value) AS nm
-                WHERE json_type(nm.value, '$.config') != 'object'
-                   OR COALESCE(json_type(nm.value, '$.config.url'), '') != 'text'
-                   OR NOT ((nm.value ->> '$.config.url') GLOB 'http://?*' OR (nm.value ->> '$.config.url') GLOB 'https://?*')
-                   OR (nm.value ->> '$.config.url') GLOB 'http:///*'
-                   OR (nm.value ->> '$.config.url') GLOB 'https:///*'
-                   OR INSTR(nm.value ->> '$.config.url', ' ') > 0
-                   OR INSTR(nm.value ->> '$.config.url', CHAR(9)) > 0
-                   OR INSTR(nm.value ->> '$.config.url', CHAR(10)) > 0
-                   OR INSTR(nm.value ->> '$.config.url', CHAR(13)) > 0
-                   OR (
-                       json_type(nm.value, '$.config.auth_env') IS NOT NULL
-                       AND (
-                           json_type(nm.value, '$.config.auth_env') != 'text'
-                           OR (nm.value ->> '$.config.auth_env') = ''
-                           OR (nm.value ->> '$.config.auth_env') NOT GLOB '[A-Z_]*'
-                           OR (nm.value ->> '$.config.auth_env') GLOB '*[^A-Z0-9_]*'
-                       )
-                   )
-                   OR (
-                       json_type(nm.value, '$.config.headers') IS NOT NULL
-                       AND (
-                           json_type(nm.value, '$.config.headers') != 'object'
-                           OR EXISTS (
-                               SELECT 1
-                               FROM json_each(
-                                   CASE WHEN json_type(nm.value, '$.config.headers') = 'object' THEN nm.value -> '$.config.headers' ELSE '{}' END
-                               ) AS h
-                               WHERE h.key = ''
-                                  OR h.type != 'text'
-                                  OR LOWER(h.key) = 'authorization'
-                                  OR INSTR(h.key, CHAR(10)) > 0
-                                  OR INSTR(h.key, CHAR(13)) > 0
-                                  OR INSTR(h.value, CHAR(10)) > 0
-                                  OR INSTR(h.value, CHAR(13)) > 0
-                           )
-                       )
-                   )
-                   OR (
-                       json_type(nm.value, '$.config.timeout_s') IS NOT NULL
-                       AND (
-                           json_type(nm.value, '$.config.timeout_s') NOT IN ('integer', 'real')
-                           OR CAST(nm.value ->> '$.config.timeout_s' AS REAL) <= 0.0
-                       )
-                   )
-                   OR COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.status'), '') = 'failed'
-                ORDER BY nm.value ->> '$.id' ASC
+                SELECT checked.err
+                FROM (
+                    SELECT
+                        nm.value ->> '$.id' AS id,
+                        CASE
+                            WHEN json_type(nm.value, '$.config') != 'object'
+                              OR COALESCE(json_type(nm.value, '$.config.url'), '') != 'text'
+                              OR NOT (
+                                  (nm.value ->> '$.config.url') GLOB 'http://?*'
+                                  OR (nm.value ->> '$.config.url') GLOB 'https://?*'
+                              )
+                              OR (nm.value ->> '$.config.url') GLOB 'http://[/?#:@]*'
+                              OR (nm.value ->> '$.config.url') GLOB 'https://[/?#:@]*'
+                              OR (nm.value ->> '$.config.url') GLOB '*[' || CHAR(1) || '-' || CHAR(32) || ']*'
+                              OR INSTR(nm.value ->> '$.config.url', CHAR(0)) > 0
+                              OR INSTR(nm.value ->> '$.config.url', CHAR(127)) > 0
+                                THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.url must be a valid http(s) URL without whitespace'
+                            WHEN json_type(nm.value, '$.config.auth_env') IS NOT NULL
+                             AND (
+                                 json_type(nm.value, '$.config.auth_env') != 'text'
+                                 OR (nm.value ->> '$.config.auth_env') = ''
+                                 OR (nm.value ->> '$.config.auth_env') NOT GLOB '[A-Z_]*'
+                                 OR (nm.value ->> '$.config.auth_env') GLOB '*[^A-Z0-9_]*'
+                             )
+                                THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.auth_env must be an uppercase env var name'
+                            WHEN json_type(nm.value, '$.config.headers') IS NOT NULL
+                             AND (
+                                 json_type(nm.value, '$.config.headers') != 'object'
+                                 OR EXISTS (
+                                     SELECT 1
+                                     FROM json_each(
+                                         CASE WHEN json_type(nm.value, '$.config.headers') = 'object' THEN nm.value -> '$.config.headers' ELSE '{}' END
+                                     ) AS h
+                                     WHERE h.key = ''
+                                        OR h.type != 'text'
+                                        OR LOWER(h.key) = 'authorization'
+                                        OR h.key GLOB '*[^!#$%&''*+.^_`|~0-9a-zA-Z-]*'
+                                        OR INSTR(h.key, CHAR(0)) > 0
+                                        OR h.value GLOB '*[' || CHAR(1) || '-' || CHAR(8) || CHAR(10) || '-' || CHAR(31) || ']*'
+                                        OR INSTR(h.value, CHAR(0)) > 0
+                                        OR INSTR(h.value, CHAR(127)) > 0
+                                 )
+                             )
+                                THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.headers must map valid header names (no Authorization or control chars) to strings'
+                            WHEN json_type(nm.value, '$.config.timeout_s') IS NOT NULL
+                             AND (
+                                 json_type(nm.value, '$.config.timeout_s') NOT IN ('integer', 'real')
+                                 OR NOT (
+                                     CAST(nm.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                                     AND CAST(nm.value ->> '$.config.timeout_s' AS REAL) < 1e999
+                                 )
+                             )
+                                THEN 'mcp tool_server ' || (nm.value ->> '$.id') || ' config.timeout_s must be a positive number'
+                            WHEN COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.status'), '') = 'failed'
+                                THEN COALESCE(w.contexts ->> ('$._mcp.' || (nm.value ->> '$.id') || '.error'), 'MCP server failed: ' || (nm.value ->> '$.id'))
+                        END AS err
+                    FROM json_each(call_needed_mcp.value) AS nm
+                ) AS checked
+                WHERE checked.err IS NOT NULL
+                ORDER BY checked.id ASC
                 LIMIT 1
             )
         END
@@ -3242,6 +3175,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     SELECT 'timeout_s', json_type(call_uninit_mcp.value, '$.config.timeout_s'), call_uninit_mcp.value ->> '$.config.timeout_s'
                     WHERE json_type(call_uninit_mcp.value, '$.config.timeout_s') IN ('integer', 'real')
                       AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) > 0.0
+                      AND CAST(call_uninit_mcp.value ->> '$.config.timeout_s' AS REAL) < 1e999
                 ) AS kv
             )
         END
@@ -3917,6 +3851,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                        OR (
                            json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
                            AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0
+                           AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) < 1e999
                        )
                 ) AS kv
             )
@@ -3944,7 +3879,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             )
             WHEN (resolved.value ->> '$.server_kind') IN ('sql', 'mcp')
              AND json_type(resolved.value, '$.server_config.timeout_s') IN ('integer', 'real')
-             AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0 THEN json_object(
+             AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) > 0.0
+             AND CAST(resolved.value ->> '$.server_config.timeout_s' AS REAL) < 1e999 THEN json_object(
                 'id', 'e' || (w.seq + 1),
                 'op', CASE
                     WHEN (resolved.value ->> '$.server_kind') = 'mcp' THEN 'http.post'
@@ -4018,7 +3954,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                             '$.' || w.active_task || '.mode'
                         )
                 END
-            WHEN json_type(w.completions, '$.' || eff.value || '.ok') != 'true' THEN
+            WHEN COALESCE(json_type(w.completions, '$.' || eff.value || '.ok'), '') != 'true' THEN
                 json_set(
                     w.tasks,
                     '$.' || w.active_task || '.status', 'failed',
@@ -5418,6 +5354,36 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                            )
                     )
                         THEN 'MCP tools/list returned invalid tool entry on server ' || ts.id
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM json_each(rpc_msg.value -> '$.result.tools') AS item
+                        GROUP BY item.value ->> '$.name'
+                        HAVING COUNT(*) > 1
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM json_each(rpc_msg.value -> '$.result.tools') AS item
+                        JOIN json_each(
+                            CASE WHEN json_type(srv.value, '$.tools') = 'array'
+                                 THEN srv.value -> '$.tools' ELSE '[]' END
+                        ) AS old_t
+                          ON (old_t.value ->> '$.name') = (item.value ->> '$.name')
+                    )
+                        THEN 'MCP tools/list returned duplicate tool name on server ' || ts.id
+                    WHEN json_type(rpc_msg.value, '$.result.nextCursor') IS NOT NULL
+                     AND json_type(rpc_msg.value, '$.result.nextCursor') NOT IN ('text', 'null')
+                        THEN 'MCP tools/list nextCursor must be a string on server ' || ts.id
+                    WHEN json_type(rpc_msg.value, '$.result.nextCursor') = 'text'
+                     AND (rpc_msg.value ->> '$.result.nextCursor') != ''
+                     AND EXISTS (
+                         SELECT 1
+                         FROM json_each(
+                             CASE WHEN json_type(srv.value, '$.cursors') = 'array'
+                                  THEN srv.value -> '$.cursors' ELSE '[]' END
+                         ) AS seen_c
+                         WHERE seen_c.value = (rpc_msg.value ->> '$.result.nextCursor')
+                     )
+                        THEN 'MCP tools/list cursor cycle detected on server ' || ts.id
                     WHEN json_type(rpc_msg.value, '$.result.nextCursor') = 'text'
                      AND (rpc_msg.value ->> '$.result.nextCursor') != ''
                      AND COALESCE(CAST(srv.value ->> '$.pages' AS INTEGER), 1) >= 100
@@ -5540,6 +5506,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     SELECT 'timeout_s', json_type(ts.config, '$.timeout_s'), ts.config ->> '$.timeout_s'
                     WHERE json_type(ts.config, '$.timeout_s') IN ('integer', 'real')
                       AND CAST(ts.config ->> '$.timeout_s' AS REAL) > 0.0
+                      AND CAST(ts.config ->> '$.timeout_s' AS REAL) < 1e999
                 ) AS kv
             )
         END
@@ -5549,7 +5516,8 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
             WHEN next_http_args.value IS NOT NULL THEN
                 CASE
                     WHEN json_type(ts.config, '$.timeout_s') IN ('integer', 'real')
-                     AND CAST(ts.config ->> '$.timeout_s' AS REAL) > 0.0 THEN json_object(
+                     AND CAST(ts.config ->> '$.timeout_s' AS REAL) > 0.0
+                     AND CAST(ts.config ->> '$.timeout_s' AS REAL) < 1e999 THEN json_object(
                         'id', 'e' || (w.seq + 1),
                         'op', 'http.post',
                         'timeout_s', json(ts.config -> '$.timeout_s'),
@@ -5581,6 +5549,7 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'effect_id', 'e' || (w.seq + 1),
                 'session_id', next_sid.value,
                 'pages', 1,
+                'cursors', json('[]'),
                 'tools', json('[]')
             )
             WHEN st.value = 'list_sent' AND next_cursor.value IS NOT NULL THEN json_object(
@@ -5588,6 +5557,14 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                 'effect_id', 'e' || (w.seq + 1),
                 'session_id', next_sid.value,
                 'pages', COALESCE(CAST(srv.value ->> '$.pages' AS INTEGER), 1) + 1,
+                'cursors', json(
+                    json_insert(
+                        CASE WHEN json_type(srv.value, '$.cursors') = 'array'
+                             THEN srv.value -> '$.cursors' ELSE '[]' END,
+                        '$[#]',
+                        next_cursor.value
+                    )
+                ),
                 'tools', json(merged_tools.value)
             )
             ELSE json_object(

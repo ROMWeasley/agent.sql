@@ -454,9 +454,20 @@ def test_mcp_keeps_coroutine_plan_and_non_mcp_omits_contexts_key() -> None:
             "INSERT INTO tool_servers (id, kind, config)"
             " VALUES ('srv', 'mcp', '{\"url\":\"http://srv.local/mcp\"}')"
         )
-        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a_plain', 'llm', 'm')")
+        conn.execute(
+            "INSERT INTO agents (id, kind, model_id) VALUES ('a_plain', 'llm', 'm')"
+        )
         conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('a_mcp', 'llm', 'm')")
         conn.execute("INSERT INTO agent_tools VALUES ('a_mcp', 'srv', NULL)")
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('a_call', 'call', '{\"server\":\"srv\",\"tool\":\"op\"}')"
+        )
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('a_map', 'map', '{\"over\":\"$.items\"}')"
+        )
+        conn.execute("INSERT INTO agent_children VALUES ('a_map', 0, 'a_call', NULL)")
 
         plain_ticks = list(
             run_kernel(
@@ -470,27 +481,24 @@ def test_mcp_keeps_coroutine_plan_and_non_mcp_omits_contexts_key() -> None:
 
         conn.create_function("sys", 1, lambda _p: "{}")
         base_sql = load_kernel_sql()
-        plan = conn.execute(
-            "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "a_mcp", "input": "{}", "session_id": None},
-        ).fetchall()
-        top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
-        assert "CO-ROUTINE" in top_level
-        assert "USE TEMP B-TREE" not in top_level
-        assert "MATERIALIZE" not in top_level
-
         outer = (
             "SELECT tick, seq, status, phase, active_task, tasks,"
             " json(contexts) AS contexts, pending, completions, usage\nFROM world;"
         )
         probe = base_sql.replace(outer, "SELECT typeof(contexts) AS ctx_type FROM world;")
-        types = {
-            row["ctx_type"]
-            for row in conn.execute(
-                probe, {"agent_id": "a_mcp", "input": "{}", "session_id": None}
-            ).fetchall()
-        }
-        assert types == {"blob"}
+        for agent_id, payload in (
+            ("a_mcp", "{}"),
+            ("a_call", "{}"),
+            ("a_map", '{"items":[{}]}'),
+        ):
+            params = {"agent_id": agent_id, "input": payload, "session_id": None}
+            plan = conn.execute("\n".join(("EXPLAIN QUERY PLAN", base_sql)), params).fetchall()
+            top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
+            assert "CO-ROUTINE" in top_level
+            assert "USE TEMP B-TREE" not in top_level
+            assert "MATERIALIZE" not in top_level
+            types = {row["ctx_type"] for row in conn.execute(probe, params).fetchall()}
+            assert types == {"blob"}
 
 
 @pytest.mark.parametrize(
@@ -501,31 +509,47 @@ def test_mcp_keeps_coroutine_plan_and_non_mcp_omits_contexts_key() -> None:
         '{"url": "ftp://example.com/mcp"}',
         '{"url": "http://"}',
         '{"url": "http:///mcp"}',
+        '{"url": "http://?q"}',
+        '{"url": "http://#f"}',
+        '{"url": "http://:80/mcp"}',
+        '{"url": "http://@/mcp"}',
         '{"url": "https://example.com/a b"}',
+        '{"url": "https://example.com/\\u000b"}',
+        '{"url": "https://example.com/\\u0000"}',
+        '{"url": "https://example.com/\\u007f"}',
         '{"url": "https://example.com/mcp", "auth_env": "bad_lower"}',
         '{"url": "https://example.com/mcp", "auth_env": "1BAD"}',
         '{"url": "https://example.com/mcp", "headers": "nope"}',
         '{"url": "https://example.com/mcp", "headers": {"": "v"}}',
         '{"url": "https://example.com/mcp", "headers": {"X-N": 1}}',
         '{"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer secret"}}',
+        '{"url": "https://example.com/mcp", "headers": {"X-Bad:foo": "v"}}',
+        '{"url": "https://example.com/mcp", "headers": {"X Bad": "v"}}',
         '{"url": "https://example.com/mcp", "headers": {"X-Bad\\n": "v"}}',
         '{"url": "https://example.com/mcp", "headers": {"X-A": "bad\\r\\nval"}}',
+        '{"url": "https://example.com/mcp", "headers": {"X-A": "bad\\u000bval"}}',
+        '{"url": "https://example.com/mcp", "headers": {"X-A": "bad\\u0000val"}}',
+        '{"url": "https://example.com/mcp", "headers": {"X-A": "bad\\u007fval"}}',
         '{"url": "https://example.com/mcp", "timeout_s": 0}',
         '{"url": "https://example.com/mcp", "timeout_s": -1}',
+        '{"url": "https://example.com/mcp", "timeout_s": 1e400}',
         '{"url": "https://example.com/mcp", "timeout_s": true}',
         '{"url": "https://example.com/mcp", "timeout_s": "5"}',
     ],
 )
 def test_definition_errors_mcp_invalid_config(bad_cfg: str) -> None:
     with closing(open_db()) as conn:
+        conn.execute("INSERT INTO models (id, model_name, base_url) VALUES ('m', 'x', 'http://h')")
         conn.execute(
             "INSERT INTO tool_servers (id, kind, config) VALUES ('bad', 'mcp', ?)", (bad_cfg,)
         )
-        # Call agent points to bad MCP server directly with zero `tools` rows.
+        # Call and LLM agents point to bad MCP server directly with zero `tools` rows.
         conn.execute(
             "INSERT INTO agents (id, kind, config)"
             " VALUES ('c', 'call', '{\"server\":\"bad\",\"tool\":\"t\"}')"
         )
+        conn.execute("INSERT INTO agents (id, kind, model_id) VALUES ('l', 'llm', 'm')")
+        conn.execute("INSERT INTO agent_tools VALUES ('l', 'bad', NULL)")
         conn.execute("INSERT INTO agents (id, kind) VALUES ('seq', 'sequential')")
         conn.execute("INSERT INTO agent_children VALUES ('seq', 0, 'c', NULL)")
         conn.execute(
@@ -549,6 +573,53 @@ def test_definition_errors_mcp_invalid_config(bad_cfg: str) -> None:
             ).fetchone()[0]
             == 0
         )
+
+        # Kernel enforces identical guards at runtime with 0 sys() calls.
+        sys_calls = 0
+
+        def fail_sys(effs: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal sys_calls
+            sys_calls += len(effs)
+            return {}
+
+        for aid in ("c", "l"):
+            ticks = list(run_kernel(conn, agent_id=aid, input_data={}, sys_fn=fail_sys))
+            assert ticks[-1].status == "failed"
+            assert "mcp tool_server bad" in ticks[-1].tasks["t1"]["result"]["error"]
+        assert sys_calls == 0
+
+
+def test_stale_mcp_tools_row_does_not_skew_views_or_kernel() -> None:
+    """Stale `tools` rows under an MCP server are ignored consistently in views and kernel."""
+    with closing(open_db()) as conn:
+        conn.execute(
+            "INSERT INTO tool_servers (id, kind, config) VALUES ('bad_mcp', 'mcp', '{}')"
+        )
+        conn.execute("INSERT INTO tools (server_id, name) VALUES ('bad_mcp', 'ghost')")
+        conn.execute(
+            "INSERT INTO agents (id, kind, config)"
+            " VALUES ('c_unbound', 'call', '{\"tool\":\"ghost\"}')"
+        )
+        errs = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute("SELECT kind, entity_id FROM definition_errors").fetchall()
+        }
+        assert ("call_unknown_tool", "c_unbound") in errs
+        scoped = {
+            (r["kind"], r["entity_id"])
+            for r in conn.execute(
+                "SELECT kind, entity_id FROM agent_definition_errors"
+                " WHERE root_agent_id = 'c_unbound'"
+            ).fetchall()
+        }
+        assert ("call_unknown_tool", "c_unbound") in scoped
+        assert ("mcp_server_invalid_config", "bad_mcp") not in scoped
+
+        ticks = list(
+            run_kernel(conn, agent_id="c_unbound", input_data={}, sys_fn=lambda _e: {})
+        )
+        assert ticks[-1].status == "failed"
+        assert "Unknown tool: ghost" in ticks[-1].tasks["t1"]["result"]["error"]
 
 
 def test_definition_errors_llm_duplicate_tool_name() -> None:
