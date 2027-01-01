@@ -360,7 +360,7 @@ def test_sequential_keeps_coroutine_plan_and_jsonb_contexts() -> None:
 
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "pipe", "input": "{}", "seed_messages": "[]"},
+            {"agent_id": "pipe", "input": "{}", "session_id": None},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -368,7 +368,7 @@ def test_sequential_keeps_coroutine_plan_and_jsonb_contexts() -> None:
         assert "MATERIALIZE" not in top_level
 
         rows = conn.execute(
-            probe_sql, {"agent_id": "pipe", "input": "{}", "seed_messages": "[]"}
+            probe_sql, {"agent_id": "pipe", "input": "{}", "session_id": None}
         ).fetchall()
         assert all(r["ctx_type"] == "blob" for r in rows)
         assert any(r["phase"] == "step" for r in rows)

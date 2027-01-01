@@ -362,7 +362,7 @@ def test_map_structure_errors_query_plan_and_run_agent(tmp_path: Path) -> None:
             {
                 "agent_id": "m",
                 "input": json.dumps({"items": ["a", "b"]}),
-                "seed_messages": "[]",
+                "session_id": None,
             },
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
@@ -378,7 +378,7 @@ def test_map_structure_errors_query_plan_and_run_agent(tmp_path: Path) -> None:
             assert all(
                 r["ctx_type"] == "blob"
                 for r in conn.execute(
-                    probe, {"agent_id": "m", "input": json.dumps(inp), "seed_messages": "[]"}
+                    probe, {"agent_id": "m", "input": json.dumps(inp), "session_id": None}
                 ).fetchall()
             )
 

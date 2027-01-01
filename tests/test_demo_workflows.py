@@ -202,13 +202,15 @@ def test_demo_03_self_inspector_sql_tools_and_session(tmp_path: Path) -> None:
             "SELECT completion FROM effects WHERE run_id = ? AND op = 'sql.query'",
             (turn1.run_id,),
         ).fetchall()
-        defs_json = conn.execute(
-            "SELECT definitions FROM runs WHERE id = ?",
+        msgs_json = conn.execute(
+            "SELECT messages FROM runs WHERE id = ?",
             (turn2.run_id,),
         ).fetchone()[0]
 
     assert sql_effects and all(json.loads(r[0])["ok"] is True for r in sql_effects)
-    assert json.loads(defs_json)["session_messages"]
+    turn2_contents = [m.get("content") for m in json.loads(msgs_json)]
+    assert "Which runs have happened so far?" in turn2_contents
+    assert "Give a one-sentence takeaway." in turn2_contents
 
 
 @pytest.mark.parametrize(("answer", "expect_restart"), [("yes", True), ("no", False)])

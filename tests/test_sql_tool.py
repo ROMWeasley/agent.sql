@@ -341,15 +341,6 @@ def test_self_inspecting_llm_sql_tools_and_deterministic_replay(tmp_path: Path) 
     assert [len(t.pending) for t in recorded if t.phase == "effect"] == [1, 2, 1]
 
     with closing(connect_db(db_path)) as conn:
-        defs = json.loads(
-            conn.execute("SELECT definitions FROM runs WHERE id = ?", (outcome.run_id,)).fetchone()[
-                0
-            ]
-        )
-        assert {t["name"]: bool(t["body"]) for t in defs["tools"]} == {
-            "list_runs": True,
-            "run_timeline": True,
-        }
         summaries = [
             r["effect_summary"]
             for r in conn.execute(
@@ -543,7 +534,7 @@ def test_validation_views_and_coroutine_plan_for_sql_tools() -> None:
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "l_ok", "input": "{}", "seed_messages": "[]"},
+            {"agent_id": "l_ok", "input": "{}", "session_id": None},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level

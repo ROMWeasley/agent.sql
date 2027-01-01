@@ -78,7 +78,7 @@ def test_kernel_sql_template_non_object_input_leaves_placeholders(bad_input: str
         conn.create_function("sys", 1, fake_sys)
         rows = conn.execute(
             load_kernel_sql(),
-            {"agent_id": "tpl_bad", "input": bad_input, "seed_messages": "[]"},
+            {"agent_id": "tpl_bad", "input": bad_input, "session_id": None},
         ).fetchall()
 
     assert rows[-1]["status"] == "done"
@@ -354,7 +354,7 @@ def test_render_keeps_coroutine_plan_and_jsonb_contexts() -> None:
         )
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "pipe", "input": '{"topic":"sql"}', "seed_messages": "[]"},
+            {"agent_id": "pipe", "input": '{"topic":"sql"}', "session_id": None},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -362,7 +362,7 @@ def test_render_keeps_coroutine_plan_and_jsonb_contexts() -> None:
         assert "MATERIALIZE" not in top_level
 
         rows = conn.execute(
-            probe, {"agent_id": "pipe", "input": '{"topic":"sql"}', "seed_messages": "[]"}
+            probe, {"agent_id": "pipe", "input": '{"topic":"sql"}', "session_id": None}
         ).fetchall()
         assert all(r["ctx_type"] == "blob" for r in rows)
         assert rows[-1]["status"] == "done"
@@ -713,14 +713,14 @@ def test_map_call_ref_router_loop_and_query_plan() -> None:
         )
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "root", "input": payload, "seed_messages": "[]"},
+            {"agent_id": "root", "input": payload, "session_id": None},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
         assert "USE TEMP B-TREE" not in top_level
         assert "MATERIALIZE" not in top_level
         rows = conn.execute(
-            probe, {"agent_id": "root", "input": payload, "seed_messages": "[]"}
+            probe, {"agent_id": "root", "input": payload, "session_id": None}
         ).fetchall()
         assert all(r["ctx_type"] == "blob" for r in rows)
         assert rows[-1]["status"] == "done"

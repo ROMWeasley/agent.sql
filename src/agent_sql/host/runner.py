@@ -4,7 +4,7 @@ import json
 import signal
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +26,30 @@ from agent_sql.host.sys import BatchExecutor, EffectHandler, SysDispatcher
 # Maps a batch of pending effect dicts to {effect_id: completion_dict}.
 type SysFn = Callable[[list[dict[str, Any]]], dict[str, Any]]
 
+_START_RUN_SQL = """
+INSERT INTO runs (agent_id, session_id, status, input)
+SELECT a.id, :session_id, 'running', json(:input)
+FROM agents AS a
+WHERE a.id = :agent_id
+RETURNING id
+"""
+
+_FINISH_RUN_SQL = """
+UPDATE runs
+SET
+    status      = :status,
+    result      = CASE WHEN :result IS NOT NULL THEN json(:result) END,
+    usage       = json(:usage),
+    messages    = CASE WHEN :messages IS NOT NULL THEN json(:messages) END,
+    finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE id = :run_id
+"""
+
+
+def _validate_session_id(session_id: str | None) -> None:
+    if session_id is not None and (not isinstance(session_id, str) or not session_id):
+        raise ValueError("session_id must be a non-empty string")
+
 
 @dataclass(frozen=True, slots=True)
 class Tick:
@@ -45,7 +69,7 @@ class Tick:
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """Final outcome returned by run_agent after finish.sql commits."""
+    """Final outcome returned by run_agent after the run row is finalized."""
 
     run_id: int
     status: str
@@ -54,14 +78,9 @@ class RunResult:
     ticks: int
 
 
-def load_sql(name: str) -> str:
-    """Read a SQL statement file from the kernel/ directory."""
-    return (KERNEL_DIR / name).read_text(encoding="utf-8")
-
-
 def load_kernel_sql() -> str:
     """Read the main recursive CTE query (kernel.sql)."""
-    return load_sql("kernel.sql")
+    return (KERNEL_DIR / "kernel.sql").read_text(encoding="utf-8")
 
 
 def run_kernel(
@@ -69,28 +88,19 @@ def run_kernel(
     *,
     agent_id: str,
     input_data: dict[str, Any] | None = None,
-    seed_messages: Sequence[dict[str, Any]] | None = None,
+    session_id: str | None = None,
     sys_fn: SysFn,
 ) -> Iterator[Tick]:
     """Low-level CTE streamer on one connection; writes no runs or trace rows.
 
-    Validates `input_data` and `seed_messages` eagerly and wraps `sys_fn` so exceptions
+    Validates `input_data` and `session_id` eagerly and wraps `sys_fn` so exceptions
     become error completions.
     """
     payload = {} if input_data is None else input_data
     if not isinstance(payload, dict):
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
+    _validate_session_id(session_id)
     input_json = json.dumps(payload, allow_nan=False)
-    if seed_messages is None:
-        seed_messages_json = "[]"
-    else:
-        if (
-            isinstance(seed_messages, (str, bytes))
-            or not isinstance(seed_messages, Sequence)
-            or not all(isinstance(msg, dict) for msg in seed_messages)
-        ):
-            raise TypeError("seed_messages must be a sequence of message dicts")
-        seed_messages_json = json.dumps(list(seed_messages), allow_nan=False)
 
     def _stream() -> Iterator[Tick]:
         # An uncaught exception in a Python UDF aborts the SQLite query, so convert any
@@ -118,7 +128,7 @@ def run_kernel(
             {
                 "agent_id": agent_id,
                 "input": input_json,
-                "seed_messages": seed_messages_json,
+                "session_id": session_id,
             },
         )
         yielded = False
@@ -197,10 +207,10 @@ def run_agent(
     on_tick: Callable[[Tick], None] | None = None,
     install_sigint: bool = True,
 ) -> RunResult:
-    """Execute one persisted agent run: start.sql -> kernel.sql -> finish.sql.
+    """Execute one persisted agent run over WAL using kernel.sql.
 
     Uses a 3-thread architecture matching Spike 0: main thread handles SIGINT, a dedicated
-    SQLite worker thread owns both WAL connections (`writer` + `kernel_conn`), and an
+    SQLite worker thread owns both WAL connections (`writer` + `kernel_conn`), and a
     `BatchExecutor` runs effect batches concurrently on a thread pool.
     """
     if str(db_path) == ":memory:":
@@ -209,8 +219,7 @@ def run_agent(
     payload = {} if input_data is None else input_data
     if not isinstance(payload, dict):
         raise TypeError(f"input_data must be a dict, got {type(payload).__name__}")
-    if session_id is not None and (not isinstance(session_id, str) or not session_id):
-        raise ValueError("session_id must be a non-empty string")
+    _validate_session_id(session_id)
     validate_db_path(db_path)
     input_json = json.dumps(payload, allow_nan=False)
 
@@ -243,10 +252,10 @@ def run_agent(
                 summary = "; ".join(f"{r['entity_id']}: {r['message']}" for r in err_rows)
                 raise ValueError(f"Invalid definitions: {summary}")
 
-            # 1. Start the run row and freeze agent/model/tool/settings definitions via start.sql.
+            # 1. Insert the run row before opening the read snapshot for kernel.sql.
             with closing(
                 writer.execute(
-                    load_sql("start.sql"),
+                    _START_RUN_SQL,
                     {"agent_id": agent_id, "input": input_json, "session_id": session_id},
                 )
             ) as cur:
@@ -255,10 +264,6 @@ def run_agent(
                 writer.rollback()
                 raise ValueError(f"Unknown agent: {agent_id}")
             run_id = int(start_row["id"])
-            raw_session_msgs = start_row["session_messages"]
-            session_messages: list[dict[str, Any]] = (
-                json.loads(raw_session_msgs) if raw_session_msgs else []
-            )
             writer.commit()
 
             trace_row = writer.execute(
@@ -275,7 +280,7 @@ def run_agent(
                 timeout_s = 60.0
             executor.default_timeout_s = timeout_s
 
-            # 2. Open kernel_conn after committing start.sql so its snapshot sees the new run row.
+            # 2. Open kernel_conn after committing the run row so its snapshot sees it.
             # kernel_conn only streams read-only SELECT rows; writer handles all writes.
             kernel_conn = connect_db(db_path)
             kernel_conn_box[0] = kernel_conn
@@ -303,7 +308,7 @@ def run_agent(
                         kernel_conn,
                         agent_id=agent_id,
                         input_data=payload,
-                        seed_messages=session_messages,
+                        session_id=session_id,
                         sys_fn=dispatcher,
                     )
                 ) as stream:
@@ -347,7 +352,7 @@ def run_agent(
                 writer.rollback()
                 is_cancelled = executor.cancel_event.is_set()
                 writer.execute(
-                    load_sql("finish.sql"),
+                    _FINISH_RUN_SQL,
                     {
                         "run_id": run_id,
                         "status": "cancelled" if is_cancelled else "failed",
@@ -387,7 +392,7 @@ def run_agent(
                 else None
             )
             writer.execute(
-                load_sql("finish.sql"),
+                _FINISH_RUN_SQL,
                 {
                     "run_id": run_id,
                     "status": last_tick.status,

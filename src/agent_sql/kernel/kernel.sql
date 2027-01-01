@@ -10,7 +10,7 @@
 -- `UNION ALL` branch guards on a disjoint `(phase, mode, status)` so at most one branch
 -- fires per tick, and transitioning to `phase = 'halt'` terminates the CTE cleanly.
 --
--- Bound parameters: :agent_id (text), :input (JSON object text), :seed_messages (JSON array text).
+-- Bound parameters: :agent_id (text), :input (JSON object text), :session_id (text or NULL).
 WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pending, completions, usage) AS (
     -- Tick 0: recursion anchor. Seed root task t1 from structured :input (prompt is optional).
     SELECT
@@ -164,10 +164,17 @@ WITH RECURSIVE world(tick, seq, status, phase, active_task, tasks, contexts, pen
                     SELECT 1 AS grp, CAST(e.key AS INTEGER) AS ord, e.value AS msg
                     FROM json_each(
                         CASE
-                            WHEN :seed_messages IS NOT NULL
-                             AND json_valid(:seed_messages)
-                             AND json_type(:seed_messages) = 'array'
-                                THEN :seed_messages
+                            WHEN :session_id IS NOT NULL
+                             AND :session_id != '' THEN COALESCE((
+                                SELECT prev.messages
+                                FROM runs AS prev
+                                WHERE prev.session_id = :session_id
+                                  AND prev.agent_id = a.id
+                                  AND prev.status = 'done'
+                                  AND prev.messages IS NOT NULL
+                                ORDER BY prev.id DESC
+                                LIMIT 1
+                            ), '[]')
                             ELSE '[]'
                         END
                     ) AS e

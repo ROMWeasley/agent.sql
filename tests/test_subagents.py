@@ -101,7 +101,7 @@ def test_subagent_tool_schemas_and_coroutine_plan() -> None:
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "parent", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
+            {"agent_id": "parent", "input": '{"prompt":"hi"}', "session_id": None},
         ).fetchall()
         list(run_kernel(conn, agent_id="parent", input_data={"prompt": "hi"}, sys_fn=fake_sys))
 

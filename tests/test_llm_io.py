@@ -175,7 +175,7 @@ def test_kernel_resolves_default_model_keeps_coroutine_and_preserves_thought_sig
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "session_id": None},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -303,12 +303,10 @@ def test_live_http_gemini_react_tool_loop_with_default_handler(
     assert outcome.usage["tokens"] == 18
 
     with closing(connect_db(db_path)) as conn:
-        defs = json.loads(
-            conn.execute("SELECT definitions FROM runs WHERE id = ?", (outcome.run_id,)).fetchone()[
-                0
-            ]
-        )
-        assert defs["model"]["model_name"] == GEMINI_HYDROGEN_MODEL
+        model_name = conn.execute(
+            "SELECT model_name FROM run_summary WHERE run_id = ?", (outcome.run_id,)
+        ).fetchone()[0]
+        assert model_name == GEMINI_HYDROGEN_MODEL
 
 
 def test_openai_handler_retries_429_503_and_rejects_400_or_missing_env(

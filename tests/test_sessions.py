@@ -12,8 +12,7 @@ from test_cli_views import _local_openai_server
 from agent_sql.handlers import GEMINI_HYDROGEN_MODEL, make_py_call_handler, tool
 from agent_sql.host.cli import main as cli_main
 from agent_sql.host.db import connect_db, open_db
-from agent_sql.host.runner import Tick, load_kernel_sql, run_agent, run_kernel
-from agent_sql.host.sys import SysDispatcher
+from agent_sql.host.runner import load_kernel_sql, run_agent, run_kernel
 
 
 def _add_llm(
@@ -54,8 +53,22 @@ _TOOL_CALL = {
 }
 
 
+def _seed_session_run(
+    conn: sqlite3.Connection,
+    session_id: str,
+    messages: list[dict[str, Any]],
+    *,
+    agent_id: str = "assistant",
+    status: str = "done",
+) -> None:
+    conn.execute(
+        "INSERT INTO runs (agent_id, session_id, status, messages) VALUES (?, ?, ?, ?)",
+        (agent_id, session_id, status, json.dumps(messages)),
+    )
+
+
 @pytest.mark.parametrize(
-    ("instruction", "seed_messages", "input_data", "expected"),
+    ("instruction", "prior_messages", "input_data", "expected"),
     [
         (
             "Topic: {topic}",
@@ -93,9 +106,9 @@ _TOOL_CALL = {
         ),
     ],
 )
-def test_kernel_seed_messages_assembly(
+def test_kernel_session_messages_assembly(
     instruction: str,
-    seed_messages: list[dict[str, Any]],
+    prior_messages: list[dict[str, Any]],
     input_data: dict[str, Any],
     expected: list[dict[str, Any]],
 ) -> None:
@@ -108,12 +121,14 @@ def test_kernel_seed_messages_assembly(
 
     with closing(open_db()) as conn:
         _add_llm(conn, instruction=instruction)
+        if prior_messages:
+            _seed_session_run(conn, "s1", prior_messages)
         ticks = list(
             run_kernel(
                 conn,
                 agent_id="assistant",
                 input_data=input_data,
-                seed_messages=seed_messages,
+                session_id="s1",
                 sys_fn=fake_sys,
             )
         )
@@ -121,29 +136,30 @@ def test_kernel_seed_messages_assembly(
     assert ticks[-1].status == "done" and seen == [expected]
 
 
-def test_kernel_non_llm_ignores_seed_messages_and_validates_type() -> None:
-    """Non-llm root agents ignore seed_messages; invalid seed_messages types raise TypeError."""
+def test_kernel_non_llm_ignores_session_id_and_validates_type() -> None:
+    """Non-llm root agents ignore session_id; invalid session_id values raise ValueError."""
     with closing(open_db()) as conn:
         conn.execute(
             "INSERT INTO agents (id, kind, instruction, config)"
             " VALUES ('emitter', 'call', 'hi', '{\"op\":\"io.emit\"}')"
         )
+        _seed_session_run(conn, "s1", [{"role": "user", "content": "ignored"}], agent_id="emitter")
         ticks = list(
             run_kernel(
                 conn,
                 agent_id="emitter",
-                seed_messages=[{"role": "user", "content": "ignored"}],
+                session_id="s1",
                 sys_fn=lambda effs: {effs[0]["id"]: {"ok": True, "value": "emitted"}},
             )
         )
         assert ticks[-1].status == "done" and "messages" not in ticks[-1].contexts["t1"]
-        for bad in ("not-a-list", b"bytes", [123]):
-            with pytest.raises(TypeError, match="seed_messages"):
-                run_kernel(conn, agent_id="emitter", seed_messages=bad, sys_fn=lambda _e: {})  # type: ignore[arg-type]
+        for bad in ("", 123, ["s"]):
+            with pytest.raises(ValueError, match="session_id"):
+                run_kernel(conn, agent_id="emitter", session_id=bad, sys_fn=lambda _e: {})  # type: ignore[arg-type]
 
 
-def test_seed_messages_query_plan_stays_streaming_and_jsonb() -> None:
-    """EXPLAIN QUERY PLAN preserves CO-ROUTINE and contexts stays JSONB blob with seeds."""
+def test_session_query_plan_stays_streaming_and_jsonb() -> None:
+    """EXPLAIN QUERY PLAN preserves CO-ROUTINE and contexts stays JSONB blob with session_id."""
     base_sql = load_kernel_sql()
     outer = (
         "SELECT tick, seq, status, phase, active_task, tasks,"
@@ -153,14 +169,16 @@ def test_seed_messages_query_plan_stays_streaming_and_jsonb() -> None:
     params = {
         "agent_id": "assistant",
         "input": '{"prompt":"u2"}',
-        "seed_messages": json.dumps([
-            {"role": "user", "content": "u1"},
-            {"role": "assistant", "content": "a1"},
-        ]),
+        "session_id": "s1",
     }
 
     with closing(open_db()) as conn:
         _add_llm(conn)
+        _seed_session_run(
+            conn,
+            "s1",
+            [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}],
+        )
         conn.create_function(
             "sys", 1, lambda p: json.dumps({e["id"]: _reply("a2") for e in json.loads(p)})
         )
@@ -200,10 +218,10 @@ def test_multiturn_session_persists_across_runs_and_trace_levels(
         ("user", "u2"), ("assistant", "a2"), ("user", "u3"),
     ]
     with closing(connect_db(db_path)) as conn:
-        last = conn.execute("SELECT messages, definitions FROM runs ORDER BY id DESC").fetchone()
-        assert len(json.loads(last["messages"])) == 7
-        assert _pairs(json.loads(last["definitions"])["session_messages"]) == [
-            ("user", "u1"), ("assistant", "a1"), ("user", "u2"), ("assistant", "a2"),
+        last = conn.execute("SELECT messages FROM runs ORDER BY id DESC").fetchone()
+        assert _pairs(json.loads(last["messages"])) == [
+            ("system", "SYS"), ("user", "u1"), ("assistant", "a1"),
+            ("user", "u2"), ("assistant", "a2"), ("user", "u3"), ("assistant", "a3"),
         ]
         trace_count = conn.execute("SELECT COUNT(*) FROM trace").fetchone()[0]
         assert (trace_count == 0) is (trace_level == "off")
@@ -343,41 +361,34 @@ def test_session_skips_failed_and_limit_runs_and_rejects_empty_id(tmp_path: Path
     ]
 
 
-def test_session_composes_with_max_turns_and_replays_deterministically(tmp_path: Path) -> None:
-    """max_turns bounds persisted runs.messages, and middle runs replay from frozen snapshot."""
-    db_path = tmp_path / "window_replay.db"
+def test_session_composes_with_max_turns(tmp_path: Path) -> None:
+    """max_turns bounds persisted runs.messages across multi-turn sessions."""
+    db_path = tmp_path / "window_session.db"
     with closing(open_db(db_path)) as conn:
         _add_llm(conn, config={"max_turns": 2})
         conn.commit()
 
     seen: list[list[dict[str, Any]]] = []
-    recorded: dict[int, list[Tick]] = {}
     handler = _capture_llm(seen, ["a1", "a2", "a3", "a4"])
     run_ids: list[int] = []
     for idx in range(1, 5):
-        ticks: list[Tick] = []
         res = run_agent(
             db_path, agent_id="assistant", input_data={"prompt": f"u{idx}"},
-            session_id="w1", handlers={"llm.chat": handler}, on_tick=ticks.append,
+            session_id="w1", handlers={"llm.chat": handler},
             install_sigint=False,
         )
         run_ids.append(res.run_id)
-        recorded[res.run_id] = ticks
 
     assert _pairs(seen[-1]) == [
         ("system", "SYS"), ("user", "u3"), ("assistant", "a3"), ("user", "u4")
     ]
     with closing(connect_db(db_path)) as conn:
-        r2_id = run_ids[1]
-        row = conn.execute("SELECT input, definitions FROM runs WHERE id = ?", (r2_id,)).fetchone()
-        seed_msgs = json.loads(row["definitions"])["session_messages"]
-        replayed = list(
-            run_kernel(
-                conn, agent_id="assistant", input_data=json.loads(row["input"]),
-                seed_messages=seed_msgs, sys_fn=SysDispatcher({}, writer=conn, run_id=r2_id),
-            )
+        last_msgs = json.loads(
+            conn.execute("SELECT messages FROM runs WHERE id = ?", (run_ids[-1],)).fetchone()[0]
         )
-    assert replayed == recorded[r2_id]
+    assert _pairs(last_msgs) == [
+        ("system", "SYS"), ("user", "u3"), ("assistant", "a3"), ("user", "u4"), ("assistant", "a4")
+    ]
 
 
 def test_cli_multiturn_session_and_runs_filter(

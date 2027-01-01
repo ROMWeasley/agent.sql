@@ -315,7 +315,7 @@ def test_loop_structure_errors_coroutine_and_run_agent(tmp_path: Path) -> None:
         base_sql = load_kernel_sql()
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-            {"agent_id": "lp", "input": "{}", "seed_messages": "[]"},
+            {"agent_id": "lp", "input": "{}", "session_id": None},
         ).fetchall()
         top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
         assert "CO-ROUTINE" in top_level
@@ -329,7 +329,7 @@ def test_loop_structure_errors_coroutine_and_run_agent(tmp_path: Path) -> None:
         assert all(
             r["ctx_type"] == "blob"
             for r in conn.execute(
-                probe, {"agent_id": "lp", "input": "{}", "seed_messages": "[]"}
+                probe, {"agent_id": "lp", "input": "{}", "session_id": None}
             ).fetchall()
         )
 

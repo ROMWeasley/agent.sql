@@ -180,7 +180,7 @@ def test_kernel_with_bound_tools_keeps_coroutine_plan() -> None:
         conn.create_function("sys", 1, lambda _pending: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "session_id": None},
         ).fetchall()
 
     top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
@@ -475,8 +475,8 @@ def test_untrusted_tool_calls_and_handler_errors_feed_back_for_recovery() -> Non
     assert "ZeroDivisionError" in json.loads(tool_msgs[2]["content"])["error"]
 
 
-def test_run_agent_with_tools_persists_definitions_and_replays_identically(tmp_path: Path) -> None:
-    """End-to-end ReAct run persists tools snapshot + effects and replays with empty handlers."""
+def test_run_agent_with_tools_journals_effects_and_replays_from_cache(tmp_path: Path) -> None:
+    """End-to-end ReAct run journals effects and replays identically from cache."""
 
     @tool
     def double(n: int) -> int:
@@ -529,12 +529,6 @@ def test_run_agent_with_tools_persists_definitions_and_replays_identically(tmp_p
     assert not wal_path.exists() or wal_path.stat().st_size == 0
 
     with closing(connect_db(db_path)) as conn:
-        run_row = conn.execute(
-            "SELECT definitions FROM runs WHERE id = ?", (outcome.run_id,)
-        ).fetchone()
-        defs = json.loads(run_row["definitions"])
-        assert [t["name"] for t in defs["tools"]] == ["double"]
-
         ops = [
             r["op"]
             for r in conn.execute(

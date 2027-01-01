@@ -308,7 +308,7 @@ def test_explain_query_plan_stays_streaming_with_budgets() -> None:
         conn.create_function("sys", 1, lambda _p: "{}")
         plan = conn.execute(
             "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql())),
-            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "session_id": None},
         ).fetchall()
 
     top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)

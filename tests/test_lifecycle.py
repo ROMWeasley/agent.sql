@@ -304,11 +304,6 @@ def test_run_agent_persists_runs_effects_trace_and_truncates_wal(tmp_path: Path)
         assert run_row["started_at"] is not None
         assert run_row["finished_at"] is not None
 
-        defs = json.loads(run_row["definitions"])
-        assert defs["agent"]["id"] == "assistant"
-        assert defs["agent"]["instruction"] == "Be concise."
-        assert defs["settings"]["trace_level"] == "steps"
-
         effects_rows = conn.execute(
             "SELECT * FROM effects WHERE run_id = ?", (outcome.run_id,)
         ).fetchall()
@@ -362,7 +357,7 @@ def test_run_agent_snapshot_isolation_and_live_observer_mid_run(tmp_path: Path) 
             ).fetchone()[0]
             observed.append((tick.tick, eff_n, tr_n, instr))
 
-    outcome = run_agent(
+    run_agent(
         db_path,
         agent_id="assistant",
         input_data={"prompt": "hello"},
@@ -378,13 +373,6 @@ def test_run_agent_snapshot_isolation_and_live_observer_mid_run(tmp_path: Path) 
 
     wal_path = Path(f"{db_path}-wal")
     assert not wal_path.exists() or wal_path.stat().st_size == 0
-
-    with closing(connect_db(db_path)) as conn:
-        raw_defs = conn.execute(
-            "SELECT definitions FROM runs WHERE id = ?", (outcome.run_id,)
-        ).fetchone()[0]
-        defs = json.loads(raw_defs)
-        assert defs["agent"]["instruction"] == "v1"
 
 
 def test_run_agent_trace_level_off_skips_trace_rows(tmp_path: Path) -> None:

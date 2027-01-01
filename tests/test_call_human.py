@@ -303,8 +303,6 @@ def test_call_builtin_io_emit_precedence_and_no_default_model_snapshot(tmp_path:
             ("emit_instr", None, 1),
             ("emit_input", None, 1),
         ]
-        defs = json.loads(conn.execute("SELECT definitions FROM runs LIMIT 1").fetchone()[0])
-        assert defs["model"] is None
 
 
 def test_human_agent_prompt_precedence_timeout_and_run_agent(tmp_path: Path) -> None:
@@ -498,7 +496,7 @@ def test_call_and_human_keep_coroutine_plan_and_jsonb_contexts() -> None:
         for agent_id in ("emitter", "asker"):
             plan = conn.execute(
                 "\n".join(("EXPLAIN QUERY PLAN", base_sql)),
-                {"agent_id": agent_id, "input": "{}", "seed_messages": "[]"},
+                {"agent_id": agent_id, "input": "{}", "session_id": None},
             ).fetchall()
             top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
             assert "CO-ROUTINE" in top_level
@@ -506,7 +504,7 @@ def test_call_and_human_keep_coroutine_plan_and_jsonb_contexts() -> None:
             assert "MATERIALIZE" not in top_level
 
             rows = conn.execute(
-                probe_sql, {"agent_id": agent_id, "input": "{}", "seed_messages": "[]"}
+                probe_sql, {"agent_id": agent_id, "input": "{}", "session_id": None}
             ).fetchall()
             assert len(rows) == 8
             assert all(r["ctx_type"] == "blob" for r in rows)

@@ -235,7 +235,7 @@ def test_kernel_streams_via_coroutine_without_temp_btree() -> None:
         explain_sql = "\n".join(("EXPLAIN QUERY PLAN", load_kernel_sql()))
         plan = conn.execute(
             explain_sql,
-            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "seed_messages": "[]"},
+            {"agent_id": "assistant", "input": '{"prompt":"hi"}', "session_id": None},
         ).fetchall()
 
     top_level = "\n".join(row["detail"] for row in plan if row["parent"] == 0)
@@ -502,7 +502,7 @@ def test_contexts_stay_jsonb_blob_on_every_tick_across_tool_loop() -> None:
             {
                 "agent_id": "assistant",
                 "input": json.dumps({"prompt": "go"}),
-                "seed_messages": "[]",
+                "session_id": None,
             },
         ).fetchall()
 

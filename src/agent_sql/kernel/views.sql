@@ -1312,6 +1312,19 @@ SELECT
     r.session_id,
     r.status,
     COALESCE(
+        REPLACE(
+            (
+                SELECT group_concat(
+                    DISTINCT COALESCE(e.args ->> '$.model.model', e.args ->> '$.model_id')
+                    ORDER BY COALESCE(e.args ->> '$.model.model', e.args ->> '$.model_id') ASC
+                )
+                FROM effects AS e
+                WHERE e.run_id = r.id
+                  AND e.op = 'llm.chat'
+            ),
+            ',',
+            ', '
+        ),
         r.definitions ->> '$.model.model_name',
         r.definitions ->> '$.agent.model_id'
     ) AS model_name,
