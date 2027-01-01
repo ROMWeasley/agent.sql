@@ -7,7 +7,7 @@ Four runnable workflows defined as SQL rows and executed by [kernel.sql](../src/
 | [01 - Draft & Review Loop](01_draft_review_loop/README.md) | [workflow.sql](01_draft_review_loop/workflow.sql) | `sequential`, `loop`, `io.emit`, `{key}` templates |
 | [02 - Triage, Parallel Review & Map Fan-out](02_triage_and_fanout/README.md) | [workflow.sql](02_triage_and_fanout/workflow.sql) | `router`, `parallel`, `map`, `default`/`strong` models, `$ref` |
 | [03 - Self-Inspecting SQL Agent](03_self_inspector/README.md) | [workflow.sql](03_self_inspector/workflow.sql) | Read-only `sql.query` tools, WAL self-inspection, `--session` |
-| [04 - MCP Approval Gate & Dynamic Sub-Agents](04_mcp_and_subagents/README.md) | [workflow.sql](04_mcp_and_subagents/workflow.sql) | Stdio MCP, `agent_subagents`, `human.ask`, approval `router` |
+| [04 - MCP Approval Gate & Dynamic Sub-Agents](04_mcp_and_subagents/README.md) | [workflow.sql](04_mcp_and_subagents/workflow.sql) | Streamable HTTP MCP (pure-SQL lazy discovery), `agent_subagents`, `human.ask`, approval `router` |
 
 ## Running
 

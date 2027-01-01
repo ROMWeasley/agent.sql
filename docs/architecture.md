@@ -128,7 +128,7 @@ Rules:
 - Every effect has a timeout (default in `settings`, overridable per effect). A timeout is an error completion.
 - Version 1 waits for the whole batch, so parallel tasks advance in lockstep and one slow call holds back the others. Later, `sys()` may return only the completions that are already done, in an io_uring style, keeping unreturned ids in `pending` and journaling batch boundaries so replay stays deterministic.
 
-Initial ops: `http.post` (stateless transport with socket-boundary `auth_env`, `429/502/503/504` retries + `Retry-After`, secret redaction, and `text/event-stream` SSE frame unwrapping), `py.call`, `mcp.call`, `sql.query`, `human.ask`, `io.emit`. Wall-time budgets read timestamps and durations from `meta`. Later: `embed`, `tools.list`.
+Initial ops: `http.post` (stateless transport with socket-boundary `auth_env`, `429/502/503/504` retries + `Retry-After`, secret redaction, and `text/event-stream` SSE frame unwrapping — used by both OpenAI-compatible LLMs and Streamable HTTP MCP), `py.call`, `sql.query`, `human.ask`, `io.emit`. Wall-time budgets read timestamps and durations from `meta`. Later: `embed`.
 
 Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `host/sys.py`) with generic `(concurrency_key, max_concurrency)` `threading.Semaphore` caps and a `SimpleQueue` feeding serial WAL `effects` commits on the SQLite worker thread. `sys()` itself runs on the SQLite worker thread (alongside the serialized WAL writer) and blocks further SQL processing until the batch is done, keeping the main thread free to handle `SIGINT` immediately.
 
@@ -144,12 +144,12 @@ Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `ho
 | `models` | provider, model name, base URL, `api_key_env` (the *name* of an env var; secrets never go into the DB), `config` (incl. `timeout_s`, `input_cost_per_1m`, `output_cost_per_1m`) |
 | `tool_servers` | where tools come from: `python`, `mcp`, `sql` |
 | `tools` | tool catalog, one row per tool: name, description, JSON schema, optional SQL body |
-| `agents` | `id`, `kind`, `model_id`, `instruction`, `output_key`, `description`, `input_schema`, `config` (JSON) |
+| `agents` | `id`, `kind` (defaults to `'llm'`), `model_id`, `instruction`, `output_key`, `description`, `input_schema`, `config` (JSON) |
 | `agent_children` | `(parent, position, child, condition)` for composite agents |
-| `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
+| `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server (non-MCP catalog membership enforced in `views.sql` so MCP servers need no pre-populated `tools` rows) |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown primary/default/fallback models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` / `transport_retries` / `max_concurrency` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` / `fallback_models` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children or fallback models reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
+A `definition_errors` view catches invalid definitions (unknown primary/default/fallback models, unknown explicit non-MCP tool bindings (`agent_unknown_tool`), invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` / `transport_retries` / `max_concurrency` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` / `fallback_models` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid Streamable HTTP `mcp` server configs (`mcp_server_invalid_config`), and errors on children or fallback models reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
 
 **Runtime:**
 
@@ -159,9 +159,9 @@ A `definition_errors` view catches invalid definitions (unknown primary/default/
 | `effects` | one row per executed effect (`PRIMARY KEY (run_id, effect_id)`, `op`, `args`, `completion`): durable journal written by `sys()` as each effect completes; powers idempotency and crash recovery |
 | `trace` | one row per tick (`run_id`, `tick`, periodic world checkpoints per `trace_level`), written by the host cursor for observability and resume/fork |
 
-Observability is a set of views over `trace`, `effects`, and `runs` (`trace_timeline` formatting `http.post(<model>)` and `http.post(<method>[:<name>])`, and `run_summary` deriving `model_name` and `llm_calls` from `effects` `http.post` LLM bodies with fallback to legacy `llm.chat` / `runs.definitions`). Whether tracing is on, and how much it records, is a row in `settings`.
+Observability is a set of views over `trace`, `effects`, and `runs` (`trace_timeline` formatting `http.post(<model>)` and `http.post(<method>[:<name>])`, and `run_summary` deriving `model_name` and `llm_calls` from `effects` `http.post` LLM bodies with fallback to legacy `llm.chat` / `runs.definitions`, and counting `py.call`, `sql.query`, and `http.post` `tools/call` effects in `tool_calls`). Whether tracing is on, and how much it records, is a row in `settings`.
 
-**Connections.** Because the kernel holds a read transaction for the whole run, the DB uses WAL mode and all writes (`effects` and `trace`) go through a single serialized writer connection while the kernel cursor is open. That gives the kernel snapshot isolation against definition edits mid-run. The trade-off is that the WAL cannot checkpoint past an active reader, so it grows during a run and shrinks back to zero via `PRAGMA wal_checkpoint(TRUNCATE)` once the cursor closes (if long human waits make it large, the journal can move to a separate DB file). WAL requires a local filesystem; on WSL, keep databases on the Linux side rather than `/mnt/c`. Schema compatibility is tracked with `PRAGMA user_version` (currently `3`); pre-1.0 breaking changes bump `user_version` and fail fast on mismatch.
+**Connections.** Because the kernel holds a read transaction for the whole run, the DB uses WAL mode and all writes (`effects` and `trace`) go through a single serialized writer connection while the kernel cursor is open. That gives the kernel snapshot isolation against definition edits mid-run. The trade-off is that the WAL cannot checkpoint past an active reader, so it grows during a run and shrinks back to zero via `PRAGMA wal_checkpoint(TRUNCATE)` once the cursor closes (if long human waits make it large, the journal can move to a separate DB file). WAL requires a local filesystem; on WSL, keep databases on the Linux side rather than `/mnt/c`. Schema compatibility is tracked with `PRAGMA user_version` (currently `4`); pre-1.0 breaking changes bump `user_version` and fail fast on mismatch.
 
 ---
 
@@ -223,45 +223,20 @@ Tools are always *declared* in SQL (rows in `tools`). Their *implementation* can
 | Server kind | Implementation | Executed by |
 |---|---|---|
 | `python` | a function decorated with `@tool`; the schema comes from type hints | `py.call` |
-| `mcp` | an external MCP server registered by command or URL | `mcp.call` (minimal stdlib stdio JSON-RPC client; zero runtime dependencies) |
+| `mcp` | an external MCP Streamable HTTP server registered by URL | `http.post` (pure-SQL JSON-RPC 2.0 state machine & lazy discovery inside `kernel.sql`; zero MCP Python code) |
 | `sql` | an SQL query stored in `tools.body` | `sql.query` |
 | agent | any row in `agents` | the kernel itself, as a child task |
 
 `sql.query` exists because SQLite has no `eval`: the kernel cannot execute SQL text stored in a table. The handler runs that text on a **separate read-only connection** (`mode=ro`, `PRAGMA query_only`, pinned inside `BEGIN`). No impure UDFs are registered on that connection, `sys()` in particular. A `sqlite3.set_authorizer()` callback restricts it to allowlisted tables and views (never trusting the spoofable `source` parameter, so CTEs shadowing view names cannot bypass the check), permits columnless CTE scans such as `WITH RECURSIVE c ... SELECT COUNT(*) FROM c` only when the name is absent from the snapshot's schema tables/views and `PRAGMA module_list`, denies `ATTACH`, `PRAGMA`, writes, and `sqlite_*`/`pragma_*` tables, and enforces `set_progress_handler` timeout/cancellation plus `max_rows`/`max_bytes` caps. When `tool_servers.config.allowed_tables` is omitted, the default allowlist permits built-in observability tables/views only (`runs`, `trace`, `effects`, `run_summary`, `trace_timeline`, plus `json_each`/`json_tree`). Custom `allowed_tables` replaces that default and must list underlying tables when querying views. Optional `tool_servers.config` keys: `max_rows` (default `100`), `max_bytes` (default `65536`), and `timeout_s` (default `5.0`). Tool arguments are already schema-validated by `kernel.sql`; `sql.query` focuses strictly on read-only execution and named parameter binding (rejecting non-object payloads, non-finite floats, and missing `:param` bindings, JSON-serializing dict/list values) and returns `{"columns": [...], "rows": [{...}, ...], "row_count": N, "truncated": bool}`; hitting `max_rows` or `max_bytes` stops cleanly with `truncated: true` (erroring only if the first row alone exceeds `max_bytes`). This lets anyone write tools in SQL (including self-inspecting agents) without touching the kernel. It is *not* a way to run the kernel recursively.
 
-MCP servers (`kind = 'mcp'`) use a minimal zero-dependency stdio JSON-RPC 2.0 client (`handlers/mcp_stdio.py` + `handlers/mcp.py`). Server config lives in `tool_servers.config` as `{"command": ["python3", "server.py"], "cwd": "...", "env_vars": ["..."], "timeout_s": 30}` (`command` required non-empty argv array with `shell=False`; optional `cwd`, uppercase `env_vars` allowlist, and positive `timeout_s`). Child processes receive only a safe baseline environment (`PATH`, `HOME`, `TMPDIR`, `TEMP`, `TMP`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `VIRTUAL_ENV`, `PYTHONPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SYSTEMROOT`) plus allowlisted `env_vars`, so unrelated host secrets (such as `GEMINI_API_KEY`) never leak. `McpToolHandler` pools one initialized stdio session per `(server_id, config)` across a run and terminates all child processes when `run_agent()` exits; JSON-RPC protocol errors keep the session alive, while timeouts, crashes, and cancellation evict it. Successful `tools/call` responses unwrap `structuredContent` when present, else join all-text `content` blocks with `"\n"`, else return the `content` list; `isError: true` returns `{"ok": false, "error": ...}`.
+MCP servers (`kind = 'mcp'`) use **Streamable HTTP** executed entirely in pure SQL inside `kernel.sql` over the stateless `http.post` handler (zero MCP Python code and no external `discover` CLI step). Server config lives in `tool_servers.config` as `{"url": "https://example.com/mcp", "auth_env": "MCP_TOKEN", "headers": {...}, "timeout_s": 30}` (`url` required `http(s)` URL without whitespace; optional uppercase `auth_env`, optional `headers` object without `Authorization` or CR/LF, and optional positive `timeout_s`; validated in `views.sql` and `kernel.sql`).
 
-MCP discovery runs outside the kernel loop via `kernel/discover.sql` (wrapped by `host/discover.py` and `agent-sql discover [server_id] [--agent AGENT] [--json]`), executing one batched `sys()` call to `tools.list` (closing each one-shot session immediately) and upserting returned tools into `tools`:
+Lazy discovery runs inside `kernel.sql` (`phase = 'mcp_step'`) over a shared run-level `_mcp` map in `world.contexts` (`JSONB`, created only when an MCP server is actually used so non-MCP `contexts` stay minimal, and preserved across child-task pruning):
 
-```sql
-WITH req(batch) AS (
-    SELECT COALESCE((
-        SELECT json_group_array(
-            json_object('id', 'discover_' || s.id, 'op', 'tools.list',
-                        'args', json_object('server', s.id, 'config', json(s.config)))
-            ORDER BY s.id ASC
-        )
-        FROM tool_servers AS s
-        WHERE s.kind = 'mcp' AND (:server_id IS NULL OR s.id = :server_id)
-    ), '[]')
-),
-batch_res(payload) AS MATERIALIZED (
-    SELECT CASE WHEN json_array_length(req.batch) > 0 THEN sys(req.batch) ELSE '{}' END FROM req
-)
-INSERT INTO tools (server_id, name, description, input_schema)
-SELECT s.id, t.value ->> '$.name', COALESCE(t.value ->> '$.description', ''),
-       COALESCE(CASE WHEN json_type(t.value, '$.inputSchema') = 'object'
-                     THEN json(t.value -> '$.inputSchema') END,
-                '{"type":"object","properties":{}}')
-FROM tool_servers AS s CROSS JOIN batch_res AS br
-JOIN json_each(CASE WHEN json_type(br.payload, '$.discover_' || s.id || '.ok') = 'true'
-                    THEN br.payload -> ('$.discover_' || s.id || '.value') ELSE '[]' END) AS t
-WHERE s.kind = 'mcp' AND (:server_id IS NULL OR s.id = :server_id)
-ON CONFLICT(server_id, name) DO UPDATE SET
-    description = excluded.description,
-    input_schema = excluded.input_schema
-RETURNING server_id, name;
-```
+- Before an `llm` or `call` task uses an uninitialized `mcp` server, it transitions into `mcp_wait` on disjoint `m_<server_id>` dependencies and sends `initialize` (capturing any case-insensitive `mcp-session-id` response header for subsequent `Mcp-Session-Id` request headers) → `notifications/initialized` (empty `202 Accepted` supported) → paginated `tools/list` (`nextCursor` loop, capped at 100 pages), caching discovered tool schemas in `world.contexts._mcp.<server_id>.tools`.
+- Parallel sibling tasks coordinate on the single in-progress `_mcp.<server_id>` entry instead of issuing duplicate `initialize` calls.
+- Both wildcard `agent_tools(agent_id, server_id, NULL)` and explicit least-privilege `agent_tools(agent_id, server_id, 'tool_name')` work without pre-populating `tools` rows (the `agent_tools -> tools` FK is relaxed in schema v4 while `views.sql` keeps strict `agent_unknown_tool` checks for `python`/`sql` servers).
+- `tools/call` responses (both plain JSON and multi-frame SSE `events`) unwrap `structuredContent` when present, else join all-text `content` blocks with `"\n"`, else return the `content` list; JSON-RPC `error` and `result.isError: true` return error results (recoverable tool messages for `llm`, task failures for `call`).
 
 ---
 
@@ -323,11 +298,11 @@ src/agent_sql/
   host/      Python, knows nothing about agents:
              runner (inline runs lifecycle, streams rows into trace),
              sys dispatcher, db setup, CLI (with table/trace formatting)
-  kernel/    the SQL: schema.sql, kernel.sql (incl. OpenAI chat protocol & failover),
-             views.sql, discover.sql
-  handlers/  http (stateless http.post w/ auth_env, retries, SSE),
+  kernel/    the SQL (3 files): schema.sql, views.sql,
+             kernel.sql (incl. OpenAI chat protocol, failover, Streamable HTTP MCP)
+  handlers/  (4 files) http (stateless http.post w/ auth_env, retries, SSE),
              py_tool (@tool schema inference + py.call),
-             mcp (stdio), sql_tool (read-only sql.query), io (human.ask, io.emit)
+             sql_tool (read-only sql.query), io (human.ask, io.emit)
   embed/     (later) embed.sql backends, index job
 ```
 

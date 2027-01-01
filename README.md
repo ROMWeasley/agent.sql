@@ -53,7 +53,7 @@ $$
 
 Because $\delta$ is pure, recording $c$ in an `effects` table is enough to replay, recover, or test any run deterministically without calling an LLM.
 
-In SQLite, this state machine is expressed as one compound `WITH RECURSIVE` query. Each `world` row carries a `phase` field (`sched`, `llm_step`, `call_step`, `step`, `fanout`, `effect`, or `halt`), and every `UNION ALL` branch filters on `WHERE phase = ...` so at most one branch fires per tick:
+In SQLite, this state machine is expressed as one compound `WITH RECURSIVE` query. Each `world` row carries a `phase` field (`sched`, `llm_step`, `call_step`, `step`, `fanout`, `mcp_step`, `effect`, or `halt`), and every `UNION ALL` branch filters on `WHERE phase = ...` so at most one branch fires per tick:
 
 ```sql
 WITH RECURSIVE world(tick, phase, active_task, tasks, pending, completions, ...) AS (
@@ -128,7 +128,7 @@ See [examples/README.md](examples/README.md) for all runnable workflows, Mermaid
 | [01 - Draft & Review Loop](examples/01_draft_review_loop/README.md) | `sequential`, `loop` (`until` + `max_iterations`), `call`/`io.emit`, `{key}` templates, cost & turn caps |
 | [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md) | `router`, `parallel` batching, `map`, multi-model routing (`default` vs `strong`), Python `@tool` with `$ref` |
 | [03 - Self-Inspecting SQL Agent](examples/03_self_inspector/README.md) | Read-only `sql.query` tools defined in SQL over WAL + multi-turn `--session` |
-| [04 - MCP Approval Gate & Dynamic Sub-Agents](examples/04_mcp_and_subagents/README.md) | Least-privilege stdio MCP (`discover` + `mcp.call`), `agent_subagents`, `human.ask`, deterministic approval `router` |
+| [04 - MCP Approval Gate & Dynamic Sub-Agents](examples/04_mcp_and_subagents/README.md) | Least-privilege Streamable HTTP MCP (pure-SQL lazy discovery over `http.post`), `agent_subagents`, `human.ask`, deterministic approval `router` |
 
 From [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md), showing batched parallel `http.post` LLM calls (`3319ms` of effect work finished in `2063ms` wall time):
 
