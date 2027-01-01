@@ -1456,7 +1456,7 @@ SELECT
                 || ' '
                 || (p.value ->> '$.op')
                 || CASE
-                    WHEN (p.value ->> '$.op') IN ('py.call', 'sql.query', 'mcp.call')
+                    WHEN (p.value ->> '$.op') IN ('py.call', 'sql.query')
                          AND (p.value ->> '$.args.name') IS NOT NULL
                         THEN '(' || (p.value ->> '$.args.name') || ')'
                     WHEN (p.value ->> '$.op') = 'http.post'
@@ -1564,7 +1564,7 @@ SELECT
         FROM effects AS e
         WHERE e.run_id = r.id
           AND (
-              e.op IN ('py.call', 'mcp.call', 'sql.query')
+              e.op IN ('py.call', 'sql.query')
               OR (
                   e.op = 'http.post'
                   AND json_type(e.args, '$.body.method') = 'text'

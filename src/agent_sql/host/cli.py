@@ -13,7 +13,6 @@ from typing import Any, TextIO
 
 from agent_sql.handlers.py_tool import ToolRegistry, ToolSpec
 from agent_sql.host.db import connect_readonly_db, open_db, split_sql_statements
-from agent_sql.host.discover import discover_mcp_tools
 from agent_sql.host.runner import Tick, run_agent
 
 
@@ -98,7 +97,7 @@ def _format_effect_label(eff: Mapping[str, Any]) -> str:
     args = eff.get("args")
     if not isinstance(args, dict):
         return op
-    if op in ("py.call", "sql.query", "mcp.call") and "name" in args:
+    if op in ("py.call", "sql.query") and "name" in args:
         return f"{op}({args.get('name')})"
     if op == "http.post":
         body = args.get("body")
@@ -377,32 +376,6 @@ def _cmd_trace(args: argparse.Namespace, style: Style) -> int:
     return 0
 
 
-def _cmd_discover(args: argparse.Namespace, out_style: Style, err_style: Style) -> int:
-    with closing(open_db(args.db)) as conn:
-        result = discover_mcp_tools(conn, server_id=args.server_id, agent_id=args.agent)
-        conn.commit()
-
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "discovered": [
-                        {"server_id": srv, "name": name} for srv, name in result.discovered
-                    ],
-                    "errors": result.errors,
-                }
-            )
-        )
-    else:
-        if result.discovered:
-            print_table(("server", "tool"), result.discovered, stream=sys.stdout, style=out_style)
-        else:
-            print(out_style.dim("(0 tools discovered)"))
-        for srv, msg in result.errors.items():
-            print(f"{err_style.red('error')} [{srv}]: {msg}", file=sys.stderr)
-    return 1 if result.errors else 0
-
-
 def _build_parser() -> argparse.ArgumentParser:
     # Keep defaults on the root parser and SUPPRESS on subparsers so `--db` works before or after.
     shared = argparse.ArgumentParser(add_help=False)
@@ -448,13 +421,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--all-ticks", action="store_true", help="Include pure sched ticks")
     p_trace.add_argument("--json", action="store_true", help="Print structured JSON trace")
 
-    p_disc = sub.add_parser(
-        "discover", parents=[shared], help="Discover tools from registered MCP servers"
-    )
-    p_disc.add_argument("server_id", nargs="?", help="Specific MCP server id (default: all)")
-    p_disc.add_argument("--agent", help="Bind discovered tools to this agent id")
-    p_disc.add_argument("--json", action="store_true", help="Print structured JSON result")
-
     return parser
 
 
@@ -474,8 +440,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_run(args, err_style)
         if args.command == "trace":
             return _cmd_trace(args, out_style)
-        if args.command == "discover":
-            return _cmd_discover(args, out_style, err_style)
     except (FileNotFoundError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"{err_style.red('error')}: {exc}", file=sys.stderr)
         return 1

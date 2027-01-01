@@ -762,7 +762,6 @@ def test_empty_db_path_rejected_by_db_helpers(bad_path: str, fn_name: str) -> No
         ["check"],
         ["run", "assistant"],
         ["trace"],
-        ["discover"],
     ],
 )
 def test_cli_rejects_empty_db_flag(
