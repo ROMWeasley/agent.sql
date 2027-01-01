@@ -13,7 +13,7 @@ The control flow of an agent run is a single SQL statement, namely one `WITH REC
 For those, Python registers exactly one impure function (UDF), `sys()`.
 Agents, tools, models and policies are rows in tables. They are defined with `INSERT` statements; the kernel query itself never changes.
 
-**Goal:** a small but usable SQL-first agent runtime: a handful of agents with real tools, a CLI, and runs you can inspect and replay.
+**Goal:** a small but usable SQL-first agent runtime: a handful of agents with real tools, a CLI, and runs you can inspect and recover.
 **Non-goals:** hundreds of concurrent agents, high throughput, competing with production frameworks.
 
 ---
@@ -34,7 +34,7 @@ $$
 \mathcal{O} : e \mapsto c
 $$
 
-Since $\delta$ is pure, a run is fully determined by its initial world and the sequence of completions (not to be confused with LLM text completions) $c_1, \dots, c_n$. Recording those gives replay, forking, crash recovery and LLM-free tests (under the conditions in §2.6).
+Since $\delta$ is pure, a run is fully determined by its initial world and the sequence of completions (not to be confused with LLM text completions) $c_1, \dots, c_n$. Recording those gives journaled crash recovery, deterministic LLM-free tests, and optional forking (under the conditions in §2.6).
 
 Physically, $w$ is the current row of the recursive CTE, split across columns rather than one blob: scalars `tick`, `seq`, `status`, `phase`, `active_task` and structured columns `tasks` (hot scheduling metadata as JSON text), `contexts` (cold per-task payloads such as `input` and `messages` as `JSONB` inside the CTE, converted via `json(...)` in the outer `SELECT`), `pending`, `completions`, `usage`. Transitions only rewrite the columns they change (so `sched` and `effect` pass `contexts` through untouched), and the EFFECT tick calls `sys(pending)` and merges the results into `completions`.
 

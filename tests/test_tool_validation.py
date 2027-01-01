@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from textwrap import dedent
 from typing import Any, Literal
 
 import pytest
@@ -395,3 +396,19 @@ def test_schema_validation_preserves_coroutine_query_plan() -> None:
             assert "CO-ROUTINE" in top_level
             assert "USE TEMP B-TREE" not in top_level
             assert "MATERIALIZE" not in top_level
+
+
+def test_kernel_schema_validator_blocks_stay_in_sync() -> None:
+    """Both `WITH RECURSIVE chk(...)` blocks in kernel.sql must match after their anchor row."""
+    lines = load_kernel_sql().splitlines()
+    starts = [i for i, line in enumerate(lines) if line.strip().startswith("WITH RECURSIVE chk(")]
+    assert len(starts) == 2
+
+    bodies: list[str] = []
+    for i in starts:
+        assert lines[i + 1].strip().startswith("SELECT ")
+        assert lines[i + 2].strip() == "UNION ALL"
+        end = next(j for j in range(i + 2, len(lines)) if lines[j].strip() == "LIMIT 1")
+        bodies.append(dedent("\n".join(lines[i + 2 : end + 1])))
+
+    assert bodies[0] == bodies[1]
