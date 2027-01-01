@@ -61,18 +61,26 @@ def normalize_handler_output(raw: Any, op: str, elapsed_ms: int) -> dict[str, An
     return with_timing(raw, elapsed_ms)
 
 
-def _model_limit_key(op: str, args: dict[str, Any]) -> tuple[str, int] | None:
-    """Return `(model_id, max_concurrency)` if `llm.chat` args specify a positive cap."""
-    if op != "llm.chat":
-        return None
-    model = args.get("model")
-    cfg = model.get("config") if isinstance(model, dict) else None
-    if not isinstance(cfg, dict):
-        return None
-    limit = cfg.get("max_concurrency")
-    if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
-        model_id = str(model.get("id") or args.get("model_id") or "default")
-        return model_id, limit
+def _concurrency_limit_key(op: str, args: dict[str, Any]) -> tuple[str, int] | None:
+    """Return `(concurrency_key, max_concurrency)` if args request a semaphore cap."""
+    limit = args.get("max_concurrency")
+    key = args.get("concurrency_key")
+    if (
+        isinstance(key, str)
+        and key
+        and isinstance(limit, int)
+        and not isinstance(limit, bool)
+        and limit > 0
+    ):
+        return key, limit
+    if op == "llm.chat":
+        model = args.get("model")
+        cfg = model.get("config") if isinstance(model, dict) else None
+        if isinstance(cfg, dict):
+            m_limit = cfg.get("max_concurrency")
+            if isinstance(m_limit, int) and not isinstance(m_limit, bool) and m_limit > 0:
+                model_id = str(model.get("id") or args.get("model_id") or "default")
+                return model_id, m_limit
     return None
 
 
@@ -257,7 +265,7 @@ class BatchExecutor:
                     self._item_cancels.add(item_cancel)
                     batch_cancels.append(item_cancel)
 
-                limit_key = _model_limit_key(op, args)
+                limit_key = _concurrency_limit_key(op, args)
                 sem = self._get_semaphore(limit_key) if limit_key is not None else None
                 entry = _InFlight(eff_id, op, canonical_args, args, per_timeout, item_cancel)
                 try:

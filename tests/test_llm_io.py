@@ -492,6 +492,21 @@ def test_batch_executor_parallelism_timeout_and_model_concurrency(tmp_path: Path
             assert max_seen == 2
             assert all(llm_out[f"e{10 + i}"]["ok"] is True for i in range(5))
 
+            # Generic (concurrency_key, max_concurrency) caps work for any op (e.g. http.post).
+            max_seen = 0
+            http_out = dispatcher(
+                [
+                    {
+                        "id": f"e{20 + i}",
+                        "op": "llm.chat",
+                        "args": {"concurrency_key": "pool:demo", "max_concurrency": 2, "n": i},
+                    }
+                    for i in range(5)
+                ]
+            )
+            assert max_seen == 2
+            assert all(http_out[f"e{20 + i}"]["ok"] is True for i in range(5))
+
 
 def test_sigint_aborts_run_agent_cleanly_and_truncates_wal(tmp_path: Path) -> None:
     """Real SIGINT cancels an active blocking batch, marks run cancelled, and truncates WAL."""
