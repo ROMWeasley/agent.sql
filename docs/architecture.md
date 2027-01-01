@@ -81,7 +81,7 @@ A call stack can only express one thread of execution, but parallel sub-agents n
 
 A task is runnable when it is `ready`, or when it is `waiting` and everything in `waiting_on` has arrived (either finished child tasks or keys in `completions`). Task IDs (`t<n>`) and effect IDs (`e<n>`) use disjoint prefixes so entries in `waiting_on` never collide. A composite agent (sequential, parallel, ...) spawns child tasks and waits on their ids. Nesting, recursion and fan-out all fall out of this without mutual recursion between CTEs. `messages` holds previous turns, tool calls (preserving provider metadata like `extra_content`) and results in the OpenAI chat format.
 
-**Data flow is scoped, not global.** Children never write shared state; each child writes only its own `result`. When a child finishes, its parent stores that result under the child's `output_key` in its own `scope` (for parallel children: on join, in child order). A child receives a snapshot when it is spawned: its `input` is the parent's `scope` patched with its explicit arguments, so a sequential child sees the results of earlier siblings. Because every composite task has its own scope, recursive or repeated sub-agents never overwrite each other's keys. The root task's scope is the run's state and becomes the run result; each composite task writes its final `scope` into `result` on completion so the host and `finish.sql` stay agent-agnostic. A run's entry input is a JSON object (default `{}`), so prompts are optional: `{"prompt": "..."}` seeds an initial user turn for chat-style agents, while autonomous or structured agents can run without one.
+**Data flow is scoped, not global.** Children never write shared state; each child writes only its own `result`. When a child finishes, its parent stores that result under the child's `output_key` in its own `scope` (for parallel children: on join, in child order). A child receives a snapshot when it is spawned: its `input` is the parent's `scope` patched with its explicit arguments, so a sequential child sees the results of earlier siblings. Because every composite task has its own scope, recursive or repeated sub-agents never overwrite each other's keys. The root task's scope is the run's state and becomes the run result; each composite task writes its final `scope` into `result` on completion so the host stays agent-agnostic. A run's entry input is a JSON object (default `{}`), so prompts are optional: `{"prompt": "..."}` seeds an initial user turn for chat-style agents, while autonomous or structured agents can run without one.
 
 ### 2.4 Why there is only one impure call
 
@@ -100,12 +100,11 @@ Python is called in exactly one place in the kernel: the `sys()` call in the EFF
 - **Run-level stops** end the run with a status instead of an error: `stuck` (deadlock, see §2.2) and `limit` (`max_ticks` or a budget, see §8).
 - **`sys()` never raises.** Anything unexpected becomes an error completion, because an exception escaping a UDF aborts the whole statement.
 
-### 2.6 Journal, replay and recovery
+### 2.6 Journal and recovery
 
-- **Journal.** Because $\delta$ is deterministic, the initial world plus the `effects` log (every completed `sys()` call) are enough to reconstruct a run. `trace` separately records ticks and periodic world checkpoints depending on `trace_level`.
-- **Replay** runs the kernel read-only (`host/replay.py`, `agent-sql replay`) with `sys()` served from the in-memory `effects` journal over `connect_readonly_db()` (`mode=ro`, zero DB writes). It verifies `status`, `result`, `usage`, `messages`, and recorded `trace` ticks/checkpoints. Before executing, `start.sql` freezes a `snapshot_version = 2` catalog snapshot of all reachable `agents`, `agent_children`, `agent_subagents`, `models`, `tool_servers`, `tools`, `agent_tools`, and `settings` (plus `sqlite_version` and `session_messages`) into `runs.definitions`, and `snapshot.sql` rebuilds the live snapshot for drift comparison. Replay ignores host-only settings (`trace_level`, `effect_timeout_s`) and unused `default_model`, warns on `sqlite_version` mismatch, and fails strictly on any reachable definition or kernel-setting drift.
+- **Journal.** Because $\delta$ is deterministic, the initial world plus the `effects` log (every completed `sys()` call) are enough to reconstruct a run. `trace` separately records ticks and periodic world checkpoints depending on `trace_level`. The `effects` journal and `sys()` idempotency remain for crash safety and deterministic tests (without a separate Python catalog-drift replay subsystem).
 - **Crash recovery** restarts from the last checkpoint and feeds the journaled completions back in. Effects that were in flight during the crash run again (at-least-once), so tools with external side effects should be idempotent.
-- **Fork** (post-v1, optional; see [ideas.md](ideas.md)) would start a new run from any checkpoint, for example with a different human answer, by seeding an optional `:seed_world` checkpoint into `kernel.sql`'s anchor and copying prefix rows in `effects`. While v1 focuses on the `effects` journal and snapshot-verified replay, the same anchor mechanism keeps fresh runs, replays, and fixture tests on the same query.
+- **Fork** (post-v1, optional; see [ideas.md](ideas.md)) would start a new run from any checkpoint, for example with a different human answer, by seeding an optional `:seed_world` checkpoint into `kernel.sql`'s anchor and copying prefix rows in `effects`.
 
 ---
 
@@ -150,17 +149,17 @@ Sync handlers run concurrently on a `ThreadPoolExecutor` (`BatchExecutor` in `ho
 | `agent_tools` | `(agent, server, tool_name)` bindings, where `tool_name = NULL` means every tool of that server |
 | `agent_subagents` | `(agent, subagent)` bindings exposing sub-agents as callable tools to an `llm` agent |
 
-A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`, `runs`, `replay`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
+A `definition_errors` view catches invalid definitions (unknown models, invalid identifier characters, invalid `models.config.timeout_s` / `input_cost_per_1m` / `output_cost_per_1m` (`model_invalid_config`), invalid `llm` `max_retries` / `max_turns` (`llm_invalid_config`), invalid budget/cap/window settings (`invalid_setting`), duplicate `output_key`s among parallel children, tool/sub-agent name collisions, duplicate `llm` tool names across servers (`llm_duplicate_tool_name`), invalid `sql` server configs (`sql_server_invalid_config`), invalid `mcp` server configs (`mcp_server_invalid_config`), and errors on children reachable from the root agent), and runs refuse to start while it is non-empty. Read-only CLI inspection commands (`check`, `trace`) open existing databases in `mode=ro` via `connect_readonly_db()` without running DDL or creating missing files.
 
 **Runtime:**
 
 | Table | Purpose |
 |---|---|
-| `runs` | one row per run: agent, status, optional `session_id` (non-empty when set), input, result, usage, definitions snapshot, optional `messages` (persisted root `llm` transcript for multi-turn sessions) |
-| `effects` | one row per executed effect (`PRIMARY KEY (run_id, effect_id)`, `op`, `args`, `completion`): durable journal written by `sys()` as each effect completes; powers idempotency, crash recovery and replay |
+| `runs` | one row per run: agent, status, optional `session_id` (non-empty when set), input, result, usage, optional `messages` (persisted root `llm` transcript for multi-turn sessions) |
+| `effects` | one row per executed effect (`PRIMARY KEY (run_id, effect_id)`, `op`, `args`, `completion`): durable journal written by `sys()` as each effect completes; powers idempotency and crash recovery |
 | `trace` | one row per tick (`run_id`, `tick`, periodic world checkpoints per `trace_level`), written by the host cursor for observability and resume/fork |
 
-Observability is a set of views over `trace` (timeline, spans, token usage, cost). Whether it is on, and how much it records, is a row in `settings`.
+Observability is a set of views over `trace`, `effects`, and `runs` (`trace_timeline`, `run_summary`, deriving `model_name` from `effects` `llm.chat` args with fallback to legacy `runs.definitions`). Whether tracing is on, and how much it records, is a row in `settings`.
 
 **Connections.** Because the kernel holds a read transaction for the whole run, the DB uses WAL mode and all writes (`effects` and `trace`) go through a single serialized writer connection while the kernel cursor is open. That gives the kernel snapshot isolation against definition edits mid-run. The trade-off is that the WAL cannot checkpoint past an active reader, so it grows during a run and shrinks back to zero via `PRAGMA wal_checkpoint(TRUNCATE)` once the cursor closes (if long human waits make it large, the journal can move to a separate DB file). WAL requires a local filesystem; on WSL, keep databases on the Linux side rather than `/mnt/c`. Schema compatibility is tracked with `PRAGMA user_version` (currently `3`); pre-1.0 breaking changes bump `user_version` and fail fast on mismatch.
 
@@ -275,11 +274,10 @@ Passive progress (ticks, thinking notes, tool calls, final answers) is observed 
 - **blocking** (v1, CLI): the handler waits for input.
 - **suspending** (post-v1, for web or chat; see [ideas.md](ideas.md)): the handler returns `pending`, and the kernel finishes with `status = 'suspended'`. Resuming starts a new kernel statement (a new run segment), anchored on the last checkpoint plus the answer. A run can wait for days without holding a transaction open.
 
-A run segment consists of three statements, all of them SQL: `start.sql` (create the run row and snapshot the definitions it uses), `kernel.sql` (the one recursive query), and `finish.sql` (write the final result and, for root `llm` runs, `messages` into `runs`). Multi-turn sessions use `runs.session_id` (non-empty string, indexed on `(session_id, agent_id, id DESC) WHERE session_id IS NOT NULL`):
+A run executes `kernel.sql` between two minimal inline SQL statements in `host/runner.py` (`INSERT INTO runs` before opening the read snapshot, and `UPDATE runs` after closing the cursor). Multi-turn sessions use `runs.session_id` (non-empty string, indexed on `(session_id, agent_id, id DESC) WHERE session_id IS NOT NULL`):
 
-- `start.sql` looks up the latest prior run matching `(session_id, agent_id)` with `status = 'done'` and `messages IS NOT NULL` (skipping failed, `limit`, and cancelled runs), strips any `role = 'system'` entries in SQL, snapshots the result into `runs.definitions.session_messages` for deterministic replay, and returns it to the host.
-- `kernel.sql` accepts `:seed_messages` (keeping `:run_id` out of the kernel) and assembles the root `llm` message list in its tick-0 anchor as `[rendered current instruction (if non-empty)] + [prior non-system messages] + [current user prompt (if non-empty)]`, preserving `tool_calls`, `tool` results, and `extra_content`.
-- `finish.sql` stores the final root `t1.messages` array into `runs.messages` (after any `max_turns` window trimming), so sessions continue cleanly even when `trace_level = 'off'` and stay bounded over long conversations. Non-`llm` root agents ignore `:seed_messages` and leave `runs.messages` as `NULL`.
+- `kernel.sql` accepts `:session_id` directly (keeping `:run_id` out of the kernel). In its tick-0 anchor, for root `llm` agents with a non-empty `:session_id`, it looks up the latest prior run matching `(session_id, agent_id)` with `status = 'done'` and `messages IS NOT NULL` (skipping running, failed, `limit`, and cancelled runs), strips any `role = 'system'` entries in SQL, and assembles `[rendered current instruction (if non-empty)] + [prior non-system messages] + [current user prompt (if non-empty)]`, preserving `tool_calls`, `tool` results, and `extra_content`.
+- On completion, `host/runner.py` stores the final root `t1.messages` array into `runs.messages` (after any `max_turns` window trimming), so sessions continue cleanly even when `trace_level = 'off'` and stay bounded over long conversations. Non-`llm` root agents ignore `:session_id` and leave `runs.messages` as `NULL`.
 
 ---
 
@@ -323,9 +321,9 @@ The recursive CTE itself is iterative, so there is no stack to blow. Since every
 ```
 src/agent_sql/
   host/      Python, knows nothing about agents:
-             runner (runs statements, streams rows into trace),
-             sys dispatcher, handler registry, replay (read-only verifier), CLI
-  kernel/    the SQL: schema, kernel.sql, start/finish/snapshot, discover, views
+             runner (inline runs lifecycle, streams rows into trace),
+             sys dispatcher, db setup, CLI (with table/trace formatting)
+  kernel/    the SQL: schema.sql, kernel.sql, views.sql, discover.sql
   handlers/  llm (OpenAI-compatible), py tools, mcp, sql.query, human, io
   embed/     (later) embed.sql backends, index job
 ```

@@ -44,13 +44,12 @@ uv run agent-sql --db "$DB" check
 uv run agent-sql --db "$DB" run ops_assistant \
     '{"service": "checkout-api", "symptom": "Elevated 502 errors after deploy"}' --stream
 
-# 4. Inspect the trace and replay deterministically (zero LLM or human prompts)
+# 4. Inspect the trace
 uv run agent-sql --db "$DB" trace
-uv run agent-sql --db "$DB" replay
 ```
 
 <details>
-<summary>Example output (discover + run + trace + replay)</summary>
+<summary>Example output (discover + run + trace)</summary>
 
 ```console
 $ uv run agent-sql --db "$DB" discover ops_mcp
@@ -116,9 +115,6 @@ run #1  agent=ops_assistant  model=-  status=done  tokens=2019  effects=7 (23971
   t63  halt     done
 ──────────────────────────────────────────────────────────────────────────────
 result: {"service": "checkout-api", "symptom": "Elevated 502 errors after deploy", "plan": "Plan: First roll back checkout-api to the prior stable version (v2.18.3) to restore healthy pods, then verify the error rate drops before considering any restart. Restarting the service alone isn't recommended because the underlying deployment break is likely causing the 502s.", "approval": "yes", "action": {"service": "checkout-api", "symptom": "Elevated 502 errors after deploy", "plan": "Plan: First roll back checkout-api to the prior stable version (v2.18.3) to restore healthy pods, then verify the error rate drops before considering any restart. Restarting the service alone isn't recommended because the underlying deployment break is likely causing the 502s.", "approval": "yes", "restart_result": {"service": "checkout-api", "restarted": true, "healthy_pods": 3, "total_pods": 3, "status": "healthy"}}}
-
-$ uv run agent-sql --db "$DB" replay
-ok  run #1  agent=ops_assistant  status=done  ticks=64  effects=7  trace=64 (10 ckpt)
 ```
 
 </details>
@@ -128,7 +124,7 @@ ok  run #1  agent=ops_assistant  status=done  ticks=64  effects=7  trace=64 (10 
 ## What to look for in trace
 
 - `t11` calls read-only `mcp.call(get_service_status)` (`16ms`), and `t23` to `t27` (`task=t6`) runs a dynamic sub-agent spawned by `triage_agent`.
-- `t43` pauses on `human.ask` (`21965ms`), and `gate` routes purely in SQL to `t55` `mcp.call(restart_service)` (`0ms`, reusing the pooled stdio MCP session). Typing `no` routes to `cancel` (`io.emit`) instead, and `replay` verifies all 64 ticks without prompting again.
+- `t43` pauses on `human.ask` (`21965ms`), and `gate` routes purely in SQL to `t55` `mcp.call(restart_service)` (`0ms`, reusing the pooled stdio MCP session). Typing `no` routes to `cancel` (`io.emit`) instead.
 
 <details>
 <summary>View workflow.sql</summary>

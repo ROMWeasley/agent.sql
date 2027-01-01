@@ -1,6 +1,6 @@
 # 01 - Draft & Review Loop
 
-A sequential workflow runs a draft-and-review loop up to 3 times until the reviewer replies APPROVED, then emits the final release note via `io.emit`. Showcases sequential, loop (until + max iterations), call / io.emit, `{key}` templates, cost and turn limits, and read-only replay, all defined in pure SQL.
+A sequential workflow runs a draft-and-review loop up to 3 times until the reviewer replies APPROVED, then emits the final release note via `io.emit`. Showcases sequential, loop (until + max iterations), call / io.emit, `{key}` templates, and cost and turn limits, all defined in pure SQL.
 
 ```mermaid
 flowchart LR
@@ -39,13 +39,10 @@ uv run agent-sql --db "$DB" run draft_review \
 
 # 4. Inspect the execution timeline
 uv run agent-sql --db "$DB" trace
-
-# 5. Verify deterministic replay read-only (zero LLM calls)
-uv run agent-sql --db "$DB" replay
 ```
 
 <details>
-<summary>Example output (run + trace + replay)</summary>
+<summary>Example output (run + trace)</summary>
 
 ```console
 $ uv run agent-sql --db "$DB" check
@@ -85,9 +82,6 @@ run #2  agent=draft_review  model=-  status=done  tokens=467  effects=3 (1177ms)
   t35  halt     done
 ──────────────────────────────────────────────────────────────────────────────
 result: {"topic": "Dark mode support and keyboard shortcuts for a markdown note app", "loop_out": {"topic": "Dark mode support and keyboard shortcuts for a markdown note app", "draft": "Introducing native Dark Mode for a comfortable, eye\u2011friendly writing experience, plus a suite of customizable keyboard shortcuts that speed up markdown formatting and navigation. Upgrade now to enjoy a sleek look and faster workflow in every note.", "review": "APPROVED"}}
-
-$ uv run agent-sql --db "$DB" replay
-ok  run #2  agent=draft_review  status=done  ticks=36  effects=3  trace=36 (5 ckpt)
 ```
 
 </details>
@@ -97,7 +91,7 @@ ok  run #2  agent=draft_review  status=done  ticks=36  effects=3  trace=36 (5 ck
 ## What to look for in trace
 
 - The `loop` step spawns `drafter` (`t5`) and `reviewer` (`t15`) as child tasks and checks the `until` condition in pure SQL before continuing.
-- `announce` emits the final note at `t29` (`io.emit`) by rendering `{loop_out.draft}` from the parent scope, and `replay` verifies the full 36-tick run with zero LLM calls.
+- `announce` emits the final note at `t29` (`io.emit`) by rendering `{loop_out.draft}` from the parent scope.
 
 <details>
 <summary>View workflow.sql</summary>

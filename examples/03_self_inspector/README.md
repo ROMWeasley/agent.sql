@@ -42,14 +42,14 @@ uv run agent-sql --db "$DB" run inspector \
     "Give a one-sentence takeaway from those numbers." \
     --session audit-1 --stream
 
-# 4. List session runs, inspect the trace, and verify read-only replay
-uv run agent-sql --db "$DB" runs --session audit-1
+# 4. Query session runs and inspect the trace
+uv run agent-sql --db "$DB" sql \
+    "SELECT run_id, agent_id, session_id, status, ticks, effect_count, tokens, wall_ms FROM run_summary WHERE session_id = 'audit-1' ORDER BY run_id DESC;"
 uv run agent-sql --db "$DB" trace
-uv run agent-sql --db "$DB" replay
 ```
 
 <details>
-<summary>Example output (run + sessions + trace + replay)</summary>
+<summary>Example output (run + sessions + trace)</summary>
 
 ```console
 $ uv run agent-sql --db "$DB" check
@@ -88,11 +88,12 @@ $ uv run agent-sql --db "$DB" run inspector \
   tick 7   done  tokens=783  wall=562ms
 The system has completed just one finished run (≈2 s, 1.9 k tokens) while executing nine LLM calls (≈4 s total) and only a handful of other lightweight operations, indicating minimal processing so far with no failures.
 
-$ uv run agent-sql --db "$DB" runs --session audit-1
-run  agent      session  model                status  ticks  effects  tokens    ms  started_at
-────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  3  inspector  audit-1  openai/gpt-oss-120b  done        8        1     783   562  2026-12-30T20:17:13.894Z
-  2  inspector  audit-1  openai/gpt-oss-120b  done       32        5    1404  1249  2026-12-30T20:17:12.279Z
+$ uv run agent-sql --db "$DB" sql \
+    "SELECT run_id, agent_id, session_id, status, ticks, effect_count, tokens, wall_ms FROM run_summary WHERE session_id = 'audit-1' ORDER BY run_id DESC;"
+run_id  agent_id   session_id  status  ticks  effect_count  tokens  wall_ms
+───────────────────────────────────────────────────────────────────────────
+3       inspector  audit-1     done    8      1             783     562
+2       inspector  audit-1     done    32     5             1404    1249
 
 $ uv run agent-sql --db "$DB" trace
 run #3  agent=inspector  session=audit-1  model=openai/gpt-oss-120b  status=done  tokens=783  effects=1 (562ms)  wall=562ms
@@ -104,9 +105,6 @@ run #3  agent=inspector  session=audit-1  model=openai/gpt-oss-120b  status=done
   t7   halt     done
 ──────────────────────────────────────────────────────────────────────────────
 result: The system has completed just one finished run (≈2 s, 1.9 k tokens) while executing nine LLM calls (≈4 s total) and only a handful of other lightweight operations, indicating minimal processing so far with no failures.
-
-$ uv run agent-sql --db "$DB" replay
-ok  run #3  agent=inspector  status=done  ticks=8  effects=1  trace=8 (3 ckpt)
 ```
 
 *In Turn 1, `recent_runs` reads its own `running` row (`run_id=2`) live over SQLite WAL while the kernel query is still open; Turn 2 answers in one LLM call with zero extra tool calls because `--session audit-1` restores the prior transcript.*

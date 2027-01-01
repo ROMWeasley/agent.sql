@@ -54,4 +54,3 @@ run uv run agent-sql --db "$DB" check
 run uv run agent-sql --db "$DB" run ops_assistant \
     '{"service": "checkout-api", "symptom": "Elevated 502 errors after deploy"}' --stream
 run uv run agent-sql --db "$DB" trace
-run uv run agent-sql --db "$DB" replay

@@ -51,4 +51,3 @@ run uv run agent-sql --db "$DB" check
 run uv run agent-sql --db "$DB" run draft_review \
     '{"topic": "Dark mode support and keyboard shortcuts for a markdown note app"}' --stream
 run uv run agent-sql --db "$DB" trace
-run uv run agent-sql --db "$DB" replay

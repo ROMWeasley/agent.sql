@@ -52,4 +52,3 @@ run uv run agent-sql --db "$DB" run triage_request --tools "$DEMO_DIR/tools.py" 
     '{"prompt": "Migrate auth tokens to short-lived JWTs with security audit", "files": ["auth.py", "middleware.py"]}' \
     --stream
 run uv run agent-sql --db "$DB" trace
-run uv run agent-sql --db "$DB" replay

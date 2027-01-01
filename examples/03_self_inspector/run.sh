@@ -57,6 +57,6 @@ run uv run agent-sql --db "$DB" run inspector \
 run uv run agent-sql --db "$DB" run inspector \
     "Give a one-sentence takeaway from those numbers." \
     --session audit-1 --stream
-run uv run agent-sql --db "$DB" runs --session audit-1
+run uv run agent-sql --db "$DB" sql \
+    "SELECT run_id, agent_id, session_id, status, ticks, effect_count, tokens, wall_ms FROM run_summary WHERE session_id = 'audit-1' ORDER BY run_id DESC;"
 run uv run agent-sql --db "$DB" trace
-run uv run agent-sql --db "$DB" replay

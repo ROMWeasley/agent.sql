@@ -45,13 +45,12 @@ uv run agent-sql --db "$DB" run triage_request \
     '{"prompt": "Migrate auth tokens to short-lived JWTs with security audit", "files": ["auth.py", "middleware.py"]}' \
     --stream
 
-# 4. Inspect the batched parallel effects in the timeline and replay read-only
+# 4. Inspect the batched parallel effects in the timeline
 uv run agent-sql --db "$DB" trace
-uv run agent-sql --db "$DB" replay
 ```
 
 <details>
-<summary>Example output (run + trace + replay)</summary>
+<summary>Example output (run + trace)</summary>
 
 ```console
 $ uv run agent-sql --db "$DB" check
@@ -118,9 +117,6 @@ run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319
   t82  halt     done
 ──────────────────────────────────────────────────────────────────────────────
 result: {"route": "complex", "report": "[TRIAGE: COMPLEX]\nFeasible and low-risk with proper signing/key management; clarify scope, milestones, and rollback plan before starting (~2-3 weeks).", ...}
-
-$ uv run agent-sql --db "$DB" replay
-ok  run #1  agent=triage_request  status=done  ticks=83  effects=8  trace=83 (8 ckpt)
 ```
 
 *(Full nested `triage.deep` JSON shortened for readability.)*

@@ -110,7 +110,7 @@ How the loop runs step by step:
 
 With just this loop and `sys()`, almost everything else (parallel sub-agents, routing, retries, budgets, or tool permissions) can be built in pure SQL.
 
-For the full design (task map, composite agents, WAL concurrency, replay, and SQLite details), see [docs/architecture.md](docs/architecture.md) and [docs/ideas.md](docs/ideas.md).
+For the full design (task map, composite agents, WAL concurrency, journal, and SQLite details), see [docs/architecture.md](docs/architecture.md) and [docs/ideas.md](docs/ideas.md).
 
 ## Try it & Examples
 
@@ -125,12 +125,12 @@ See [examples/README.md](examples/README.md) for all runnable workflows, Mermaid
 
 | Example | What it shows |
 |---|---|
-| [01 - Draft & Review Loop](examples/01_draft_review_loop/README.md) | `sequential`, `loop` (`until` + `max_iterations`), `call`/`io.emit`, `{key}` templates, cost & turn caps, `replay` |
+| [01 - Draft & Review Loop](examples/01_draft_review_loop/README.md) | `sequential`, `loop` (`until` + `max_iterations`), `call`/`io.emit`, `{key}` templates, cost & turn caps |
 | [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md) | `router`, `parallel` batching, `map`, multi-model routing (`default` vs `strong`), Python `@tool` with `$ref` |
 | [03 - Self-Inspecting SQL Agent](examples/03_self_inspector/README.md) | Read-only `sql.query` tools defined in SQL over WAL + multi-turn `--session` |
 | [04 - MCP Approval Gate & Dynamic Sub-Agents](examples/04_mcp_and_subagents/README.md) | Least-privilege stdio MCP (`discover` + `mcp.call`), `agent_subagents`, `human.ask`, deterministic approval `router` |
 
-From [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md), showing batched parallel `llm.chat` calls (`3319ms` of effect work finished in `2063ms` wall time) followed by read-only deterministic replay:
+From [02 - Triage, Parallel Review & Map Fan-out](examples/02_triage_and_fanout/README.md), showing batched parallel `llm.chat` calls (`3319ms` of effect work finished in `2063ms` wall time):
 
 ```console
 $ uv run agent-sql --db "$DB" trace
@@ -145,9 +145,6 @@ run #1  agent=triage_request  model=-  status=done  tokens=1963  effects=8 (3319
   t62  effect   e19 llm.chat -> ok (612ms)
   t76  effect   e21 py.call(format_triage_report) -> ok (0ms)
   t82  halt     done
-
-$ uv run agent-sql --db "$DB" replay
-ok  run #1  agent=triage_request  status=done  ticks=83  effects=8  trace=83 (8 ckpt)
 ```
 
 Minimal standalone CLI flow:
@@ -164,5 +161,4 @@ VALUES ('assistant', 'llm', 'default', 'Answer clearly and concisely.');
 uv run agent-sql --db "$DB" check
 uv run agent-sql --db "$DB" run assistant "Explain recursive CTEs in two sentences." --stream
 uv run agent-sql --db "$DB" trace
-uv run agent-sql --db "$DB" replay
 ```
